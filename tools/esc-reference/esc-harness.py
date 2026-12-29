@@ -60,7 +60,7 @@ def prepare_blood(temp, binary):
     return binary
 
 
-def decode_envelope(data):
+def decode_json(data):
     def reject_constant(value):
         raise ValueError(f"invalid JSON constant {value}")
 
@@ -72,8 +72,12 @@ def decode_envelope(data):
             obj[key] = value
         return obj
 
-    result = json.loads(data, parse_int=Decimal, parse_float=Decimal,
-                        parse_constant=reject_constant, object_pairs_hook=unique_keys)
+    return json.loads(data, parse_int=Decimal, parse_float=Decimal,
+                      parse_constant=reject_constant, object_pairs_hook=unique_keys)
+
+
+def decode_envelope(data):
+    result = decode_json(data)
     if (not isinstance(result, dict) or result.keys() - OPTIONAL_FIELDS != FIELDS
             or not isinstance(result["values"], dict)):
         raise ValueError("expected JSON envelope with values object and secrets, unknowns, diagnostics arrays")
@@ -105,6 +109,79 @@ def render(value):
     if isinstance(value, dict):
         return "{\n" + ",\n".join(json.dumps(k) + ": " + render(v) for k, v in sorted(value.items())) + "\n}"
     return json.dumps(value, ensure_ascii=False)
+
+
+def strip_absent_values(value):
+    """Drops fields that Go decodes to their zero value whether they are present or not: `"value": null` in
+    ESC Value objects (those with a trace), and empty `environment` and `type` strings. The golden files were
+    written by a marshaller that omitted them. User data under the *Json fields is left alone."""
+    if isinstance(value, dict):
+        return {key: strip_absent_values(child) for key, child in value.items()
+                if not (key == "value" and child is None and "trace" in value)
+                and not (key in ("environment", "type") and child == "")}
+    if isinstance(value, list):
+        return [strip_absent_values(child) for child in value]
+    return value
+
+
+def decode_golden(data):
+    """An expected.json document, with diagnostics and patches in upstream's test order."""
+    result = decode_json(data)
+    if not isinstance(result, dict):
+        raise ValueError("expected a JSON object")
+    for field in ("check", "eval", "rotate", "rotatePatches"):
+        if field in result:
+            result[field] = strip_absent_values(result[field])
+
+    def position(diagnostic):
+        subject = diagnostic["Subject"]
+        if subject is None:
+            return (0, diagnostic["Summary"], 0, 0, render(diagnostic))
+        start = subject["Start"]
+        return (1, subject["Filename"], start["Line"], start["Column"], render(diagnostic))
+
+    for field in ("loadDiags", "checkDiags", "evalDiags", "rotateDiags"):
+        if field in result:
+            result[field].sort(key=position)
+    if "rotatePatches" in result:
+        result["rotatePatches"].sort(key=lambda patch: patch["DocPath"])
+    return result
+
+
+def differences(expected, actual, path="$"):
+    """The deepest places where two JSON documents differ."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in sorted(expected.keys() | actual.keys()):
+            where = f"{path}[{json.dumps(key)}]"
+            if key not in actual:
+                yield f"{where}: missing, expected {render(expected[key])[:200]}"
+            elif key not in expected:
+                yield f"{where}: unexpected {render(actual[key])[:200]}"
+            else:
+                yield from differences(expected[key], actual[key], where)
+    elif isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            yield from differences(left, right, f"{path}[{index}]")
+    elif not equal(expected, actual):
+        yield f"{path}: expected {render(expected)[:200]}, got {render(actual)[:200]}"
+
+
+def compare_golden(name, golden, go_args, blood, source, env, blood_env, limit):
+    """Compare Blood's whole output with upstream's golden file."""
+    expected = decode_golden(golden)
+    reference = decode_golden(command(go_args, input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env).stdout)
+    if not equal(expected, reference):
+        raise ValueError("the Go reference does not reproduce expected.json: "
+                         + next(differences(expected, reference)))
+    result = command(blood, input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=blood_env)
+    found = list(differences(expected, decode_golden(result.stdout)))
+    if not found:
+        print(f"PASS {name}")
+        return True
+    print(f"FAIL {name}: {len(found)} differences")
+    for line in found[:limit]:
+        print(f"  {line}")
+    return False
 
 
 def invoke(args, source, engine, env):
@@ -183,6 +260,9 @@ def main(mode):
     else:
         parser.add_argument("--check", action="store_true", help="compare symbolic check instead of opening environments")
         parser.add_argument("--rotate", action="store_true", help="compare rotation for the fixtures that request it")
+        parser.add_argument("--golden", action="store_true",
+                            help="compare the whole output with upstream's expected.json, for every mode at once")
+        parser.add_argument("--diffs", type=positive, default=10, help="differences to print per fixture (default: 10)")
     options = parser.parse_args(sys.argv[2:])
 
     with tempfile.TemporaryDirectory(prefix=f"esc-{mode}-") as directory:
@@ -224,6 +304,14 @@ def main(mode):
                 "ESC_CONTEXT": '{"pulumi":{"user":{"id":"USER_123"}}}',
             }
             try:
+                if not bench and options.golden:
+                    golden_env = {"ESC_GOLDEN": "1", "ESC_ROTATE": "1" if settings.get("rotate") else "0"}
+                    if compare_golden(name, (fixture / "expected.json").read_bytes(), go_args + [1], blood, source,
+                                      {**projected_env, **golden_env}, {**blood_env, **golden_env}, options.diffs):
+                        passed += 1
+                    else:
+                        failed += 1
+                    continue
                 expected = invoke(go_args + [1], source, "Go", projected_env)
                 actual = invoke(blood, source, "Blood", blood_env)
                 if not equal(expected, actual):

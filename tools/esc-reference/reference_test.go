@@ -84,6 +84,89 @@ func (r *referenceResult) addDiagnostics(diags syntax.Diagnostics) {
 	}
 }
 
+// referenceGolden has the fields of the expected.json files that upstream's TestEval compares.
+type referenceGolden struct {
+	LoadDiags        syntax.Diagnostics `json:"loadDiags,omitempty"`
+	CheckDiags       syntax.Diagnostics `json:"checkDiags,omitempty"`
+	Check            *esc.Environment   `json:"check,omitempty"`
+	CheckJSON        any                `json:"checkJson,omitempty"`
+	EvalDiags        syntax.Diagnostics `json:"evalDiags,omitempty"`
+	Eval             *esc.Environment   `json:"eval,omitempty"`
+	EvalJSONRedacted any                `json:"evalJsonRedacted,omitempty"`
+	EvalJSONRevealed any                `json:"evalJSONRevealed,omitempty"`
+	RotateDiags      syntax.Diagnostics `json:"rotateDiags,omitempty"`
+	Rotate           *esc.Environment   `json:"rotate,omitempty"`
+	RotateJSON       any                `json:"rotateJson,omitempty"`
+	RotatePatches    []*Patch           `json:"rotatePatches,omitempty"`
+}
+
+func referenceRotatePaths() ([]resource.PropertyPath, error) {
+	var requested []string
+	if raw := os.Getenv("ESC_ROTATE_PATHS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+			return nil, err
+		}
+	}
+	var paths []resource.PropertyPath
+	for _, text := range requested {
+		path, err := resource.ParsePropertyPath(text)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
+// runGolden prints everything upstream's TestEval compares, for any environment.
+func runGolden(name, root string) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	rotatePaths, err := referenceRotatePaths()
+	if err != nil {
+		return err
+	}
+	execContext, err := esc.NewExecContext(map[string]esc.Value{
+		"pulumi": esc.NewValue(map[string]esc.Value{
+			"user": esc.NewValue(map[string]esc.Value{"id": esc.NewValue("USER_123")}),
+		}),
+	})
+	if err != nil {
+		return err
+	}
+	ctx, environments := context.Background(), &testEnvironments{root: root}
+	options := EvalOptions{TraceMode: TraceModeFull}
+
+	var out referenceGolden
+	env, loadDiags, err := LoadYAMLBytes(name, source)
+	if err != nil {
+		return err
+	}
+	out.LoadDiags = loadDiags
+	out.Check, out.CheckDiags = CheckEnvironment(ctx, name, env, rot128{}, testProviders{}, environments, execContext,
+		os.Getenv("ESC_SHOW_SECRETS") == "1", options)
+	if out.Check != nil {
+		out.CheckJSON = esc.NewValue(out.Check.Properties).ToJSON(true)
+	}
+	out.Eval, out.EvalDiags = EvalEnvironment(ctx, name, env, rot128{}, testProviders{}, environments, execContext, options)
+	if out.Eval != nil {
+		out.EvalJSONRedacted = esc.NewValue(out.Eval.Properties).ToJSON(true)
+		out.EvalJSONRevealed = esc.NewValue(out.Eval.Properties).ToJSON(false)
+	}
+	if os.Getenv("ESC_ROTATE") == "1" {
+		var rotation RotationResult
+		out.Rotate, rotation, out.RotateDiags = RotateEnvironment(ctx, name, env, rot128{}, testProviders{}, environments,
+			execContext, rotatePaths, options)
+		out.RotatePatches = rotation.Patches()
+		if out.Rotate != nil {
+			out.RotateJSON = esc.NewValue(out.Rotate.Properties).ToJSON(true)
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
 func runReference(name, root string, repeats int) error {
 	source, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -95,19 +178,9 @@ func runReference(name, root string, repeats int) error {
 	var env *esc.Environment
 	var loadDiags, evalDiags syntax.Diagnostics
 	var rotation RotationResult
-	var rotatePaths []resource.PropertyPath
-	var requested []string
-	if raw := os.Getenv("ESC_ROTATE_PATHS"); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &requested); err != nil {
-			return err
-		}
-	}
-	for _, text := range requested {
-		path, err := resource.ParsePropertyPath(text)
-		if err != nil {
-			return err
-		}
-		rotatePaths = append(rotatePaths, path)
+	rotatePaths, err := referenceRotatePaths()
+	if err != nil {
+		return err
 	}
 	// Traces are not part of the compared output, so do not charge Go for them.
 	options := EvalOptions{TraceMode: TraceModeNone}
@@ -166,7 +239,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "REPEATS must be a positive integer")
 		os.Exit(2)
 	}
-	if err := runReference(os.Args[2], os.Args[3], repeats); err != nil {
+	run := func() error { return runReference(os.Args[2], os.Args[3], repeats) }
+	if os.Getenv("ESC_GOLDEN") == "1" {
+		run = func() error { return runGolden(os.Args[2], os.Args[3]) }
+	}
+	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
