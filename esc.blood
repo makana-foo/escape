@@ -17,6 +17,9 @@ struct State {
     secret: Set<str>,
     unknown: Set<str>,
     final_paths: Set<str>,
+    // Objects as defined, before imports were merged into them: ESC's string
+    // conversion leaves inherited properties out.
+    own: Map<str, std.json.Value>,
     checking: bool,
     show_secrets: bool,
     environment: str,
@@ -96,7 +99,10 @@ priv fn memo(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.j
     let v = expression(mut s, expr, path, depth + 1)
     s.active.remove(path);
     if base is .Some(previous) {
-        if !s.unknown.contains(path) { v = merge(previous, v) }
+        if !s.unknown.contains(path) {
+            if previous.is_object() && v.is_object() { s.own.insert(path.clone(), v.clone()) }
+            v = merge(previous, v)
+        }
     }
     if !charge(v, mut s.budget) { return problem(mut s, path, "evaluation output exceeds its size limit") }
     s.cache.insert(path.clone(), v.clone())
@@ -265,8 +271,34 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
         rebase_metadata(mut s.secret, from, path)
         rebase_metadata(mut s.unknown, from, path)
         rebase_metadata(mut s.final_paths, from, path)
+        rebase_own(mut s, from, path)
     }
     v
+}
+
+priv fn rebase_own(mut s: State, from: str, to: str) {
+    if s.own.len() == 0 { return }
+    let additions = Vec.new<(str, std.json.Value)>()
+    for (key, value) in s.own.entries() {
+        if is_within(key, from) {
+            let suffix = key[from.len()..key.len()]
+            additions.push(("$to$suffix", value.clone()))
+        }
+    }
+    for (key, value) in move additions { s.own.insert(key.clone(), value.clone()) }
+}
+
+priv fn own_view(s: State, value: std.json.Value, path: str) -> std.json.Value {
+    if s.own.len() == 0 || !value.is_object() { return value.clone() }
+    let shape = if s.own.get_view(path) is .Some(defined) { defined.to_owned() } else { value.clone() }
+    let out = std.json.object()
+    if shape is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let child = value.get(keys[i]) ?? std.json.Value.Null
+            out.push(keys[i], own_view(s, child, property_path(path, keys[i])))
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
 }
 
 priv fn is_within(path: str, parent: str) -> bool {
@@ -342,7 +374,7 @@ priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.
         if !secrets.is_empty() { s.secret.insert(path.clone()); }
         if !unknowns.is_empty() { s.unknown.insert(path.clone()); }
         out.push(text[literal..at])
-        out.push(value_string(v))
+        out.push(value_string(own_view(s, v, path)))
         at = parsed.end
         literal = at
     }
@@ -354,6 +386,13 @@ priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.
 priv fn expected_type(mut s: State, path: str, call: str, expected: str, got: std.json.Value) -> std.json.Value {
     diagnose(mut s, call, "expected $expected, got ${type_name(got)}")
     mark_unknown(mut s, path)
+}
+
+// An empty entry is a rejection upstream reports without a message (a `false` schema).
+priv fn report(mut s: State, errors: Vec<str>) {
+    for error in errors {
+        if !error.is_empty() { s.diagnostics.push(error.clone()) }
+    }
 }
 
 priv fn mark_unknown(mut s: State, path: str) -> std.json.Value {
@@ -405,7 +444,7 @@ priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, d
     }
     let errors = schema_errors(inputs, schema.inputs, diagnostic_path(inputs_path))
     if !errors.is_empty() {
-        for error in move errors { s.diagnostics.push(move error) }
+        report(mut s, errors)
         return mark_unknown(mut s, path)
     }
     if s.checking { return mark_unknown(mut s, path) }
@@ -447,7 +486,7 @@ priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: 
         let schema = expression(mut s, schema_expr, property_path(call_path, "schema"), depth + 1)
         let value = expression(mut s, value_expr, path, depth + 1)
         let location = diagnostic_path(property_path(call_path, "value"))
-        for err in schema_errors(value, schema, location) { s.diagnostics.push(err.clone()) }
+        report(mut s, schema_errors(value, schema, location))
         return value
     }
     // Arguments are evaluated at the call's own path, as upstream reports them.
@@ -490,7 +529,7 @@ priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: 
         },
         "fn::toJSON" => std.json.Value.Str(canonical_json(v)),
         "fn::toYAML" => std.json.Value.Str(encode_yaml(v)),
-        "fn::toString" => std.json.Value.Str(value_string(v)),
+        "fn::toString" => std.json.Value.Str(value_string(own_view(s, v, call))),
         "fn::toBase64" => {
             let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
             std.json.Value.Str(encode_base64(text))
@@ -691,7 +730,8 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
     let state = State {
         definitions: definitions.clone(), base: empty_object(), special: empty_object(),
         cache: Map.new<str, std.json.Value>(), active: Set.new<str>(), secret: Set.new<str>(),
-        unknown: Set.new<str>(), final_paths: Set.new<str>(), checking: host.checking,
+        unknown: Set.new<str>(), final_paths: Set.new<str>(), own: Map.new<str, std.json.Value>(),
+        checking: host.checking,
         show_secrets: host.show_secrets, environment: name.clone(), budget: 32 * 1024 * 1024,
         diagnostics: Vec.new<str>(),
     }
@@ -835,6 +875,13 @@ pub fn evaluate_with_host(document: str, name: str, environments: std.json.Value
     host.active.insert(name.clone());
     let result = evaluate_document(mut host, doc, name, 0)
     move result.evaluation
+}
+
+/// The result for a definition that could not be read.
+pub fn syntax_failure(source: str, at: u64) -> Evaluation {
+    let diagnostics = Vec.new<str>()
+    diagnostics.push(yaml_error(source, at))
+    Evaluation { values: empty_object(), secrets: Vec.new<str>(), unknowns: Vec.new<str>(), diagnostics: move diagnostics }
 }
 
 pub fn evaluate_json(document: str) -> Evaluation needs { Providers } fails { std.json.Bad } {

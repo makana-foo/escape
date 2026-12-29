@@ -12,8 +12,13 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     }
     let result = ""
     for i in 0..repetitions {
-        let parsed = esc.yaml_json(source)?
-        let evaluation = esc.evaluate_with_host(parsed, name, environments, context, options)?
+        let evaluation = try {
+            let parsed = esc.yaml_json(source)?
+            esc.evaluate_with_host(parsed, name, environments, context, options)?
+        } catch {
+            std.Malformed { at } => esc.syntax_failure(source, at),
+            _ => ?,
+        }
         if i + 1 == repetitions {
             result = std.json.encode(evaluation)
         }

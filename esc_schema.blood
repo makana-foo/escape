@@ -199,7 +199,7 @@ priv fn schema_ref(root: std.json.Value, reference: str) -> Option<std.json.Valu
 priv fn schema_check(mut errors: Vec<str>, value: std.json.Value, schema: std.json.Value,
                      root: std.json.Value, path: str, ref_depth: u64) {
     if schema is .Bool(accepted) {
-        if !accepted { schema_issue(mut errors, path, "value is not allowed") }
+        if !accepted { errors.push("") }
         return
     }
     if !schema.is_object() { return }
@@ -318,7 +318,8 @@ test "schema reports nested tuple and required errors at their own paths" {
     assert errors[0] == r#"input["an.item"][0].x: expected string, got boolean"#
     assert errors[1] == r#"input["an.item"][0]: missing required properties: y"#
     assert errors[2] == r#"input["an.item"][1]: expected 9"#
-    assert errors[3] == r#"input["an.item"][2]: value is not allowed"#
+    // A `false` schema rejects without a message.
+    assert errors[3] == ""
 }
 
 test "schema discards failed branches on success and rejects ambiguous oneOf" {
