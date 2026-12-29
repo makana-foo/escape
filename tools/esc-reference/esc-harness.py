@@ -21,18 +21,14 @@ PACKAGE = Path("go/common/esc/eval")
 # Each of these requires setup outside the stdin-only Blood protocol. Syntax
 # errors that mention a provider, import, or ciphertext need no such setup.
 SETUP = {
-    "fixture import loader": {
-        "anonymous-environment", "builtin-final", "ciphertext-import", "ciphertext-show-secrets",
-        "import-cycle", "import-cycle-2", "import-invalid", "import-merge", "import-merge-2", "imports",
-        "inline-reference", "inline-reference-cycle", "inline-reference-rotateOnly", "invalid-access",
-        "merge-base", "merge-replace", "merge-unknown", "omnibus",
+    "inline environment references": {
+        "inline-reference", "inline-reference-cycle", "inline-reference-rotateOnly",
     },
     "fixture provider loader": {
         "builtin-combine", "builtin-errs", "builtin-nested-secret", "nested-unknowns-secrets",
         "open", "open-unknown", "schema", "schema-error",
     },
-    "fixture execution context": {"context-interpolation"},
-    "fixture decrypter": {"ciphertext"},
+    "fixture decrypter": {"ciphertext", "ciphertext-import", "ciphertext-show-secrets", "omnibus"},
     "fixture rotators and rotation requests": {"rotate", "rotate-state", "rotate-paths"},
 }
 UNSUPPORTED = {fixture: reason for reason, fixtures in SETUP.items() for fixture in fixtures}
@@ -121,9 +117,9 @@ def render(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def invoke(args, source, engine):
+def invoke(args, source, engine, env):
     try:
-        out = command(args, input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out = command(args, input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         return decode_envelope(out.stdout)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f"{engine} exited {exc.returncode}: {exc.stderr.decode(errors='replace').strip()}") from exc
@@ -137,11 +133,11 @@ def print_diff(expected, actual):
         (render(actual) + "\n").splitlines(keepends=True), fromfile="Go", tofile="Blood"))
 
 
-def timed(args, source, engine, expected, repeats, samples):
+def timed(args, source, engine, expected, repeats, samples, env):
     durations = []
     for _ in range(samples):
         start = time.perf_counter_ns()
-        out = command(args + [repeats], input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out = command(args + [repeats], input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         durations.append((time.perf_counter_ns() - start) / repeats)
         envelope = decode_envelope(out.stdout)
         if not equal(expected, envelope):
@@ -199,10 +195,20 @@ def main(mode):
             source = (fixture / "env.yaml").read_bytes()
             overrides = fixture / "overrides.json"
             settings = json.loads(overrides.read_bytes()) if overrides.exists() else {}
-            go_args = [go, "--esc-reference", settings.get("rootEnvironment") or name, fixture]
+            root_name = settings.get("rootEnvironment") or name
+            go_args = [go, "--esc-reference", root_name, fixture]
+            blood_env = {
+                **os.environ,
+                "ESC_NAME": root_name,
+                "ESC_ENVIRONMENTS": json.dumps({
+                    path.relative_to(fixture).with_suffix("").as_posix(): path.read_text(encoding="utf-8")
+                    for path in fixture.rglob("*.yaml") if path != fixture / "env.yaml"
+                }),
+                "ESC_CONTEXT": '{"pulumi":{"user":{"id":"USER_123"}}}',
+            }
             try:
-                expected = invoke(go_args + [1], source, "Go")
-                actual = invoke(blood, source, "Blood")
+                expected = invoke(go_args + [1], source, "Go", go_env)
+                actual = invoke(blood, source, "Blood", blood_env)
                 if not equal(expected, actual):
                     print(f"FAIL {name}: different projected output")
                     print_diff(expected, actual)
@@ -211,8 +217,8 @@ def main(mode):
                 if bench:
                     if expected["diagnostics"]:
                         raise ValueError("fixture evaluates with diagnostics; choose a successful workload")
-                    go_time = timed(go_args, source, "Go", expected, options.repeats, options.samples)
-                    blood_time = timed(blood, source, "Blood", actual, options.repeats, options.samples)
+                    go_time = timed(go_args, source, "Go", expected, options.repeats, options.samples, go_env)
+                    blood_time = timed(blood, source, "Blood", actual, options.repeats, options.samples, blood_env)
                     print(f"{name}: Go {go_time:,.0f} ns/op; Blood {blood_time:,.0f} ns/op; "
                           f"Blood/Go {blood_time / go_time:.2f}x")
                 else:
