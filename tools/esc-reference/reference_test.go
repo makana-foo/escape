@@ -109,6 +109,8 @@ func runReference(name, root string, repeats int) error {
 		}
 		rotatePaths = append(rotatePaths, path)
 	}
+	// Traces are not part of the compared output, so do not charge Go for them.
+	options := EvalOptions{TraceMode: TraceModeNone}
 	for range repeats {
 		execContext, err := esc.NewExecContext(map[string]esc.Value{
 			"pulumi": esc.NewValue(map[string]esc.Value{
@@ -125,12 +127,12 @@ func runReference(name, root string, repeats int) error {
 		loadDiags = diags
 		if decl != nil {
 			if os.Getenv("ESC_ROTATE") == "1" {
-				env, rotation, evalDiags = RotateEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, rotatePaths, EvalOptions{})
+				env, rotation, evalDiags = RotateEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, rotatePaths, options)
 			} else if os.Getenv("ESC_CHECK") == "1" {
 				showSecrets := os.Getenv("ESC_SHOW_SECRETS") == "1"
-				env, evalDiags = CheckEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, showSecrets, EvalOptions{})
+				env, evalDiags = CheckEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, showSecrets, options)
 			} else {
-				env, evalDiags = EvalEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, EvalOptions{})
+				env, evalDiags = EvalEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, options)
 			}
 		}
 	}

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Blood checks and tests, then every upstream evaluator fixture against the
+# pinned Go evaluator in open, check and rotate modes.
+set -eu
+cd "$(dirname -- "$0")/.."
+
+blood check
+blood test
+
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+blood build esc_fixture.main --release -o "$temp/esc"
+for mode in open check rotate; do
+    echo "== $mode"
+    flag=""
+    [ "$mode" = open ] || flag="--$mode"
+    scripts/esc-conformance --blood-bin "$temp/esc" $flag
+done

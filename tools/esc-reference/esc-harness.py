@@ -18,10 +18,6 @@ VERSION = "v3.283.0"
 REVISION = "7642fa4892ea3fea59d47b1d54c40b87c85d41e2"
 SUM = "h1:dMhvJz+ClwXqf//NOfGxpV8TJwdm1DDPQD6CiQkhxuQ="
 PACKAGE = Path("go/common/esc/eval")
-# Each of these requires setup outside the stdin-only Blood protocol. Syntax
-# errors that mention a provider, import, or ciphertext need no such setup.
-SETUP = {}
-UNSUPPORTED = {fixture: reason for reason, fixtures in SETUP.items() for fixture in fixtures}
 FIELDS = {"values", "secrets", "unknowns", "diagnostics"}
 # Present only when a rotation produced new state.
 OPTIONAL_FIELDS = {"patches"}
@@ -150,15 +146,14 @@ def main(mode):
     bench = mode == "bench"
     parser = argparse.ArgumentParser(prog=f"esc-{mode}")
     parser.add_argument("fixtures", nargs="*", metavar="FIXTURE", help=(
-        "benchmark fixture names (default: literals, interp, builtin-concat)" if bench else
+        "benchmark fixture names (default: a spread of diagnostic-free fixtures)" if bench else
         "upstream evaluator fixture names (default: all)"))
-    parser.add_argument("--blood-bin", type=Path, help="use a prebuilt Blood CLI instead of building it")
+    parser.add_argument("--blood-bin", type=Path, help="use a prebuilt esc_fixture binary instead of building it")
     if bench:
-        parser.add_argument("--repeats", type=positive, default=200, help="evaluations per process (default: 200)")
+        parser.add_argument("--repeats", type=positive, default=5000,
+                            help="evaluations per process, enough to amortize startup (default: 5000)")
         parser.add_argument("--samples", type=positive, default=3, help="processes per engine (default: 3)")
-        parser.add_argument("--upstream", action="store_true", help="also run the Go-only upstream import/provider benchmark")
     else:
-        parser.add_argument("--strict", action="store_true", help="treat unsupported fixture setup as a failure")
         parser.add_argument("--check", action="store_true", help="compare symbolic check instead of opening environments")
         parser.add_argument("--rotate", action="store_true", help="compare rotation for the fixtures that request it")
     options = parser.parse_args(sys.argv[2:])
@@ -168,25 +163,17 @@ def main(mode):
         go, package, go_env = prepare_go(temp)
         fixtures = package / "testdata/eval"
         available = {path.name for path in fixtures.iterdir() if (path / "expected.json").is_file()}
-        names = options.fixtures or (["literals", "interp", "builtin-concat"] if bench else sorted(available))
+        names = options.fixtures or (["literals", "interp", "builtin-concat", "builtin-toYAML",
+                                      "secret-objects", "open", "import-merge"] if bench else sorted(available))
         missing = set(names) - available
         if missing:
             parser.error("unknown fixture(s): " + ", ".join(sorted(missing)))
         if not bench:
             command([go, "-test.run=^TestEval$"], cwd=package, env=go_env)
-        elif options.upstream:
-            print("Go-only upstream benchmark (Blood lacks its fixture imports and providers)", flush=True)
-            command([go, "-test.run=^$", "-test.bench=^BenchmarkEval$", f"-test.benchtime={options.repeats}x"],
-                    cwd=package, env=go_env)
 
-        blood = [prepare_blood(temp, options.blood_bin)] if any(name not in UNSUPPORTED for name in names) else None
-        passed = failed = skipped = 0
+        blood = [prepare_blood(temp, options.blood_bin)]
+        passed = failed = 0
         for name in names:
-            reason = UNSUPPORTED.get(name)
-            if reason:
-                print(f"SKIP {name}: Blood CLI cannot supply {reason}")
-                skipped += 1
-                continue
             fixture = fixtures / name
             source = (fixture / "env.yaml").read_bytes()
             overrides = fixture / "overrides.json"
@@ -230,8 +217,8 @@ def main(mode):
             except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                 print(f"FAIL {name}: {exc}")
                 failed += 1
-        print(f"{passed} passed, {failed} failed, {skipped} skipped")
-        return int(bool(failed or (skipped and (bench or options.fixtures or options.strict))))
+        print(f"{passed} passed, {failed} failed")
+        return int(bool(failed))
 
 
 if __name__ == "__main__":
