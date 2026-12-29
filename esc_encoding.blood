@@ -1,0 +1,303 @@
+namespace esc
+
+pub fn encode_base64(value: str) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let at = 0u64
+    while at < value.len() {
+        let a = value.byte(at).to_u64()
+        let has_b = at + 1 < value.len()
+        let has_c = at + 2 < value.len()
+        let b = if has_b { value.byte(at + 1).to_u64() } else { 0u64 }
+        let c = if has_c { value.byte(at + 2).to_u64() } else { 0u64 }
+        let x = a / 4
+        let y = (a % 4) * 16 + b / 16
+        out.push(alphabet[x..x + 1])
+        out.push(alphabet[y..y + 1])
+        if has_b {
+            let z = (b % 16) * 4 + c / 64
+            out.push(alphabet[z..z + 1])
+        } else { out.push("=") }
+        if has_c {
+            let w = c % 64
+            out.push(alphabet[w..w + 1])
+        } else { out.push("=") }
+        at = at + 3
+    }
+    out
+}
+
+priv fn base64_digit(byte: u8) -> u32 {
+    let b = byte.to_u32()
+    if b >= 65 && b <= 90 { return b - 65 }
+    if b >= 97 && b <= 122 { return b - 97 + 26 }
+    if b >= 48 && b <= 57 { return b - 48 + 52 }
+    if b == 43 { return 62 }
+    if b == 47 { return 63 }
+    64
+}
+
+pub fn decode_base64(value: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(value.len() / 4 * 3)
+    let bits = 0u32
+    let count = 0u64
+    let padding = 0u64
+    let tail = 0u64
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        // Go's standard alphabet ignores only CR and LF and requires padding.
+        if byte == 13 || byte == 10 { continue }
+        if byte == 61 {
+            if count < 2 || count + padding == 4 { fail std.Malformed { at } }
+            if padding == 0 { tail = at }
+            padding = padding + 1
+            continue
+        }
+        let digit = base64_digit(byte)
+        if digit == 64 || padding != 0 { fail std.Malformed { at } }
+        if count == 0 { tail = at }
+        bits = bits * 64 + digit
+        count = count + 1
+        if count == 4 {
+            out.push_byte((bits / 65536).to_u8())
+            out.push_byte((bits / 256 % 256).to_u8())
+            out.push_byte((bits % 256).to_u8())
+            bits = 0
+            count = 0
+        }
+    }
+    if count != 0 {
+        if count + padding != 4 { fail std.Malformed { at: tail } }
+        if count == 2 {
+            out.push_byte((bits / 16).to_u8())
+        } else {
+            out.push_byte((bits / 1024).to_u8())
+            out.push_byte((bits / 4 % 256).to_u8())
+        }
+    }
+    // ESC exports the decoded Go string as UTF-8 JSON, replacing invalid bytes.
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn yaml_digit(byte: u8) -> bool { byte >= 48 && byte <= 57 }
+
+priv fn yaml_ambiguous(text: str) -> bool {
+    match text {
+        "" | "~" | "<<" | "null" | "Null" | "NULL" |
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" |
+        "y" | "Y" | "n" | "N" | "yes" | "Yes" | "YES" | "no" | "No" | "NO" |
+        "on" | "On" | "ON" | "off" | "Off" | "OFF" |
+        ".nan" | ".NaN" | ".NAN" | ".inf" | ".Inf" | ".INF" |
+        "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF" => { return true },
+        _ => {},
+    }
+    let start = if text.starts_with("+") || text.starts_with("-") { 1u64 } else { 0u64 }
+    if start == text.len() { return false }
+    let first = text.byte(start)
+    if !yaml_digit(first) && first != 46 { return false }
+    if text.contains("_") {
+        let number = text.replace("_", "")
+        if yaml_number(number, start) { return true }
+    } else if yaml_number(text, start) { return true }
+    // Reserve date-like scalars and legacy sexagesimal numbers for string output.
+    if start == 0 && text.len() >= 8 && text.byte(4) == 45 {
+        if yaml_digit(text.byte(1)) && yaml_digit(text.byte(2)) && yaml_digit(text.byte(3)) && yaml_digit(text.byte(5)) {
+            return true
+        }
+    }
+    if !yaml_digit(first) || !text.contains(":") { return false }
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if !yaml_digit(b) && b != 58 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn yaml_number(text: str, start: u64) -> bool {
+    let parsed = try { let _ = std.num.parse_f64(text)?; true } catch {
+        std.Malformed { .. } => false
+    }
+    if parsed { return true }
+    let body = text[start..text.len()]
+    if body.len() > 2 && body.byte(0) == 48 {
+        let base = match body.byte(1) {
+            98 | 66 => 2u8,
+            111 | 79 => 8u8,
+            120 | 88 => 16u8,
+            _ => 0u8,
+        }
+        if base != 0 {
+            for i in 2..body.len() {
+                let b = body.byte(i)
+                if yaml_digit(b) && b - 48 < base { continue }
+                if base == 16 && ((b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { continue }
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn yaml_indent(mut out: str, width: u64) {
+    for _ in 0..width { out.push(" ") }
+}
+
+priv fn yaml_literal(mut out: str, text: str, indent: u64) {
+    out.push("|")
+    if text.starts_with(" ") || text.starts_with("\n") { out.push("4") }
+    if !text.ends_with("\n") { out.push("-") }
+    else if text.len() == 1 || text.ends_with("\n\n") { out.push("+") }
+    out.push("\n")
+    let start = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10 {
+            if i != start {
+                yaml_indent(mut out, indent)
+                out.push(text[start..i])
+            }
+            out.push("\n")
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        yaml_indent(mut out, indent)
+        out.push(text[start..text.len()])
+        out.push("\n")
+    }
+}
+
+priv fn yaml_special(c: u32) -> bool {
+    (c < 32 && c != 9 && c != 10) || (c >= 127 && c <= 159) ||
+    c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0xFFFE || c == 0xFFFF
+}
+
+priv fn yaml_double(mut out: str, text: str) {
+    let hex = "0123456789ABCDEF"
+    let at = 0u64
+    out.push("\"")
+    for c in text.chars() {
+        let end = at + 1
+        while !text.is_char_boundary(end) { end = end + 1 }
+        match c {
+            0 => out.push("\\0"),
+            7 => out.push("\\a"),
+            8 => out.push("\\b"),
+            10 => out.push("\\n"),
+            11 => out.push("\\v"),
+            12 => out.push("\\f"),
+            13 => out.push("\\r"),
+            27 => out.push("\\e"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            133 => out.push("\\N"),
+            0x2028 => out.push("\\L"),
+            0x2029 => out.push("\\P"),
+            _ => {
+                if yaml_special(c) {
+                    let divisor = if c <= 255 { 16u32 } else { 4096u32 }
+                    if c <= 255 { out.push("\\x") } else { out.push("\\u") }
+                    while divisor != 0 {
+                        let digit = (c / divisor % 16).to_u64()
+                        out.push(hex[digit..digit + 1])
+                        divisor = divisor / 16
+                    }
+                } else { out.push(text[at..end]) }
+            },
+        }
+        at = end
+    }
+    out.push("\"")
+}
+
+// Returns true when a literal scalar already emitted its terminating newline.
+priv fn yaml_string(mut out: str, text: str, indent: u64, key: bool) -> bool {
+    let newline = text.contains("\n")
+    let double = false
+    for c in text.chars() {
+        if yaml_special(c) || (c == 9 && !newline) { double = true }
+    }
+    if newline && !key && !double && !text.ends_with(" ") && !text.contains(" \n") {
+        yaml_literal(mut out, text, indent)
+        return true
+    }
+    if double || newline || yaml_ambiguous(text) {
+        yaml_double(mut out, text)
+        return false
+    }
+    let first = text.byte(0)
+    let quote = text.starts_with("---") || text.starts_with("...") || text.starts_with(" ") || text.ends_with(" ")
+    if first < 128 && "#,[]{}&*!|>'\"%@`".contains(text[0..1]) {
+        quote = true
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if (byte == 58 || (i == 0 && (byte == 45 || byte == 63))) &&
+            (i + 1 == text.len() || text.byte(i + 1) == 32) { quote = true }
+        if byte == 35 && (i == 0 || text.byte(i - 1) == 32) { quote = true }
+    }
+    if quote {
+        out.push("'")
+        out.push(text.replace("'", "''"))
+        out.push("'")
+    } else { out.push(text) }
+    false
+}
+
+priv fn yaml_collection(value: std.json.Value) -> bool {
+    (value.is_array() || value.is_object()) && value.len() != 0
+}
+
+priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first: bool) {
+    match value {
+        .Str(text) => {
+            if !yaml_string(mut out, text, indent, false) { out.push("\n") }
+        },
+        .List(items) => {
+            if items.len() == 0 { out.push("[]\n") }
+            for i in 0..items.len() {
+                if i != 0 || !inline_first { yaml_indent(mut out, indent) }
+                out.push("- ")
+                let item = items[i]
+                yaml_node(mut out, item, indent + 2, true)
+            }
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push("{}\n") }
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            for i in 0..order.len() {
+                if i != 0 || !inline_first { yaml_indent(mut out, indent) }
+                let index = order[i]
+                yaml_string(mut out, keys[index], 0, true);
+                out.push(":")
+                let item = values[index]
+                let child = indent / 4 * 4 + 4
+                if yaml_collection(item) {
+                    out.push("\n")
+                    yaml_node(mut out, item, child, false)
+                } else {
+                    out.push(" ")
+                    yaml_node(mut out, item, child, true)
+                }
+            }
+        },
+        .Number(_) => {
+            // Upstream marshals json.Number as its underlying Go string.
+            out.push("\"")
+            out.push(value.encode())
+            out.push("\"\n")
+        },
+        _ => {
+            out.push(value.encode())
+            out.push("\n")
+        },
+    }
+}
+
+pub fn encode_yaml(value: std.json.Value) -> str {
+    let out = ""
+    yaml_node(mut out, value, if yaml_collection(value) { 0u64 } else { 4u64 }, true)
+    out
+}

@@ -1,0 +1,406 @@
+namespace esc
+
+struct Line {
+    indent: u64,
+    offset: u64,
+    text: str,
+    newline: bool,
+}
+
+priv fn yaml_space(c: u8) -> bool { c == 32 || c == 9 }
+
+priv fn skip_space(text: str, mut at: u64) {
+    while at < text.len() && yaml_space(text.byte(at)) { at = at + 1 }
+}
+
+priv fn skip_lines(lines: Vec<Line>, mut at: u64) {
+    while at < lines.len() {
+        let line = lines[at]
+        let start = line.indent
+        skip_space(line.text, mut start)
+        if start < line.text.len() && line.text.byte(start) != 35 { break }
+        at = at + 1
+    }
+}
+
+priv fn mapping_colon(text: str) -> u64 {
+    let quote = 0u8
+    let escaped = false
+    if !text.is_empty() && (text.byte(0) == 91 || text.byte(0) == 123) { return text.len() }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped { escaped = false; continue }
+        if quote == 34 && c == 92 { escaped = true; continue }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if i == 0 && (c == 34 || c == 39) {
+            quote = c
+        } else if c == 39 && i > 0 && text.byte(0) == 39 && text.byte(i - 1) == 39 {
+            quote = c
+        } else if c == 35 && (i == 0 || yaml_space(text.byte(i - 1))) {
+            break
+        } else if c == 58 && (i + 1 == text.len() || yaml_space(text.byte(i + 1))) {
+            return i
+        }
+    }
+    text.len()
+}
+
+priv fn yaml_escape(text: str, mut at: u64, offset: u64) -> u32 fails { std.Malformed } {
+    if at == text.len() { fail std.Malformed { at: offset + at } }
+    let c = text.byte(at)
+    at = at + 1
+    let digits = match c { 120 => 2u64, 117 => 4u64, 85 => 8u64, _ => 0u64 }
+    if digits != 0 {
+        let code = 0u32
+        for _ in 0..digits {
+            if at == text.len() { fail std.Malformed { at: offset + at } }
+            let b = text.byte(at).to_u32()
+            let digit = if b >= 48 && b <= 57 { b - 48 }
+                else if b >= 65 && b <= 70 { b - 55 }
+                else if b >= 97 && b <= 102 { b - 87 }
+                else { fail std.Malformed { at: offset + at } }
+            if code > 0x10ffff { fail std.Malformed { at: offset + at } }
+            code = code * 16 + digit
+            at = at + 1
+        }
+        return code
+    }
+    match c {
+        48 => 0, 97 => 7, 98 => 8, 9 | 116 => 9, 110 => 10, 118 => 11,
+        102 => 12, 114 => 13, 101 => 27, 32 | 34 | 47 | 92 => c.to_u32(),
+        78 => 0x85, 95 => 0xa0, 76 => 0x2028, 80 => 0x2029,
+        _ => fail std.Malformed { at: offset + at - 1 },
+    }
+}
+
+priv fn quoted(text: str, mut at: u64, offset: u64) -> str fails { std.Malformed } {
+    let quote = text.byte(at)
+    at = at + 1
+    let start = at
+    let value = ""
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == quote {
+            value.push(text[start..at])
+            at = at + 1
+            if quote != 39 || at == text.len() || text.byte(at) != quote { return value }
+            value.push("'")
+            at = at + 1
+            start = at
+        } else if c == 92 && quote == 34 {
+            value.push(text[start..at])
+            at = at + 1
+            if at < text.len() && (text.byte(at) == 10 || text.byte(at) == 13) {
+                if text.byte(at) == 13 { at = at + 1 }
+                if at == text.len() || text.byte(at) != 10 { fail std.Malformed { at: offset + at } }
+                at = at + 1
+                skip_space(text, mut at)
+            } else {
+                let code = yaml_escape(text, mut at, offset)?
+                if code >= 0xd800 && code <= 0xdbff && at + 1 < text.len() && text.byte(at) == 92 && text.byte(at + 1) == 117 {
+                    at = at + 1
+                    let low = yaml_escape(text, mut at, offset)?
+                    if low < 0xdc00 || low > 0xdfff { fail std.Malformed { at: offset + at } }
+                    code = 0x10000 + (code - 0xd800) * 1024 + low - 0xdc00
+                }
+                if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail std.Malformed { at: offset + at } }
+                std.text.push_scalar(mut value, code)
+            }
+            start = at
+        } else if c == 10 || c == 13 {
+            let end = at
+            while end > start && yaml_space(text.byte(end - 1)) { end = end - 1 }
+            value.push(text[start..end])
+            let breaks = 0u64
+            while at < text.len() && (text.byte(at) == 10 || text.byte(at) == 13) {
+                if text.byte(at) == 13 { at = at + 1 }
+                if at == text.len() || text.byte(at) != 10 { fail std.Malformed { at: offset + at } }
+                at = at + 1
+                breaks = breaks + 1
+                skip_space(text, mut at)
+            }
+            if breaks == 1 { value.push(" ") }
+            else { for _ in 1..breaks { value.push("\n") } }
+            start = at
+        } else { at = at + 1 }
+    }
+    fail std.Malformed { at: offset + at }
+}
+
+priv fn scalar(mut out: std.json.Writer, value: str, at: u64) fails { std.Malformed } {
+    if value.starts_with("*") || value.starts_with("&") || value.starts_with("!") {
+        fail std.Malformed { at }
+    }
+    match value {
+        "" | "~" | "null" | "Null" | "NULL" => out.null(),
+        "true" | "True" | "TRUE" => out.bool(true),
+        "false" | "False" | "FALSE" => out.bool(false),
+        _ => {
+            let first = value.byte(0)
+            if (first >= 48 && first <= 57) || first == 45 {
+                try { out.raw(value)? } catch { std.json.Bad { .. } => out.str(value) }
+            } else { out.str(value) }
+        },
+    }
+}
+
+priv fn flow_space(text: str, mut at: u64) {
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == 35 {
+            while at < text.len() && text.byte(at) != 10 { at = at + 1 }
+        } else if yaml_space(c) || c == 10 || c == 13 { at = at + 1 }
+        else { return }
+    }
+}
+
+priv fn flow_delimiter(c: u8) -> bool { c == 44 || c == 91 || c == 93 || c == 123 || c == 125 }
+
+priv fn plain_end(text: str, start: u64, flow: bool, key: bool) -> u64 {
+    let at = start
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == 10 || c == 13 || (flow && flow_delimiter(c)) { break }
+        if c == 35 && (at == start || yaml_space(text.byte(at - 1))) { break }
+        if flow && key && c == 58 && (at + 1 == text.len() || yaml_space(text.byte(at + 1)) || flow_delimiter(text.byte(at + 1))) { break }
+        at = at + 1
+    }
+    at
+}
+
+priv fn flow_value(mut out: std.json.Writer, text: str, mut at: u64, depth: u64) fails { std.Malformed } {
+    if at == text.len() || depth == 128 { fail std.Malformed { at } }
+    let c = text.byte(at)
+    if c == 34 || c == 39 {
+        out.str(quoted(text, mut at, 0)?)
+    } else if c == 91 || c == 123 {
+        let array = c == 91
+        let close = if array { 93u8 } else { 125u8 }
+        if array { out.begin_array() } else { out.begin_object() }
+        at = at + 1
+        flow_space(text, mut at)
+        while at < text.len() && text.byte(at) != close {
+            if !array {
+                let start = at
+                if text.byte(at) == 34 || text.byte(at) == 39 {
+                    out.key(quoted(text, mut at, 0)?)
+                } else {
+                    at = plain_end(text, start, true, true)
+                    if at == start { fail std.Malformed { at } }
+                    out.key(text[start..at].trim())
+                }
+                flow_space(text, mut at)
+                if at == text.len() || text.byte(at) != 58 { fail std.Malformed { at } }
+                at = at + 1
+                flow_space(text, mut at)
+            }
+            if !array && at < text.len() && (text.byte(at) == close || text.byte(at) == 44) { out.null() }
+            else { flow_value(mut out, text, mut at, depth + 1)? }
+            flow_space(text, mut at)
+            if at == text.len() || text.byte(at) == close { break }
+            if text.byte(at) != 44 { fail std.Malformed { at } }
+            at = at + 1
+            flow_space(text, mut at)
+        }
+        if at == text.len() { fail std.Malformed { at } }
+        at = at + 1
+        if array { out.end_array() } else { out.end_object() }
+    } else {
+        let start = at
+        at = plain_end(text, start, true, false)
+        if at == start { fail std.Malformed { at } }
+        scalar(mut out, text[start..at].trim(), start)?
+    }
+}
+
+priv fn sequence(text: str) -> bool {
+    !text.is_empty() && text.byte(0) == 45 && (text.len() == 1 || yaml_space(text.byte(1)))
+}
+
+priv fn block_scalar(mut out: std.json.Writer, lines: Vec<Line>, mut at: u64, header: str, offset: u64, parent: u64) fails { std.Malformed } {
+    let folded = header.byte(0) == 62
+    let chomp = 0u8
+    let indicator = 0u64
+    let i = 1u64
+    while i < header.len() && !yaml_space(header.byte(i)) {
+        let c = header.byte(i)
+        if (c == 43 || c == 45) && chomp == 0 { chomp = c }
+        else if c >= 49 && c <= 57 && indicator == 0 { indicator = c.to_u64() - 48 }
+        else { fail std.Malformed { at: offset + i } }
+        i = i + 1
+    }
+    skip_space(header, mut i)
+    if i < header.len() && header.byte(i) != 35 { fail std.Malformed { at: offset + i } }
+    let indent = parent + indicator
+    if indicator == 0 {
+        let first = at
+        while first < lines.len() && lines[first].indent == lines[first].text.len() { first = first + 1 }
+        if first < lines.len() && lines[first].indent > parent { indent = lines[first].indent }
+        else { indent = parent + 1 }
+    }
+    let value = ""
+    let pending = 0u64
+    let previous = false
+    let previous_indented = false
+    while at < lines.len() {
+        let line = lines[at]
+        let empty = line.indent == line.text.len()
+        if !empty && line.indent < indent { break }
+        if line.text.len() > indent {
+            let indented = line.indent > indent || line.text.byte(indent) == 9
+            if folded && previous && !previous_indented && !indented {
+                if pending == 1 { value.push(" ") }
+                else { for _ in 1..pending { value.push("\n") } }
+            } else { for _ in 0..pending { value.push("\n") } }
+            pending = 0
+            value.push(line.text[indent..line.text.len()])
+            previous = true
+            previous_indented = indented
+        }
+        if line.newline { pending = pending + 1 }
+        at = at + 1
+    }
+    if chomp == 43 { for _ in 0..pending { value.push("\n") } }
+    else if chomp != 45 && previous && pending > 0 { value.push("\n") }
+    out.str(value)
+}
+
+priv fn inline_value(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, rest: str, offset: u64, indent: u64, depth: u64) fails { std.Malformed } {
+    let first = rest.byte(0)
+    if first == 124 || first == 62 {
+        block_scalar(mut out, lines, mut at, rest, offset, indent)?
+    } else if first == 91 || first == 123 || first == 34 || first == 39 {
+        let end = offset
+        flow_value(mut out, source, mut end, depth)?
+        while at < lines.len() && lines[at].offset < end { at = at + 1 }
+        let last = lines[at - 1]
+        let limit = last.offset + last.text.len()
+        let tail = end
+        while tail < limit && yaml_space(source.byte(tail)) { tail = tail + 1 }
+        if tail < limit && (tail == end || source.byte(tail) != 35) { fail std.Malformed { at: tail } }
+    } else {
+        let end = plain_end(rest, 0, false, false)
+        scalar(mut out, rest[0..end].trim(), offset)?
+    }
+}
+
+priv fn block_item(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, start: u64, line: Line, array: bool, indent: u64, depth: u64) fails { std.Malformed } {
+    let pos = start
+    skip_space(line.text, mut pos)
+    let rest = line.text[pos..line.text.len()]
+    if rest.is_empty() || rest.starts_with("#") {
+        skip_lines(lines, mut at)
+        if at < lines.len() && (lines[at].indent > indent || (!array && lines[at].indent == indent && sequence(lines[at].text[indent..lines[at].text.len()]))) {
+            block(mut out, source, lines, mut at, depth + 1)?
+        } else { out.null() }
+    } else if array && mapping_colon(rest) < rest.len() {
+        if depth == 127 { fail std.Malformed { at: line.offset + pos } }
+        out.begin_object()
+        mapping_item(mut out, source, lines, mut at, line, pos, depth + 1)?
+        skip_lines(lines, mut at)
+        while at < lines.len() && lines[at].indent == pos {
+            let next = lines[at]
+            at = at + 1
+            mapping_item(mut out, source, lines, mut at, next, pos, depth + 1)?
+            skip_lines(lines, mut at)
+        }
+        out.end_object()
+    } else {
+        inline_value(mut out, source, lines, mut at, rest, line.offset + pos, indent, depth)?
+    }
+}
+
+priv fn mapping_item(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, line: Line, indent: u64, depth: u64) fails { std.Malformed } {
+    let text = line.text[indent..line.text.len()]
+    let colon = mapping_colon(text)
+    if colon == 0 || colon == text.len() { fail std.Malformed { at: line.offset + indent } }
+    let raw_key = text[0..colon].trim()
+    if raw_key.starts_with("\"") || raw_key.starts_with("'") {
+        let end = 0u64
+        let key = quoted(raw_key, mut end, line.offset + indent)?
+        if end != raw_key.len() { fail std.Malformed { at: line.offset + indent + end } }
+        out.key(key)
+    } else { out.key(raw_key) }
+    block_item(mut out, source, lines, mut at, indent + colon + 1, line, false, indent, depth)?
+}
+
+priv fn block(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, depth: u64) fails { std.Malformed } {
+    let first = lines[at]
+    let indent = first.indent
+    let text = first.text[indent..first.text.len()]
+    if depth == 128 || (indent == 0 && (text.trim() == "---" || text.trim() == "...")) {
+        fail std.Malformed { at: first.offset + indent }
+    }
+    let array = sequence(text)
+    if !array && mapping_colon(text) == text.len() {
+        at = at + 1
+        inline_value(mut out, source, lines, mut at, text, first.offset + indent, indent, depth)?
+        return
+    }
+    if array { out.begin_array() } else { out.begin_object() }
+    while at < lines.len() && lines[at].indent == indent {
+        let line = lines[at]
+        let item = line.text[indent..line.text.len()]
+        if array && !sequence(item) { break }
+        at = at + 1
+        if array { block_item(mut out, source, lines, mut at, indent + 1, line, true, indent, depth)? }
+        else { mapping_item(mut out, source, lines, mut at, line, indent, depth)? }
+        skip_lines(lines, mut at)
+    }
+    if array { out.end_array() } else { out.end_object() }
+}
+
+pub fn yaml_json(source: str) -> str fails { std.Malformed } {
+    let lines = Vec.new<Line>()
+    let offset = 0u64
+    while offset < source.len() {
+        let end = source.find_from("\n", offset) ?? source.len()
+        let newline = end < source.len()
+        let content_end = if end > offset && source.byte(end - 1) == 13 { end - 1 } else { end }
+        let text = source[offset..content_end].clone()
+        let indent = 0u64
+        while indent < text.len() && text.byte(indent) == 32 { indent = indent + 1 }
+        lines.push(Line { indent, offset, text: move text, newline })
+        offset = if newline { end + 1 } else { end }
+    }
+    let at = 0u64
+    skip_lines(lines, mut at)
+    if at < lines.len() && lines[at].indent == 0 && lines[at].text.trim() == "---" {
+        at = at + 1
+        skip_lines(lines, mut at)
+    }
+    if at == lines.len() { return "{}" }
+    let out = std.json.Writer.new()
+    block(mut out, source, lines, mut at, 0)?
+    skip_lines(lines, mut at)
+    if at != lines.len() { fail std.Malformed { at: lines[at].offset + lines[at].indent } }
+    std.json.Writer.finish(move out)
+}
+
+test "nested YAML retains exact integers and quoted strings" {
+    let json = yaml_json("values:\n  data:\n    - 9007199254740993\n    - 'false'\n    - False\n")?
+    assert json == r#"{"values":{"data":[9007199254740993,"false",false]}}"#
+}
+
+test "trailing document is rejected" {
+    let accepted = try { let _ = yaml_json("values: {}\n---\nvalues: {}\n")?; true } catch {
+        std.Malformed { .. } => false
+    }
+    assert !accepted
+}
+
+test "flow collections retain YAML strings and punctuation" {
+    let json = yaml_json("values: { a: [ hello, 'it''s literal', 9007199254740993,\n    { \"\\\"baz\": merp, fn::secret: true }, # comment\n    ], b: \"\\x41\" }\n")?
+    assert json == r#"{"values":{"a":["hello","it's literal",9007199254740993,{"\"baz":"merp","fn::secret":true}],"b":"A"}}"#
+}
+
+test "compact array mappings honor both mapping and sequence indentation" {
+    let json = yaml_json("imports:\n- a:\n    merge: false\n  b: { merge: true }\n- c\nvalues:\n  greeting: hello # ignored: comment\n")?
+    assert json == r#"{"imports":[{"a":{"merge":false},"b":{"merge":true}},"c"],"values":{"greeting":"hello"}}"#
+}
+
+test "block scalars retain content, folding and chomping" {
+    let json = yaml_json("literal: |2-\r\n  # data  \r\n\r\n    deeper\r\nfolded: >\r\n  one\r\n  two\r\n\r\n  three\r\n\r\nkept: |+\r\n  last\r\n\r\n")?
+    assert json == "{\"literal\":\"# data  \\n\\n  deeper\",\"folded\":\"one two\\nthree\\n\",\"kept\":\"last\\n\\n\"}"
+}

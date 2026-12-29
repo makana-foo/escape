@@ -1,0 +1,524 @@
+namespace esc
+
+@derive(std.Json)
+pub struct Evaluation {
+    values: std.json.Value,
+    secrets: Vec<str>,
+    unknowns: Vec<str>,
+    diagnostics: Vec<str>,
+}
+
+struct State {
+    definitions: std.json.Value,
+    base: std.json.Value,
+    special: std.json.Value,
+    cache: Map<str, std.json.Value>,
+    active: Set<str>,
+    secret: Set<str>,
+    unknown: Set<str>,
+    diagnostics: Vec<str>,
+}
+
+priv fn problem(mut s: State, path: str, message: str) -> std.json.Value {
+    let at = if path.starts_with("[") { "values$path" }
+             else if !path.is_empty() { "values.$path" }
+             else { "values" }
+    s.diagnostics.push("$at: $message")
+    if !path.is_empty() { s.unknown.insert(path.clone()); }
+    std.json.Value.Null
+}
+
+priv fn identifier_char(c: u8, digit: bool) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (digit && c >= 48 && c <= 57)
+}
+
+priv fn property_path(parent: str, key: str) -> str {
+    let identifier = !key.is_empty()
+    for i in 0..key.len() {
+        if !identifier_char(key.byte(i), i != 0) { identifier = false; break }
+    }
+    if !identifier { return "$parent[${std.json.encode(key)}]" }
+    if parent.is_empty() { return key.clone() }
+    "$parent.$key"
+}
+
+priv fn memo(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.json.Value {
+    if s.cache.lookup(path) is .Some(v) { return v }
+    if s.active.contains(path) { return problem(mut s, path, "cyclic reference to $path") }
+    s.active.insert(path.clone());
+    let v = expression(mut s, expr, path, depth + 1)
+    s.active.remove(path);
+    s.cache.insert(path.clone(), v.clone())
+    v
+}
+
+enum Access { Key(str), Index(u64) }
+
+priv fn accessor(name: str, mut at: u64) -> Option<Access> {
+    if name.byte(at) == 91 {
+        at = at + 1
+        if at == name.len() { return .None }
+        let start = at
+        if name.byte(at) == 34 {
+            at = at + 1
+            while at < name.len() && name.byte(at) != 34 {
+                if name.byte(at) == 92 { at = at + 1 }
+                at = at + 1
+            }
+            if at >= name.len() { return .None }
+            at = at + 1
+            let token = name[start..at].clone()
+            let key: str = std.json.decode(token) ?? { return .None }
+            if at == name.len() || name.byte(at) != 93 { return .None }
+            at = at + 1
+            return .Some(Access.Key(move key))
+        }
+        let end = name.find_from("]", at) ?? { return .None }
+        let token = name[start..end].clone()
+        let index = std.num.parse_u64(token) ?? { return .None }
+        at = end + 1
+        return .Some(Access.Index(index))
+    }
+    if at != 0 {
+        if name.byte(at) != 46 { return .None }
+        at = at + 1
+    }
+    let start = at
+    while at < name.len() && name.byte(at) != 46 && name.byte(at) != 91 { at = at + 1 }
+    if at == start { return .None }
+    .Some(Access.Key(name[start..at].clone()))
+}
+
+priv fn child(receiver: std.json.Value, access: Access) -> Option<std.json.Value> {
+    match access {
+        .Key(key) => .Some(receiver.get(key) ?? { return .None }),
+        .Index(index) => .Some(receiver.at(index) ?? { return .None }),
+    }
+}
+
+priv fn builtin_object(expr: std.json.Value) -> bool {
+    if expr is .Object { keys, .. } {
+        return keys.len() == 1 && keys[0].starts_with("fn::")
+    }
+    false
+}
+
+priv fn reference(mut s: State, name: str, path: str, depth: u64) -> std.json.Value {
+    if name.is_empty() { return problem(mut s, path, "unknown property \"\"") }
+    let at = 0u64
+    let first = accessor(name, mut at) ?? { return problem(mut s, path, "invalid property access $name") }
+    let from = match first {
+        .Key(key) => property_path("", key),
+        _ => { return problem(mut s, path, "expected property name") },
+    }
+    let special = child(s.special, first)
+    let raw = special.is_none()
+    let fallback = child(s.base, first)
+    let v = if special is .Some(value) {
+        value.clone()
+    } else if child(s.definitions, first) is .Some(local) {
+        local
+    } else if fallback is .Some(base) {
+        raw = false
+        base.clone()
+    } else { return problem(mut s, path, "unknown property $name") }
+    let inherited_secret = false
+    while at < name.len() {
+        if raw && (builtin_object(v) || (!v.is_object() && !v.is_array())) {
+            v = memo(mut s, v, from, depth)
+            raw = false
+        }
+        if !raw {
+            if s.unknown.contains(from) {
+                s.unknown.insert(path.clone());
+                return std.json.Value.Null
+            }
+            inherited_secret = inherited_secret || s.secret.contains(from)
+        }
+        let part = accessor(name, mut at) ?? { return problem(mut s, path, "invalid property access $name") }
+        from = match part {
+            .Key(key) => property_path(from, key),
+            .Index(index) => "$from[$index]",
+        }
+        fallback = if fallback is .Some(base) { child(base, part) } else { .None }
+        v = if child(v, part) is .Some(next) {
+            next
+        } else if raw && fallback is .Some(base) {
+            raw = false
+            base.clone()
+        } else { return problem(mut s, path, "unknown property $name") }
+    }
+    if raw { v = memo(mut s, v, from, depth) }
+    if inherited_secret || s.secret.contains(from) { s.secret.insert(path.clone()); }
+    if s.unknown.contains(from) { s.unknown.insert(path.clone()); }
+    v
+}
+
+priv fn mark_secret(mut s: State, value: std.json.Value, path: str) {
+    s.secret.insert(path.clone());
+    match value {
+        .List(items) => {
+            for i in 0..items.len() { mark_secret(mut s, items[i], "$path[$i]") }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() { mark_secret(mut s, values[i], property_path(path, keys[i])) }
+        },
+        _ => (),
+    }
+}
+
+priv fn rendered(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { return text }
+    v.encode()
+}
+
+priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.Value {
+    let at = 0u64
+    let literal = 0u64
+    let out = ""
+    while at < text.len() {
+        if text.byte(at) != 36 || at + 1 == text.len() {
+            at = at + 1
+            continue
+        }
+        let next = text.byte(at + 1)
+        if next == 36 {
+            out.push(text[literal..at])
+            out.push(r#"$"#)
+            at = at + 2
+            literal = at
+            continue
+        }
+        if next != 123 {
+            at = at + 1
+            continue
+        }
+        let end = text.find_from("}", at + 2) ?? { return problem(mut s, path, "unterminated interpolation") }
+        let name = text[at + 2..end].clone()
+        let v = reference(mut s, name, path, depth)
+        if at == 0 && end + 1 == text.len() { return v }
+        out.push(text[literal..at])
+        out.push(rendered(v))
+        at = end + 1
+        literal = at
+    }
+    out.push(text[literal..text.len()])
+    std.json.Value.Str(move out)
+}
+
+priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value {
+    let v = expression(mut s, arg, path, depth + 1)
+    if s.unknown.contains(path) { return std.json.Value.Null }
+    match name {
+        "fn::secret" => {
+            if !v.is_str() { return problem(mut s, path, "expected plaintext string") }
+            s.secret.insert(path.clone());
+            v
+        },
+        "fn::final" => v,
+        "fn::toJSON" => std.json.Value.Str(v.encode()),
+        "fn::toYAML" => std.json.Value.Str(encode_yaml(v)),
+        "fn::toString" => std.json.Value.Str(rendered(v)),
+        "fn::toBase64" => {
+            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            std.json.Value.Str(encode_base64(text))
+        },
+        "fn::fromBase64" => {
+            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            let decoded = decode_base64(text) ?? { return problem(mut s, path, "invalid base64 string") }
+            std.json.Value.Str(move decoded)
+        },
+        "fn::fromJSON" => {
+            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            let decoded = std.json.Value.parse(text) ?? { return problem(mut s, path, "invalid JSON") }
+            if s.secret.contains(path) { mark_secret(mut s, decoded, path) }
+            decoded
+        },
+        "fn::join" => {
+            if !v.is_array() || v.len() != 2 {
+                let at = property_path(path, name)
+                problem(mut s, at, "the argument to fn::join must be a two-valued list");
+                s.unknown.remove(at);
+                s.unknown.insert(path.clone());
+                return std.json.Value.Null
+            }
+            let delim_value = v.at(0) ?? { return problem(mut s, path, "expected delimiter and values") }
+            let delim = delim_value.as_str() ?? { return problem(mut s, path, "expected delimiter string") }
+            let values = v.at(1) ?? { return problem(mut s, path, "expected array") }
+            if !values.is_array() { return problem(mut s, path, "expected array") }
+            let chunks = Vec.new<str>()
+            for i in 0..values.len() {
+                let item = values.at(i) ?? { return problem(mut s, path, "expected array element") }
+                let text = item.as_str() ?? { return problem(mut s, path, "expected string") }
+                chunks.push(move text)
+            }
+            std.json.Value.Str(std.text.join(chunks, delim))
+        },
+        "fn::split" => {
+            if !v.is_array() || v.len() != 2 {
+                let at = property_path(path, name)
+                problem(mut s, at, "the argument to fn::split must be a two-valued list");
+                s.unknown.remove(at);
+                s.unknown.insert(path.clone());
+                return std.json.Value.Null
+            }
+            let a = v.at(0) ?? { return problem(mut s, path, "expected delimiter") }
+            let b = v.at(1) ?? { return problem(mut s, path, "expected string") }
+            let delim = a.as_str() ?? { return problem(mut s, path, "expected delimiter string") }
+            let text = b.as_str() ?? { return problem(mut s, path, "expected string") }
+            let items = Vec.new<std.json.Value>()
+            if delim.is_empty() {
+                let lo = 0u64
+                while lo < text.len() {
+                    let hi = lo + 1
+                    while !text.is_char_boundary(hi) { hi = hi + 1 }
+                    items.push(std.json.Value.Str(text[lo..hi].clone()))
+                    lo = hi
+                }
+            } else {
+                for part in text.split(delim) { items.push(std.json.Value.Str(part.clone())) }
+            }
+            std.json.Value.List(move items.items)
+        },
+        "fn::concat" => {
+            if !v.is_array() { return problem(mut s, path, "expected array of arrays") }
+            let combined = Vec.new<std.json.Value>()
+            for i in 0..v.len() {
+                let arr = v.at(i) ?? { return problem(mut s, path, "expected array") }
+                if !arr.is_array() { return problem(mut s, path, "expected array") }
+                for j in 0..arr.len() {
+                    let item = arr.at(j) ?? { return problem(mut s, path, "expected array element") }
+                    combined.push(move item)
+                }
+            }
+            std.json.Value.List(move combined.items)
+        },
+        _ => problem(mut s, path, "unsupported builtin $name"),
+    }
+}
+
+priv fn expression(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.json.Value {
+    if depth >= 128 { return problem(mut s, path, "evaluation depth exceeded") }
+    match expr {
+        .Str(text) => interpolate(mut s, text, path, depth),
+        .List(items) => {
+            let result = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                result.push(memo(mut s, items[i], "$path[$i]", depth))
+            }
+            std.json.Value.List(move result.items)
+        },
+        .Object { keys, values } => {
+            let result = std.json.object()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let value = values[i]
+                if keys.len() == 1 && key.starts_with("fn::") {
+                    return builtin(mut s, key, value, path, depth)
+                }
+                result.push(key, memo(mut s, value, property_path(path, key), depth))
+            }
+            std.json.ObjectBuilder.finish(move result)
+        },
+        _ => expr.clone(),
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let object = std.json.object()
+    std.json.ObjectBuilder.finish(move object)
+}
+
+priv fn merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    if base is .Object { keys, values } && overlay is .Object { keys: new_keys, values: new_values } {
+        let merged = std.json.object()
+        for i in 0..keys.len() {
+            if overlay.get_view(keys[i]).is_none() { merged.push(keys[i], values[i]) }
+        }
+        for i in 0..new_keys.len() {
+            let key = new_keys[i]
+            let value = new_values[i]
+            if base.get_view(key) is .Some(previous) {
+                merged.push(key, merge(previous, value))
+            } else { merged.push(key, value) }
+        }
+        return std.json.ObjectBuilder.finish(move merged)
+    }
+    overlay.clone()
+}
+
+struct Host {
+    environments: std.json.Value,
+    context: std.json.Value,
+    root: str,
+    active: Set<str>,
+    cache: Map<str, Evaluation>,
+}
+
+priv fn named_environment(name: str) -> std.json.Value {
+    let object = std.json.object()
+    object.push("name", std.json.Value.Str(name.clone()))
+    std.json.ObjectBuilder.finish(move object)
+}
+
+priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth: u64) -> Evaluation {
+    let definitions = doc.get("values") ?? empty_object()
+    let state = State {
+        definitions: definitions.clone(), base: empty_object(), special: empty_object(),
+        cache: Map.new<str, std.json.Value>(), active: Set.new<str>(), secret: Set.new<str>(),
+        unknown: Set.new<str>(), diagnostics: Vec.new<str>(),
+    }
+    if !doc.is_object() { state.diagnostics.push("expected environment object") }
+    let namespaces = std.json.object()
+    let imports = std.json.object()
+    let entries = doc.get("imports") ?? std.json.Value.Null
+    if entries.is_array() {
+        for i in 0..entries.len() {
+            let entry = entries.at(i) ?? std.json.Value.Null
+            let ref = ""
+            let do_merge = true
+            if entry.as_str() is .Some(value) {
+                ref = value.clone()
+            } else if entry is .Object { keys, values } && keys.len() == 1 {
+                ref = keys[0].clone()
+                let option = values[0].get("merge") ?? std.json.Value.Null
+                do_merge = option.as_bool() ?? true
+            } else {
+                state.diagnostics.push("imports[$i]: import must be a string or an object")
+                continue
+            }
+            if host.active.contains(ref) || depth >= 64 {
+                state.diagnostics.push("imports[$i]: cyclic import of $ref")
+                continue
+            }
+            let imported = if host.cache.lookup(ref) is .Some(cached) {
+                cached.clone()
+            } else {
+                let input = host.environments.get(ref) ?? {
+                    state.diagnostics.push("imports[$i]: environment ${std.json.encode(ref)} not found")
+                    continue
+                }
+                let parsed = if input.as_str() is .Some(source) {
+                    let json = yaml_json(source) ?? {
+                        state.diagnostics.push("imports[$i]: invalid environment YAML")
+                        continue
+                    }
+                    std.json.Value.parse(json) ?? {
+                        state.diagnostics.push("imports[$i]: invalid environment YAML")
+                        continue
+                    }
+                } else { input.clone() }
+                host.active.insert(ref.clone());
+                let result = evaluate_document(mut host, parsed, ref, depth + 1)
+                host.active.remove(ref);
+                host.cache.insert(ref.clone(), result.clone())
+                for d in result.diagnostics { state.diagnostics.push(d.clone()) }
+                result
+            }
+            imports.push(ref, imported.values)
+            let prefix = property_path("imports", ref)
+            for child in imported.secrets {
+                let full = if child.starts_with("[") { "$prefix$child" } else { "$prefix.$child" }
+                state.secret.insert(move full);
+                if do_merge { state.secret.insert(child.clone()); }
+            }
+            for child in imported.unknowns {
+                let full = if child.starts_with("[") { "$prefix$child" } else { "$prefix.$child" }
+                state.unknown.insert(move full);
+                if do_merge { state.unknown.insert(child.clone()); }
+            }
+            if do_merge { state.base = merge(state.base, imported.values) }
+        }
+    } else if !entries.is_null() { state.diagnostics.push("imports: expected a list") }
+    namespaces.push("imports", std.json.ObjectBuilder.finish(move imports))
+    let context = std.json.object()
+    context.push("rootEnvironment", named_environment(host.root))
+    context.push("currentEnvironment", named_environment(name))
+    namespaces.push("context", merge(host.context, std.json.ObjectBuilder.finish(move context)))
+    state.special = std.json.ObjectBuilder.finish(move namespaces)
+    let values = std.json.object()
+    if definitions is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "imports" || key == "context" || key == "environments" {
+                state.diagnostics.push("values.$key: ${std.json.encode(key)} is a reserved key")
+            } else {
+                let item = definitions.get(key) ?? std.json.Value.Null
+                values.push(key, memo(mut state, item, property_path("", key), 0))
+            }
+        }
+    } else {
+        state.diagnostics.push("values must be an object")
+    }
+    let merged = merge(state.base, std.json.ObjectBuilder.finish(move values))
+    let secrets = Vec.new<str>()
+    let unknowns = Vec.new<str>()
+    collect_metadata(state, merged, "", mut secrets, mut unknowns)
+    secrets.sort()
+    unknowns.sort()
+    Evaluation { values: move merged, secrets: move secrets, unknowns: move unknowns, diagnostics: std.mem.take(mut state.diagnostics) }
+}
+
+priv fn collect_metadata(state: State, value: std.json.Value, path: str, mut secrets: Vec<str>, mut unknowns: Vec<str>) {
+    if state.secret.contains(path) { secrets.push(path.clone()) }
+    if state.unknown.contains(path) { unknowns.push(path.clone()); return }
+    match value {
+        .List(items) => {
+            for i in 0..items.len() {
+                collect_metadata(state, items[i], "$path[$i]", mut secrets, mut unknowns)
+            }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                collect_metadata(state, values[i], property_path(path, keys[i]), mut secrets, mut unknowns)
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn evaluate_with_host(document: str, name: str, environments: std.json.Value, context: std.json.Value) -> Evaluation fails { std.json.Bad } {
+    let doc = std.json.Value.parse(document)?
+    let host = Host {
+        environments: environments.clone(), context: context.clone(), root: name.clone(),
+        active: Set.new<str>(), cache: Map.new<str, Evaluation>(),
+    }
+    host.active.insert(name.clone());
+    evaluate_document(mut host, doc, name, 0)
+}
+
+pub fn evaluate_json(document: str) -> Evaluation fails { std.json.Bad } {
+    evaluate_with_host(document, "", empty_object(), empty_object())?
+}
+
+test "forward reference and secret interpolation" {
+    let result = evaluate_json(r#"{"values":{"text":"say ${token}","token":{"fn::secret":"hello"}}}"#)?
+    assert result.values.get("text")?.as_str() == .Some("say hello")
+    assert result.secrets.contains("text")
+    assert result.secrets.contains("token")
+    assert result.diagnostics.is_empty()
+}
+
+test "nested references do not evaluate their containing object eagerly" {
+    let result = evaluate_json(r#"{"values":{"a":{"p":"${a.q[0].x}","q":[{"x":7}]}}}"#)?
+    assert result.values.get("a")?.get("p")?.as_u64() == .Some(7)
+    assert result.diagnostics.is_empty()
+}
+
+test "imports merge in order and unmerged imports remain addressable" {
+    let doc = r#"{"imports":["first","second",{"third":{"merge":false}}],"values":{"copy":"${object.keep}","other":"${imports.third.a}"}}"#
+    let host = std.json.Value.parse(r#"{"first":{"values":{"object":{"keep":"yes","replace":1}}},"second":{"values":{"object":{"replace":2}}},"third":{"values":{"a":"no merge"}}}"#)?
+    let result = evaluate_with_host(doc, "root", host, empty_object())?
+    assert result.diagnostics.is_empty()
+    assert result.values.get("object")?.get("replace")?.as_u64() == .Some(2)
+    assert result.values.get("copy")?.as_str() == .Some("yes")
+    assert result.values.get("other")?.as_str() == .Some("no merge")
+    assert result.values.get_view("a").is_none()
+}
+
+test "references detect cycles" {
+    let result = evaluate_json(r#"{"values":{"a":"${b}","b":"${a}"}}"#)?
+    assert !result.diagnostics.is_empty()
+    assert result.unknowns.contains("a")
+    assert result.unknowns.contains("b")
+}
