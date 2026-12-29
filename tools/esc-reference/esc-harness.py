@@ -242,7 +242,65 @@ def crypt(blood_bin):
         return int(bool(failed or not passed))
 
 
+def emit(blood_bin):
+    """Compare every document either engine writes, byte for byte: secret rewriting of all
+    upstream definitions, and patches from rotations and from the cases beside this file."""
+    with tempfile.TemporaryDirectory(prefix="esc-emit-") as directory:
+        temp = Path(directory)
+        go, package, go_env = prepare_go(temp)
+        blood = prepare_blood(temp, blood_bin)
+        cases = Path(__file__).with_name("emit-cases")
+        documents = sorted((package / "testdata/eval").glob("*/env.yaml")) + sorted(cases.glob("*.yaml"))
+        passed = failed = 0
+
+        def compare(label, source, settings, name, root):
+            nonlocal passed, failed
+            go_run = subprocess.run([str(go), "--esc-reference", name, str(root), "1"], input=source,
+                                    capture_output=True, env={**go_env, **settings})
+            run = subprocess.run([str(blood)], input=source, capture_output=True, env={
+                **os.environ, **settings, "ESC_NAME": name,
+                "ESC_ENVIRONMENTS": json.dumps({p.relative_to(root).with_suffix("").as_posix(): p.read_text(encoding="utf-8")
+                                                for p in root.rglob("*.yaml")}),
+                "ESC_CONTEXT": '{"pulumi":{"user":{"id":"USER_123"}}}'})
+            # Documents upstream refuses have no expected output.
+            if go_run.returncode != 0:
+                return
+            if run.returncode == 0 and run.stdout == go_run.stdout:
+                passed += 1
+                return
+            failed += 1
+            print(f"FAIL {label}: {run.stderr.decode(errors='replace').strip()[:200]}")
+            sys.stdout.writelines(list(difflib.unified_diff(
+                go_run.stdout.decode(errors="replace").splitlines(keepends=True),
+                run.stdout.decode(errors="replace").splitlines(keepends=True), fromfile="Go", tofile="Blood"))[:30])
+
+        for document in documents:
+            upstream = document.parent != cases
+            name = document.parent.name if upstream else document.stem
+            root = document.parent
+            source = document.read_bytes()
+            encrypted = subprocess.run([str(go), "--esc-reference", name, str(root), "1"], input=source,
+                                       capture_output=True, env={**go_env, "ESC_REWRITE": "encrypt"})
+            compare(f"{name} encrypt", source, {"ESC_REWRITE": "encrypt"}, name, root)
+            if encrypted.returncode == 0:
+                compare(f"{name} decrypt", encrypted.stdout, {"ESC_REWRITE": "decrypt"}, name, root)
+            patches = document.with_suffix(".json")
+            overrides = document.parent / "overrides.json"
+            if not upstream and patches.exists():
+                compare(f"{name} patch", source, {"ESC_APPLY": "1", "ESC_PATCHES": patches.read_text()}, name, root)
+            elif not upstream or (overrides.exists() and json.loads(overrides.read_bytes()).get("rotate")):
+                paths = json.loads(overrides.read_bytes()).get("rotatePaths") if upstream else None
+                compare(f"{name} rotate", source,
+                        {"ESC_APPLY": "1", "ESC_ROTATE_PATHS": json.dumps(paths or [])}, name, root)
+        print(f"{passed} passed, {failed} failed")
+        return int(bool(failed or not passed))
+
+
 def main(mode):
+    if mode == "emit":
+        parser = argparse.ArgumentParser(prog="esc-emit")
+        parser.add_argument("--blood-bin", type=Path)
+        return emit(parser.parse_args(sys.argv[2:]).blood_bin)
     if mode == "crypt":
         parser = argparse.ArgumentParser(prog="esc-crypt")
         parser.add_argument("--blood-bin", type=Path)

@@ -143,9 +143,9 @@ priv fn yaml_indent(mut out: str, width: u64) {
     for _ in 0..width { out.push(" ") }
 }
 
-priv fn yaml_literal(mut out: str, text: str, indent: u64) {
+priv fn yaml_literal(mut out: str, text: str, indent: u64, step: u64) {
     out.push("|")
-    if text.starts_with(" ") || text.starts_with("\n") { out.push("4") }
+    if text.starts_with(" ") || text.starts_with("\n") { std.text.push_u64(mut out, step) }
     if !text.ends_with("\n") { out.push("-") }
     else if text.len() == 1 || text.ends_with("\n\n") { out.push("+") }
     out.push("\n")
@@ -169,7 +169,7 @@ priv fn yaml_literal(mut out: str, text: str, indent: u64) {
 
 priv fn yaml_special(c: u32) -> bool {
     (c < 32 && c != 9 && c != 10) || (c >= 127 && c <= 159) ||
-    c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0xFFFE || c == 0xFFFF
+    c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0xFFFE || c == 0xFFFF || c > 0xFFFF
 }
 
 priv fn yaml_double(mut out: str, text: str) {
@@ -183,6 +183,7 @@ priv fn yaml_double(mut out: str, text: str) {
             0 => out.push("\\0"),
             7 => out.push("\\a"),
             8 => out.push("\\b"),
+            9 => out.push("\\t"),
             10 => out.push("\\n"),
             11 => out.push("\\v"),
             12 => out.push("\\f"),
@@ -195,8 +196,8 @@ priv fn yaml_double(mut out: str, text: str) {
             0x2029 => out.push("\\P"),
             _ => {
                 if yaml_special(c) {
-                    let divisor = if c <= 255 { 16u32 } else { 4096u32 }
-                    if c <= 255 { out.push("\\x") } else { out.push("\\u") }
+                    let divisor = if c <= 255 { 16u32 } else if c <= 0xFFFF { 4096u32 } else { 0x10000000u32 }
+                    if c <= 255 { out.push("\\x") } else if c <= 0xFFFF { out.push("\\u") } else { out.push("\\U") }
                     while divisor != 0 {
                         let digit = (c / divisor % 16).to_u64()
                         out.push(hex[digit..digit + 1])
@@ -218,7 +219,7 @@ priv fn yaml_string(mut out: str, text: str, indent: u64, key: bool) -> bool {
         if yaml_special(c) || (c == 9 && !newline) { double = true }
     }
     if newline && !key && !double && !text.ends_with(" ") && !text.contains(" \n") {
-        yaml_literal(mut out, text, indent)
+        yaml_literal(mut out, text, indent, 4)
         return true
     }
     if double || newline || yaml_ambiguous(text) {
@@ -244,6 +245,63 @@ priv fn yaml_string(mut out: str, text: str, indent: u64, key: bool) -> bool {
     false
 }
 
+priv fn runes(text: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for c in text.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+priv fn is_digit_rune(c: u32) -> bool { c >= 48 && c <= 57 }
+
+// Letters as far as ordering keys needs: ASCII, and everything beyond it.
+priv fn is_letter_rune(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 0xaa }
+
+priv fn less_if(less: bool) -> Ordering { if less { Ordering.Less } else { Ordering.Greater } }
+
+// The order go-yaml writes the keys of a marshaled map in (sorter.go): runs of
+// digits compare as numbers, and letters sort after other characters.
+priv fn yaml_key_order(left: str, right: str) -> Ordering {
+    let a = runes(left)
+    let b = runes(right)
+    let digits = false
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] {
+            digits = is_digit_rune(a[i])
+            continue
+        }
+        let al = is_letter_rune(a[i])
+        let bl = is_letter_rune(b[i])
+        if al && bl { return less_if(a[i] < b[i]) }
+        if al || bl { return less_if(if digits { al } else { bl }) }
+        let an = 0u64
+        let bn = 0u64
+        if a[i] == 48 || b[i] == 48 {
+            let j = i
+            while j > 0 && is_digit_rune(a[j - 1]) {
+                if a[j - 1] != 48 { an = 1; bn = 1; break }
+                j = j - 1
+            }
+        }
+        let ai = i
+        while ai < a.len() && is_digit_rune(a[ai]) && an < std.u64.MAX / 20 {
+            an = an * 10 + (a[ai] - 48).to_u64()
+            ai = ai + 1
+        }
+        let bi = i
+        while bi < b.len() && is_digit_rune(b[bi]) && bn < std.u64.MAX / 20 {
+            bn = bn * 10 + (b[bi] - 48).to_u64()
+            bi = bi + 1
+        }
+        if an != bn { return less_if(an < bn) }
+        if ai != bi { return less_if(ai < bi) }
+        return less_if(a[i] < b[i])
+    }
+    if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
 priv fn yaml_collection(value: std.json.Value) -> bool {
     (value.is_array() || value.is_object()) && value.len() != 0
 }
@@ -266,7 +324,7 @@ priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first
             if keys.len() == 0 { out.push("{}\n") }
             let order = Vec.with_capacity<u64>(keys.len())
             for i in 0..keys.len() { order.push(i) }
-            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => yaml_key_order(keys[a], keys[b]) }
             for i in 0..order.len() {
                 if i != 0 || !inline_first { yaml_indent(mut out, indent) }
                 let index = order[i]

@@ -1,0 +1,153 @@
+namespace esc
+
+// Writing rotated state back into a definition, after eval/patch.go and
+// YAMLSyntax.Set. Secret parts are wrapped in `fn::secret`.
+
+priv fn object_with(key: str, value: std.json.Value) -> std.json.Value {
+    let object = std.json.object()
+    object.push(key, value)
+    std.json.ObjectBuilder.finish(move object)
+}
+
+// The plain JSON of a state, with unknown parts spelled out.
+priv fn spelled(json: std.json.Value, state: ProviderValue, path: str) -> std.json.Value {
+    if state.unknown_paths.contains(path) { return std.json.Value.Str("[unknown]") }
+    match json {
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(spelled(items[i], state, "$path[$i]")) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], spelled(values[i], state, property_path(path, keys[i]))) }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => json.clone(),
+    }
+}
+
+// `valueToSecretJSON`: `fn::secret` takes only a string, so anything else that
+// is secret is carried as JSON through `fn::fromJSON`.
+priv fn wrapped(json: std.json.Value, state: ProviderValue, path: str) -> std.json.Value {
+    let secret = if path.is_empty() { state.secret } else { state.secret_paths.contains(path) }
+    if secret {
+        let plain = spelled(json, state, path)
+        if plain.is_str() { return object_with("fn::secret", plain) }
+        let inner = object_with("fn::secret", std.json.Value.Str(canonical_json(plain)))
+        return object_with("fn::fromJSON", inner)
+    }
+    match json {
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(wrapped(items[i], state, "$path[$i]")) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], wrapped(values[i], state, property_path(path, keys[i]))) }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => json.clone(),
+    }
+}
+
+// Copies the cell `id` of another document and returns where it went.
+priv fn adopt_cell(mut doc: Document, other: Document, id: u64) -> u64 {
+    let children = other.cells[id].items.clone()
+    let items = Vec.with_capacity<u64>(children.len())
+    for child in children { items.push(adopt_cell(mut doc, other, child)) }
+    add_cell(mut doc, Cell {
+        kind: other.cells[id].kind, style: other.cells[id].style, value: other.cells[id].value.clone(), items: move items,
+    })
+}
+
+// Gives `id` the contents of `new`, keeping its own comments and, as go-yaml's
+// node does, its own style.
+priv fn replace_contents(mut doc: Document, id: u64, new: u64) {
+    let kind = doc.cells[new].kind
+    let value = doc.cells[new].value.clone()
+    let items = doc.cells[new].items.clone()
+    let style = doc.cells[id].style
+    doc.cells[id].kind = kind
+    doc.cells[id].value = move value
+    doc.cells[id].items = move items
+    // A string takes on the old style only if it can be written that way.
+    if kind == .Str {
+        if style == .Plain || style == .Flow { doc.cells[id].fresh = true }
+    } else {
+        doc.cells[id].fresh = false
+        if kind != .Map && kind != .Seq { doc.cells[id].style = .Plain }
+    }
+}
+
+priv fn empty_cell(mut doc: Document) -> u64 {
+    add_cell(mut doc, Cell { kind: .Null, style: .Plain, value: "" })
+}
+
+// The empty string means success.
+priv fn set_path(mut doc: Document, id: u64, path: Vec<Accessor>, at: u64, new: u64) -> str {
+    if at == path.len() {
+        replace_contents(mut doc, id, new)
+        return ""
+    }
+    let kind = doc.cells[id].kind
+    if kind == .Null && doc.cells[id].value.is_empty() {
+        let shape = match path[at] { .Key(_) => YamlKind.Map, .Index(_) => YamlKind.Seq }
+        doc.cells[id].kind = shape
+        return set_path(mut doc, id, path, at, new)
+    }
+    if kind == .Seq {
+        let index = match path[at] {
+            .Key(_) => { return "key for an array must be an int" },
+            .Index(i) => i,
+        }
+        let count = doc.cells[id].items.len()
+        if index < 0 || index.to_u64() > count { return "array index out of range" }
+        if index.to_u64() == count {
+            let child = empty_cell(mut doc)
+            doc.cells[id].items.push(child)
+        }
+        let child = doc.cells[id].items[index.to_u64()]
+        return set_path(mut doc, child, path, at + 1, new)
+    }
+    if kind == .Map {
+        let key = match path[at] {
+            .Key(key) => key.clone(),
+            .Index(_) => { return "key for a map must be a string" },
+        }
+        let count = doc.cells[id].items.len()
+        for i in 0..count / 2 {
+            if doc.cells[doc.cells[id].items[i * 2]].value == key {
+                let child = doc.cells[id].items[i * 2 + 1]
+                return set_path(mut doc, child, path, at + 1, new)
+            }
+        }
+        // A first member turns `{}` into a block mapping.
+        if count == 0 && doc.cells[id].style == .Flow { doc.cells[id].style = .Plain }
+        let name = add_cell(mut doc, Cell { kind: .Str, style: .Plain, value: move key, fresh: true })
+        let child = empty_cell(mut doc)
+        doc.cells[id].items.push(name)
+        doc.cells[id].items.push(child)
+        return set_path(mut doc, child, path, at + 1, new)
+    }
+    "expected an array or an object"
+}
+
+/// The definition with each patch's state written at its path.
+pub fn apply_patches(source: str, patches: Vec<Patch>) -> str fails { RewriteError } {
+    let doc = read_document(source) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    for patch in patches {
+        let parsed = parse_access("${patch.path}}", 0)
+        if !parsed.errors.is_empty() { fail RewriteError { message: "invalid patch path ${patch.path}" } }
+        let text = encode_yaml(wrapped(patch.state.value, patch.state, ""))
+        let other = read_document(text) ?? { fail RewriteError { message: "unwritable patch value at ${patch.path}" } }
+        let new = adopt_cell(mut doc, other, other.root)
+        let root = doc.root
+        let why = set_path(mut doc, root, parsed.accessors, 0, new)
+        if !why.is_empty() { fail RewriteError { message: "${patch.path}: $why" } }
+    }
+    // Upstream marshals the document's content, without the document's own
+    // comments, with an indent of four.
+    write_document(doc, 4)
+}

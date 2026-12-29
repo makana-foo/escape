@@ -1,0 +1,19 @@
+values:
+  a:
+    a:
+      fn::rotate:
+        provider: swap
+        inputs:
+          foo: bar
+        state:
+          a: a
+          b: b
+    b:
+    - c:
+        fn::rotate::swap:
+          inputs:
+            foo: bar
+          state:
+            a: 
+              fn::secret: a
+            b: b

@@ -14,7 +14,7 @@ struct Line {
 pub enum YamlKind { Null, Bool, Number, Str, Seq, Map }
 
 @derive(Copy, Eq)
-pub enum YamlStyle { Plain, Quoted, Literal, Folded, Flow }
+pub enum YamlStyle { Plain, Single, Double, Literal, Folded, Flow }
 
 pub struct YamlNode {
     kind: YamlKind,
@@ -324,6 +324,8 @@ pub fn resolve_number(text: str) -> Option<str> {
     .Some(go_float(value))
 }
 
+priv fn quote_style(quote: u8) -> YamlStyle { if quote == 34 { YamlStyle.Double } else { YamlStyle.Single } }
+
 priv fn plain_scalar(mut tree: YamlTree, move value: str, at: u64) -> u64 fails { std.Malformed } {
     if value.starts_with("*") || value.starts_with("&") || value.starts_with("!") {
         fail std.Malformed { at }
@@ -342,7 +344,7 @@ priv fn flow_value(mut tree: YamlTree, text: str, mut at: u64, depth: u64) -> u6
     let begin = at
     if c == 34 || c == 39 {
         let value = quoted(text, mut at, 0)?
-        return scalar_node(mut tree, .Str, .Quoted, move value, begin)
+        return scalar_node(mut tree, .Str, quote_style(c), move value, begin)
     }
     if c == 91 || c == 123 {
         let array = c == 91
@@ -354,8 +356,9 @@ priv fn flow_value(mut tree: YamlTree, text: str, mut at: u64, depth: u64) -> u6
             if !array {
                 let start = at
                 if text.byte(at) == 34 || text.byte(at) == 39 {
+                    let style = quote_style(text.byte(at))
                     let key = quoted(text, mut at, 0)?
-                    let id = scalar_node(mut tree, .Str, .Quoted, move key, start)
+                    let id = scalar_node(mut tree, .Str, style, move key, start)
                     append(mut tree, node, id)
                 } else {
                     at = plain_end(text, start, true, true)
@@ -507,6 +510,21 @@ priv fn block_item(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u6
             // go-yaml marks an omitted value just after the `:` or `-`.
             scalar_node(mut tree, .Null, .Plain, "", line.offset + start)
         }
+    } else if array && sequence(rest) {
+        // `- - x`: a sequence whose first item shares the line.
+        if depth == 127 { fail std.Malformed { at: line.offset + pos } }
+        let node = collection(mut tree, .Seq, .Plain, line.offset + pos)
+        let first = block_item(mut tree, source, lines, mut at, pos + 1, line, true, pos, depth + 1)?
+        append(mut tree, node, first)
+        skip_lines(lines, mut at)
+        while at < lines.len() && lines[at].indent == pos && sequence(lines[at].text[pos..lines[at].text.len()]) {
+            let next = lines[at]
+            at = at + 1
+            let child = block_item(mut tree, source, lines, mut at, pos + 1, next, true, pos, depth + 1)?
+            append(mut tree, node, child)
+            skip_lines(lines, mut at)
+        }
+        node
     } else if array && mapping_colon(rest) < rest.len() {
         if depth == 127 { fail std.Malformed { at: line.offset + pos } }
         let node = collection(mut tree, .Map, .Plain, line.offset + pos)
@@ -533,7 +551,7 @@ priv fn mapping_item(mut tree: YamlTree, node: u64, source: str, lines: Vec<Line
         let end = 0u64
         let key = quoted(raw_key, mut end, line.offset + indent)?
         if end != raw_key.len() { fail std.Malformed { at: line.offset + indent + end } }
-        let id = scalar_node(mut tree, .Str, .Quoted, move key, line.offset + indent)
+        let id = scalar_node(mut tree, .Str, quote_style(raw_key.byte(0)), move key, line.offset + indent)
         append(mut tree, node, id)
     } else {
         let id = plain_scalar(mut tree, raw_key.clone(), line.offset + indent)?
@@ -683,6 +701,10 @@ test "flow collections retain YAML strings and punctuation" {
 test "compact array mappings honor both mapping and sequence indentation" {
     let json = yaml_json("imports:\n- a:\n    merge: false\n  b: { merge: true }\n- c\nvalues:\n  greeting: hello # ignored: comment\n")?
     assert json == r#"{"imports":[{"a":{"merge":false},"b":{"merge":true}},"c"],"values":{"greeting":"hello"}}"#
+}
+
+test "compact nested sequences stay sequences" {
+    assert yaml_json("a:\n  - - x\n    - y\n  - - - z\n")? == r#"{"a":[["x","y"],[["z"]]]}"#
 }
 
 test "block scalars retain content, folding and chomping" {

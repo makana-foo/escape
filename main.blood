@@ -18,6 +18,28 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     let rotate_paths: Vec<str> = std.json.decode(std.sys.Env.var("ESC_ROTATE_PATHS") ?? "[]")?
     let show_secrets = (std.sys.Env.var("ESC_SHOW_SECRETS") ?? "") == "1"
     let rotate = (std.sys.Env.var("ESC_ROTATE") ?? "") == "1"
+    if (std.sys.Env.var("ESC_APPLY") ?? "") == "1" {
+        let patches = Vec.new<esc.Patch>()
+        if std.sys.Env.var("ESC_PATCHES") is .Some(text) {
+            let listed = std.json.Value.parse(text)?
+            for i in 0..listed.len() {
+                let entry = listed.at(i) ?? std.json.Value.Null
+                let target = entry.get("path") ?? std.json.Value.Null
+                let secrets: Vec<str> = std.json.decode((entry.get("secret") ?? std.json.Value.List(Vec.new<std.json.Value>().items)).encode())?
+                let state = esc.ProviderValue {
+                    value: entry.get("value") ?? std.json.Value.Null,
+                    secret: secrets.contains(""), secret_paths: move secrets,
+                }
+                patches.push(esc.Patch { path: (target.as_str() ?? "").clone(), state: move state })
+            }
+        } else {
+            let mode = esc.EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
+            let rotated = esc.evaluate_environment(source, name, environments, context, mode)
+            patches = rotated.patches.clone()
+        }
+        std.sys.Stdio.write_out(esc.apply_patches(source, patches)?)?
+        return
+    }
     let result = ""
     if (std.sys.Env.var("ESC_GOLDEN") ?? "") == "1" {
         result = esc.golden_json(source, name, environments, context, show_secrets, rotate, rotate_paths)

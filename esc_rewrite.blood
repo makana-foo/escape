@@ -1,111 +1,62 @@
 namespace esc
 
-// EncryptSecrets and DecryptSecrets of eval/crypt.go. Only the argument of each
-// `fn::secret` is replaced, so layout and comments survive. The result is parsed
-// again and compared with the source, and refused if anything else changed.
+// EncryptSecrets and DecryptSecrets of eval/crypt.go: the argument of each
+// `fn::secret` is replaced and the document written back as go-yaml writes it.
+// The result is parsed again and compared with the source, and refused if
+// anything but the secrets changed.
 
 @derive(Show)
 pub struct RewriteError { message: str }
 
-struct SecretSite {
-    // The bytes to replace, and what the argument currently says.
-    start: u64,
-    end: u64,
-    text: str,
-    column: u64,
-    flow: bool,
+// The value of a mapping whose only key is `name`.
+priv fn sole_member(doc: Document, id: u64, name: str) -> Option<u64> {
+    let cell = doc.cells[id]
+    if cell.kind != .Map || cell.items.len() != 2 || doc.cells[cell.items[0]].value != name { return .None }
+    .Some(cell.items[1])
 }
 
-priv fn line_end(source: str, at: u64) -> u64 {
-    let end = source.find_from("\n", at) ?? source.len()
-    if end > at && source.byte(end - 1) == 13 { end - 1 } else { end }
+priv fn is_string(doc: Document, id: u64) -> bool { doc.cells[id].kind == .Str }
+
+// How `syntax.StringNode` marshals a string with no quoting of its own.
+priv fn string_cell(value: str, head: str, line: str) -> Cell {
+    let looks_typed = value == "true" || value == "false"
+        || (try { let _ = std.num.parse_f64(value)?; true } catch { std.Malformed { .. } => false })
+    Cell {
+        kind: .Str, style: if looks_typed { YamlStyle.Single } else { YamlStyle.Plain }, value: value.clone(),
+        head: head.clone(), line: line.clone(), fresh: !looks_typed,
+    }
 }
 
-// The end of a quoted or plain scalar that starts at `at` and stays on its line.
-priv fn scalar_end(source: str, at: u64, limit: u64, flow: bool) -> u64 {
-    let first = source.byte(at)
-    if first == 34 || first == 39 {
-        let i = at + 1
-        while i < limit {
-            let c = source.byte(i)
-            if c == 92 && first == 34 { i = i + 2; continue }
-            if c == first {
-                if first == 39 && i + 1 < limit && source.byte(i + 1) == 39 { i = i + 2; continue }
-                return i + 1
-            }
-            i = i + 1
+// Upstream marshals every string through `syntax.StringNode`, which single
+// quotes those that would read as another type.
+priv fn normalize_strings(mut doc: Document) {
+    for i in 0..doc.cells.len() {
+        // An omitted value is written as `null`.
+        if doc.cells[i].kind == .Null && doc.cells[i].value.is_empty() { doc.cells[i].value = "null" }
+        if doc.cells[i].kind != .Str || doc.cells[i].style == .Plain { continue }
+        let value = doc.cells[i].value.clone()
+        if value == "true" || value == "false"
+            || (try { let _ = std.num.parse_f64(value)?; true } catch { std.Malformed { .. } => false }) {
+            doc.cells[i].style = .Single
         }
-        return limit
     }
-    let i = at
-    while i < limit {
-        let c = source.byte(i)
-        if c == 35 && yaml_space(source.byte(i - 1)) { break }
-        if flow && (c == 44 || c == 125 || c == 93) { break }
-        i = i + 1
-    }
-    while i > at && yaml_space(source.byte(i - 1)) { i = i - 1 }
-    i
 }
 
-// Where the argument of the `fn::secret` key at `key` is, if it is a call.
-priv fn secret_site(source: str, key: u64) -> Option<SecretSite> {
-    let start = key
-    while start > 0 && source.byte(start - 1) != 10 { start = start - 1 }
-    let limit = line_end(source, key)
-    let quoted_key = key > start && (source.byte(key - 1) == 34 || source.byte(key - 1) == 39)
-    let before = if quoted_key { key - 1 } else { key }
-    let flow = false
-    for i in start..before {
-        let c = source.byte(i)
-        if c == 35 && (i == start || yaml_space(source.byte(i - 1))) { return .None }
-        if c == 123 { flow = true }
-        if c == 125 { flow = false }
+// The cells below `values`, which is all upstream decrypts.
+priv fn below_values(doc: Document) -> Set<u64> {
+    let found = Set.new<u64>()
+    let root = doc.cells[doc.root]
+    if root.kind != .Map { return found }
+    let pending = Vec.new<u64>()
+    for i in 0..root.items.len() / 2 {
+        if doc.cells[root.items[i * 2]].value == "values" { pending.push(root.items[i * 2 + 1]) }
     }
-    let at = key + 10
-    if quoted_key { at = at + 1 }
-    if at >= limit || source.byte(at) != 58 { return .None }
-    let after_colon = at + 1
-    at = after_colon
-    skip_space(source, mut at)
-    let column = before - start
-    if at < limit && source.byte(at) != 35 {
-        let first = source.byte(at)
-        if first == 123 {
-            let end = source.find_from("}", at) ?? { return .None }
-            return .Some(SecretSite { start: at, end: end + 1, text: source[at..end + 1].clone(), column, flow })
-        }
-        let end = scalar_end(source, at, limit, flow)
-        return .Some(SecretSite { start: at, end, text: source[at..end].clone(), column, flow })
+    while !pending.is_empty() {
+        let id = pending.pop() ?? break
+        found.insert(id);
+        for child in doc.cells[id].items { pending.push(child) }
     }
-    // A block argument on a following line: only `ciphertext: …` is rewritten.
-    let next = source.find_from("\n", at) ?? { return .None }
-    let inner = next + 1
-    skip_space(source, mut inner)
-    if inner >= source.len() || !source[inner..line_end(source, inner)].starts_with("ciphertext:") { return .None }
-    let value = inner + 11
-    skip_space(source, mut value)
-    let end = scalar_end(source, value, line_end(source, value), false)
-    let text = source[inner..end].clone()
-    .Some(SecretSite { start: after_colon, end, text: "{$text}", column, flow: false })
-}
-
-priv fn secret_sites(source: str) -> Vec<SecretSite> {
-    let sites = Vec.new<SecretSite>()
-    let from = 0u64
-    loop {
-        let key = source.find_from("fn::secret", from) ?? break
-        if secret_site(source, key) is .Some(site) { sites.push(site.clone()) }
-        from = key + 10
-    }
-    sites
-}
-
-// The parsed argument text of a site, in `{"x": …}`.
-priv fn site_value(text: str) -> std.json.Value fails { RewriteError } {
-    let json = yaml_json("x: $text\n") ?? { fail RewriteError { message: "unreadable secret argument" } }
-    let parsed = std.json.Value.parse(json) ?? { fail RewriteError { message: "unreadable secret argument" } }
-    parsed.get("x") ?? std.json.Value.Null
+    found
 }
 
 // The document with each ciphertext in `known` replaced by its plaintext.
@@ -130,59 +81,58 @@ priv fn revealed(value: std.json.Value, known: Map<str, str>) -> std.json.Value 
     }
 }
 
-priv fn document(source: str) -> std.json.Value fails { RewriteError } {
+priv fn parsed_document(source: str) -> std.json.Value fails { RewriteError } {
     let json = yaml_json(source) ?? { fail RewriteError { message: "invalid environment YAML" } }
     std.json.Value.parse(json) ?? { fail RewriteError { message: "invalid environment YAML" } }
 }
 
 priv fn checked(source: str, rewritten: str, known: Map<str, str>) -> str fails { RewriteError } {
-    if revealed(document(source)?, known) != revealed(document(rewritten)?, known) {
+    if revealed(parsed_document(source)?, known) != revealed(parsed_document(rewritten)?, known) {
         fail RewriteError { message: "cannot rewrite the secrets of this layout" }
     }
     rewritten.clone()
 }
 
 pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
-    let out = ""
-    let copied = 0u64
+    let doc = read_document(source) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    normalize_strings(mut doc)
     let known = Map.new<str, str>()
-    for site in secret_sites(source) {
-        let argument = site_value(site.text)?
-        let plaintext = argument.as_str() ?? continue
+    let count = doc.cells.len()
+    for id in 0..count {
+        let argument = sole_member(doc, id, "fn::secret") ?? continue
+        if !is_string(doc, argument) { continue }
+        let plaintext = doc.cells[argument].value.clone()
         let sealed = try { Providers.encrypt(environment, std.bytes.of_str(plaintext))? } catch {
             SecretHostError { message } => fail RewriteError { message: "encrypting: $message" },
         }
         let cipher = encode_ciphertext(sealed.view_of())
-        out.push(source[copied..site.start])
-        if site.flow {
-            out.push("{ciphertext: $cipher}")
-        } else {
-            out.push("\n")
-            for _ in 0..site.column + 2 { out.push(" ") }
-            out.push("ciphertext: $cipher")
-            // `key: value` becomes `key:` with the mapping below it.
-            out = trim_key_space(out)
-        }
-        copied = site.end
-        known.insert(move cipher, plaintext.clone())
+        // The argument's line comment follows it to the ciphertext.
+        let secret_key = doc.cells[id].items[0]
+        let note = std.mem.take(mut doc.cells[secret_key].line)
+        let key = add_cell(mut doc, string_cell("ciphertext", "", ""))
+        let value = add_cell(mut doc, string_cell(cipher, "", note))
+        let items = Vec.new<u64>()
+        items.push(key)
+        items.push(value)
+        let wrapper = add_cell(mut doc, Cell { kind: .Map, style: .Plain, value: "", items: move items })
+        doc.cells[id].items[1] = wrapper
+        known.insert(move cipher, move plaintext)
     }
-    out.push(source[copied..source.len()])
-    checked(source, out, known)?
-}
-
-// Drops the space the replaced scalar left after its colon.
-priv fn trim_key_space(text: str) -> str {
-    text.replace(": \n", ":\n")
+    checked(source, write_document(doc, 2), known)?
 }
 
 pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
-    let out = ""
-    let copied = 0u64
+    let doc = read_document(source) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    normalize_strings(mut doc)
     let known = Map.new<str, str>()
-    for site in secret_sites(source) {
-        let argument = site_value(site.text)?
-        let field = argument.get("ciphertext") ?? continue
-        let cipher = field.as_str() ?? continue
+    let inside = below_values(doc)
+    let count = doc.cells.len()
+    for id in 0..count {
+        if !inside.contains(id) { continue }
+        let argument = sole_member(doc, id, "fn::secret") ?? continue
+        let field = sole_member(doc, argument, "ciphertext") ?? continue
+        if !is_string(doc, field) { continue }
+        let cipher = doc.cells[field].value.clone()
         let payload = try { decode_ciphertext(cipher)? } catch {
             e => fail RewriteError { message: e.message() },
         }
@@ -190,19 +140,11 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
             SecretHostError { message } => fail RewriteError { message: "decrypting: $message" },
         }
         let plaintext = opened.to_str() ?? { fail RewriteError { message: "decrypted secret is not UTF-8" } }
-        out.push(source[copied..site.start])
-        // A block argument starts right after the colon.
-        if source.byte(site.start - 1) == 58 { out.push(" ") }
-        let needs_quotes = site.flow && (plaintext.contains(",") || plaintext.contains("}") || plaintext.contains("]")
-            || plaintext.contains("{") || plaintext.contains("["))
-        if needs_quotes {
-            out.push(std.json.encode(plaintext))
-        } else {
-            out.push(encode_yaml(std.json.Value.Str(plaintext.clone())).trim())
-        }
-        copied = site.end
-        known.insert(cipher.clone(), move plaintext)
+        let field_key = doc.cells[argument].items[0]
+        let note = doc.cells[field_key].line.clone()
+        let value = add_cell(mut doc, string_cell(plaintext, "", note))
+        doc.cells[id].items[1] = value
+        known.insert(move cipher, move plaintext)
     }
-    out.push(source[copied..source.len()])
-    checked(source, out, known)?
+    checked(source, write_document(doc, 2), known)?
 }

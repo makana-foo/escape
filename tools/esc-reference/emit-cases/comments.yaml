@@ -1,0 +1,38 @@
+# Header comment.
+
+values:
+  # About the plain one.
+  plain: text # trailing
+
+  # About the list.
+  list:
+    - one # first
+    # between
+    - two
+    - name: x
+      other: y # in an item
+    - - nested
+      - more
+  secret: {fn::secret: hunter2}
+  quoted: 'it''s'
+  double: "a\tb # not a comment"
+  number: "12"
+  boolean: "true"
+  "quoted key": [a, "b", 'c', 3, {d: e, f: null}]
+  literal: |
+    line one
+    line two
+  stripped: |-
+    kept
+  folded: >
+    one
+    two
+
+    three
+  empty:
+  tilde: ~
+  state:
+    fn::rotate::swap:
+      inputs: {}
+      state: {} # old state
+# Footer.

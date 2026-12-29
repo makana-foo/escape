@@ -1,0 +1,12 @@
+values:
+  a:
+    fn::open::test:
+      "0": zero
+      key.with.dots: 1.5
+      "spaced key": " padded "
+      unicode: 世界
+      long: this is a rather long plain scalar that goes well past eighty columns to check that nothing gets folded by width
+      secrets:
+        - fn::secret: one
+        - fn::secret: "two words"
+        - fn::secret: "123"

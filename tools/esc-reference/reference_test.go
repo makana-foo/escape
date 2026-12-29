@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc"
@@ -167,6 +168,97 @@ func runGolden(name, root string) error {
 	return json.NewEncoder(os.Stdout).Encode(out)
 }
 
+type referencePatchInput struct {
+	Path   string   `json:"path"`
+	Value  any      `json:"value"`
+	Secret []string `json:"secret"`
+}
+
+func patchValue(path string, v any, secret []string) esc.Value {
+	out := esc.Value{Secret: slices.Contains(secret, path)}
+	switch v := v.(type) {
+	case []any:
+		items := make([]esc.Value, len(v))
+		for i, child := range v {
+			items[i] = patchValue(path+"["+strconv.Itoa(i)+"]", child, secret)
+		}
+		out.Value = items
+	case map[string]any:
+		members := make(map[string]esc.Value, len(v))
+		for k, child := range v {
+			members[k] = patchValue(referenceKey(path, k), child, secret)
+		}
+		out.Value = members
+	default:
+		out.Value = v
+	}
+	return out
+}
+
+// runRewrite encrypts or decrypts the secrets of a definition.
+func runRewrite(name, direction string) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	rewrite := func() ([]byte, error) { return EncryptSecrets(context.Background(), name, source, rot128{}) }
+	if direction == "decrypt" {
+		rewrite = func() ([]byte, error) { return DecryptSecrets(context.Background(), name, source, rot128{}) }
+	}
+	out, err := rewrite()
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(out)
+	return err
+}
+
+// runApply writes the patches in ESC_PATCHES, or those of a rotation, into the definition.
+func runApply(name, root string) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	var patches []*Patch
+	if raw := os.Getenv("ESC_PATCHES"); raw != "" {
+		var inputs []referencePatchInput
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&inputs); err != nil {
+			return err
+		}
+		for _, p := range inputs {
+			patches = append(patches, &Patch{DocPath: p.Path, Replacement: patchValue("", p.Value, p.Secret)})
+		}
+	} else {
+		rotatePaths, err := referenceRotatePaths()
+		if err != nil {
+			return err
+		}
+		execContext, err := esc.NewExecContext(map[string]esc.Value{
+			"pulumi": esc.NewValue(map[string]esc.Value{
+				"user": esc.NewValue(map[string]esc.Value{"id": esc.NewValue("USER_123")}),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		decl, _, err := LoadYAMLBytes(name, source)
+		if err != nil {
+			return err
+		}
+		_, rotation, _ := RotateEnvironment(context.Background(), name, decl, rot128{}, testProviders{},
+			&testEnvironments{root: root}, execContext, rotatePaths, EvalOptions{})
+		patches = rotation.Patches()
+	}
+	out, err := ApplyValuePatches(source, patches)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(out)
+	return err
+}
+
 func runReference(name, root string, repeats int) error {
 	source, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -242,6 +334,12 @@ func TestMain(m *testing.M) {
 	run := func() error { return runReference(os.Args[2], os.Args[3], repeats) }
 	if os.Getenv("ESC_GOLDEN") == "1" {
 		run = func() error { return runGolden(os.Args[2], os.Args[3]) }
+	}
+	if os.Getenv("ESC_APPLY") == "1" {
+		run = func() error { return runApply(os.Args[2], os.Args[3]) }
+	}
+	if direction := os.Getenv("ESC_REWRITE"); direction != "" {
+		run = func() error { return runRewrite(os.Args[2], direction) }
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -18,5 +18,7 @@ for mode in open check rotate; do
 done
 echo "== golden"
 scripts/esc-conformance --blood-bin "$temp/esc" --golden
+echo "== emit"
+python3 tools/esc-reference/esc-harness.py emit --blood-bin "$temp/esc"
 echo "== crypt"
 python3 tools/esc-reference/esc-harness.py crypt --blood-bin "$temp/esc"

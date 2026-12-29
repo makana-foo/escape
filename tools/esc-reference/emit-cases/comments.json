@@ -1,0 +1,7 @@
+[{"path": "values.state[\"fn::rotate::swap\"].state",
+  "value": {"a10": "x", "a2": "y", "B": "true", "1": 7, "text": "one\ntwo", "none": null, "list": ["null", "- x", "a: b", "#c", ""], "empty": {}, "nothing": []},
+  "secret": ["a2", "list[1]"]},
+ {"path": "values.plain", "value": "12", "secret": []},
+ {"path": "values.double", "value": "plain now", "secret": []},
+ {"path": "values.list[4]", "value": {"added": true}, "secret": [""]},
+ {"path": "values.added.deeply[0]", "value": "new", "secret": []}]
