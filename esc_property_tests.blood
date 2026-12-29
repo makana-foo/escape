@@ -120,7 +120,7 @@ test "a patch sets its path and leaves the rest alone" (seed: u64, mut t: std.Ta
     let source = esc_grammar.definition(mut t)
     if t.pick(4) == 1 { source.push("\n\n") }
     let state = drawn_value(mut t, 0)
-    let before = document_value(source) catch { _ => { t.reject(); return } }
+    let before = document_value(source) catch { YamlFault { .. } | std.json.Bad { .. } => { t.reject(); return } }
     let values = before.get("values") ?? { t.reject(); return }
     if !values.is_object() { t.reject(); return }
     let patches: Vec<Patch> = [Patch { path: "values.patched", state: ProviderValue { value: state.clone() } }]

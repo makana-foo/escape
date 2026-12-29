@@ -16,7 +16,7 @@ pub fn bench_parse_yaml(mut b: std.perf.Bencher) -> u64 {
     let source = document(200)
     let nodes = 0u64
     while b.step() {
-        let tree = esc.parse_yaml(source) catch { _ => return 0 }
+        let tree = esc.parse_yaml(source) catch { esc.YamlFault { .. } => return 0 }
         nodes = nodes.wrapping_add(tree.nodes.len())
     }
     nodes

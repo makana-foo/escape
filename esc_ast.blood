@@ -129,6 +129,7 @@ pub fn Ast.name(ast: Ast, id: u64) -> Option<u64> {
     if name == ABSENT { .None } else { .Some(name.to_u64()) }
 }
 
+@derive(Copy)
 pub struct Import { name: u64, merge: bool }
 
 pub struct Decl {

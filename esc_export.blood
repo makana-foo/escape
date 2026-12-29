@@ -664,7 +664,7 @@ pub fn evaluate_with_host(source: str, name: str, environments: std.json.Value, 
     Evaluation { values: move values, secrets: move secrets, unknowns: move unknowns, diagnostics: move diagnostics, patches: move patches }
 }
 
-pub fn evaluate_json(document: str) -> Evaluation needs { Providers } {
+priv fn evaluate_json(document: str) -> Evaluation needs { Providers } {
     let empty = std.json.object()
     let none = std.json.ObjectBuilder.finish(move empty)
     evaluate_with_host(document, "test", none, none, EvalMode {})

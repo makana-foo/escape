@@ -6,25 +6,25 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 
 [![Median time per operation, Go and Blood](benchmarks/results.svg)](BENCHMARKS.md)
 
-[Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](tools/esc-reference/esc-harness.py)
-· reproduce with `scripts/esc-bench`. These time the evaluator with trivial test providers; see the
+[Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](esc_harness.blood)
+· reproduce with `blood run esc_harness.main -- bench`. These time the evaluator with trivial test providers; see the
 [caveats](BENCHMARKS.md#caveats).
 
 ## What it does
 
 - Evaluates, checks and rotates environments, producing the whole `esc.Environment`: values, traces,
   expressions, schemas, execution context and diagnostics with source ranges.
-- Reads YAML with a port of go-yaml's scanner and parser, so syntax errors read as upstream's do.
+- Reads YAML with a port of go-yaml's scanner and parser, so it accepts and refuses the same documents.
 - Encrypts and decrypts `fn::secret` values and writes rotation patches. Unlike upstream, which re-marshals the
   whole document, only the changed bytes are edited: your layout and comments stay.
 
 ## Build and test
 
 ```sh
-scripts/setup-esc   # Go and python3, used only by the tests and benchmarks
 blood check
 blood test
-scripts/esc-test    # everything below except fuzzing
+blood run esc_harness.main -- setup   # Go, used only to compare with upstream
+blood run esc_harness.main -- test    # everything below except fuzzing
 ```
 
 ## Using it
@@ -55,22 +55,31 @@ and `ESC_REWRITE=encrypt|decrypt`.
 
 ## How conformance is checked
 
-`scripts/esc-test` compares with the pinned Go evaluator:
+`blood run esc_harness.main -- test` compares with the pinned Go evaluator:
 
 | Check | What is compared |
 |---|---|
 | Upstream fixtures (55) | the whole of each `expected.json`, and values in open, check and rotate modes |
-| [Syntax corpus](tools/esc-reference/syntax-cases.json) | full output for malformed and unusual definitions |
+| [Syntax corpus](tools/esc-reference/syntax-cases.json) | whole environments for malformed and unusual definitions |
 | Written documents | encryption, decryption and patches, after go-yaml re-marshals both sides |
 | Upstream crypt documents | byte for byte |
 
-`scripts/esc-fuzz [--seed N] [--count N]` mutates those definitions at random and compares full output. It is
-seeded, so a failure can be replayed. It is not part of `esc-test`.
+The aim is a drop-in replacement, so values, schemas, traces, patches, and which paths have errors or warnings must
+agree. How a diagnostic is worded and where it points may differ; `--exact` compares those too.
+
+`blood run esc_harness.main -- fuzz [--seed N] [--count N]` does the same for definitions drawn from the whole ESC
+grammar by [esc_grammar.blood](esc_grammar.blood), half of them then damaged. A failure is shrunk and printed with a
+`--replay` token. It is not part of `test`.
+
+`blood test` needs no Go. It checks [properties](esc_property_tests.blood) of the reader, writer, patches and
+encryption on drawn definitions, and proves with `verify` that every graph of three imports or references reports its
+cycles and that every document of up to four syntax pieces keeps the scanner consistent. Search a property for longer
+with `blood test -k 'a patch' --fuzz 60s`.
 
 ## Where it differs or stops
 
 - "Did you mean" suggestions: when two names are equally close, upstream picks one at random from a Go map.
-  The fuzzer counts these separately.
+  `--exact` can report these.
 - Imports are given as a map. There is no environment loader service, so no import authorization, name
   resolution or per-environment decrypter.
 - Providers are tested only with upstream's test doubles. No real provider is implemented.

@@ -76,6 +76,7 @@ struct Rig {
     empty: str,
 }
 
+@derive(Copy)
 struct Tally { passed: u64 = 0, failed: u64 = 0 }
 
 priv fn trouble(message: str) -> Trouble { Trouble { message: message.clone() } }
@@ -199,7 +200,7 @@ priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
-priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad, Trouble } {
     let repository = std.sys.Fs.resolve(".")?
     let reference = "$repository/$TOOLS/reference_test.go"
     if !std.sys.Fs.exists(reference)? { fail trouble("run this from the repository's root") }
@@ -435,6 +436,7 @@ priv fn summary(tally: Tally) -> bool needs { std.sys.Stdio } fails { std.sys.Io
 
 // ---- Fixtures
 
+@derive(Copy)
 pub enum Mode { Open, Check, Rotate, Golden }
 
 priv fn fixture_names(rig: Rig) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -713,6 +715,7 @@ struct Report {
     workloads: Vec<Row>,
 }
 
+@derive(Copy)
 struct Timing { median: f64, least: f64, most: f64, repeats: u64 }
 
 // References, interpolation and builtins at a size upstream's fixtures do not reach.

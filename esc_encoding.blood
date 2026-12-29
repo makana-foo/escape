@@ -314,10 +314,48 @@ priv fn yaml_document(value: std.json.Value, keep: bool) -> str {
     out
 }
 
-/// The first JSON value in `text`, as `json.Decoder.Decode` reads it: what follows it is ignored.
+// Where the JSON number at `from` ends; `from` itself when there is none.
+priv fn json_number_end(text: [u8], from: u64) -> u64 {
+    let at = if peek(text, from) == '-' { from + 1 } else { from }
+    let whole = if peek(text, at) == '0' { at + 1 } else { digits_end(text, at) }
+    if whole == at { return from }
+    at = whole
+    if peek(text, at) == '.' {
+        let end = digits_end(text, at + 1)
+        if end == at + 1 { return from }
+        at = end
+    }
+    if peek(text, at) is 'e' | 'E' {
+        let digits = if peek(text, at + 1) is '+' | '-' { at + 2 } else { at + 1 }
+        let end = digits_end(text, digits)
+        if end == digits { return from }
+        at = end
+    }
+    at
+}
+
+/// The first JSON value in `text`, as `json.Decoder.Decode` reads it: what follows it is ignored,
+/// even right after a scalar.
 pub fn decode_json_value(text: str) -> std.json.Value fails { std.json.Bad } {
-    let start = std.json.skip_ws(text, 0)
+    let bytes: [u8] = text
+    let start = std.json.skip_ws(bytes, 0)
     let end = start
-    std.json.skip_value_at(text, mut end, 0)?
-    std.json.Value.parse(text[start..end])?
+    match peek(bytes, start) {
+        '"' => { end = if std.json.scan_string_span(bytes, start, .Replace) is .Some(span) { span.end } else { bytes.len() } },
+        't' | 'n' => { end = std.num.min(start + 4, bytes.len()) },
+        'f' => { end = std.num.min(start + 5, bytes.len()) },
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { end = json_number_end(bytes, start) },
+        _ => std.json.skip_value_at(bytes, mut end, 0)?,
+    }
+    std.json.Value.parse_bytes(bytes[start..end])?
+}
+
+test "the first JSON value is read whatever follows it" {
+    for (text, value) in [
+        ("5Li", "5"), ("01", "0"), ("-1.5e2x", "-1.5e2"), ("1 2", "1"), (" truex", "true"), ("nullnull", "null"), ("\"a\\\"b\"c", "\"a\\\"b\""),
+        ("[1]x", "[1]"), ("{\"a\":[]}}", "{\"a\":[]}"), ("falsy", ""), ("1.", ""), ("1e", ""), ("-", ""), ("", ""), ("\"a", ""), ("tru", ""), ("[1,]", ""), ("tr\u{e9}", ""),
+    ] {
+        let found = try decode_json_value(text)
+        assert (if found is .Ok(json) { json.encode() } else { "" }) == value
+    }
 }

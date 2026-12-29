@@ -5,13 +5,13 @@ Results: [benchmarks/RESULTS.md](benchmarks/RESULTS.md), raw data in [benchmarks
 ## Reproduce
 
 ```sh
-scripts/setup-esc          # Go and python3, checksum-pinned
-scripts/esc-bench          # print timings
-scripts/esc-bench --write  # also regenerate benchmarks/
+blood run esc_harness.main -- setup          # Go, checksum-pinned
+blood run esc_harness.main -- bench          # print timings
+blood run esc_harness.main -- bench --write  # also regenerate benchmarks/
 ```
 
 A Blood toolchain is also needed; the published results record its version. To time a subset, name the
-workloads: `scripts/esc-bench omnibus generated-1000`. To reproduce published figures, check out the
+workloads: `blood run esc_harness.main -- bench omnibus generated-1000`. To reproduce published figures, check out the
 revision listed with them.
 
 ## What is timed
@@ -26,7 +26,7 @@ Each engine does the same work in a loop inside one process:
 |---|---|
 | Go | `runBench` in [reference_test.go](tools/esc-reference/reference_test.go), compiled into the pinned SDK's own test package |
 | Blood | the `ESC_BENCH` branch of [main.blood](main.blood), built with `--release` |
-| Driver | `bench` in [esc-harness.py](tools/esc-reference/esc-harness.py) |
+| Driver | `bench` in [esc_harness.blood](esc_harness.blood) |
 
 Both use upstream's test providers and crypter (Blood's copies are in [esc_fixture.blood](esc_fixture.blood))
 and serve imports from memory. The reference is `github.com/pulumi/pulumi/sdk/v3`, pinned by version, commit

@@ -8,4 +8,3 @@
 *.obj
 _untracked/
 .devcontainer/
-__pycache__/

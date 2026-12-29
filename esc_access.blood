@@ -24,9 +24,10 @@ priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 133 || 
 
 priv fn ends_name(c: u8) -> bool { c == 46 || c == 91 || c == 125 || is_space(c) }
 
-// Part of `text`, or nothing where a space byte inside a character was taken for a delimiter.
+// Part of `text`. As in Go, a space byte inside a character is a delimiter, and can cut it in two.
 priv fn cut(text: str, from: u64, to: u64) -> str {
-    if std.text.get_view(text, from, to) is .Some(found) { found.to_owned() } else { "" }
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(bytes[from..to])
 }
 
 /// Parses the body of `${`, starting just after the brace.
