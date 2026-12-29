@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,9 +24,9 @@ import (
 )
 
 type referenceResult struct {
-	Values      map[string]any `json:"values"`
-	Secrets     []string       `json:"secrets"`
-	Unknowns    []string       `json:"unknowns"`
+	Values      map[string]any   `json:"values"`
+	Secrets     []string         `json:"secrets"`
+	Unknowns    []string         `json:"unknowns"`
 	Diagnostics []string         `json:"diagnostics"`
 	Patches     []referencePatch `json:"patches,omitempty"`
 }
@@ -197,6 +199,70 @@ func patchValue(path string, v any, secret []string) esc.Value {
 	return out
 }
 
+// memoryEnvironments serves imports from memory, as Blood's harness binary does, so that the
+// benchmark does not charge either engine for reading files.
+type memoryEnvironments struct{ definitions map[string][]byte }
+
+func (e *memoryEnvironments) LoadEnvironment(_ context.Context, name string) ([]byte, string, Decrypter, error) {
+	definition, ok := e.definitions[name]
+	if !ok {
+		return nil, "", nil, fmt.Errorf("environment %q not found", name)
+	}
+	return definition, name, rot128{}, nil
+}
+
+func (e *memoryEnvironments) AuthorizeImport(_ context.Context, _, _ string, _ bool) error {
+	return nil
+}
+
+// runBench parses, evaluates with full traces and serializes the environment, repeatedly, and
+// prints the last result.
+func runBench(name, root string, repeats int) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	environments := &memoryEnvironments{definitions: map[string][]byte{}}
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".yaml") {
+			return err
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		definition, err := os.ReadFile(path)
+		environments.definitions[strings.TrimSuffix(filepath.ToSlash(relative), ".yaml")] = definition
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	execContext, err := esc.NewExecContext(map[string]esc.Value{
+		"pulumi": esc.NewValue(map[string]esc.Value{
+			"user": esc.NewValue(map[string]esc.Value{"id": esc.NewValue("USER_123")}),
+		}),
+	})
+	if err != nil {
+		return err
+	}
+	var last []byte
+	for range repeats {
+		decl, _, err := LoadYAMLBytes(name, source)
+		if err != nil {
+			return err
+		}
+		env, diags := EvalEnvironment(context.Background(), name, decl, rot128{}, testProviders{}, environments,
+			execContext, EvalOptions{TraceMode: TraceModeFull})
+		last, err = json.Marshal(referenceGolden{Eval: env, EvalDiags: diags})
+		if err != nil {
+			return err
+		}
+	}
+	_, err = os.Stdout.Write(last)
+	return err
+}
+
 // runRewrite encrypts or decrypts the secrets of a definition.
 func runRewrite(name, direction string) error {
 	source, err := io.ReadAll(os.Stdin)
@@ -313,7 +379,7 @@ func runReference(name, root string, repeats int) error {
 	if err != nil {
 		return err
 	}
-	// Traces are not part of the compared output, so do not charge Go for them.
+	// Traces are not part of this projection.
 	options := EvalOptions{TraceMode: TraceModeNone}
 	for range repeats {
 		execContext, err := esc.NewExecContext(map[string]esc.Value{
@@ -379,6 +445,9 @@ func TestMain(m *testing.M) {
 	}
 	if direction := os.Getenv("ESC_REWRITE"); direction != "" {
 		run = func() error { return runRewrite(os.Args[2], direction) }
+	}
+	if os.Getenv("ESC_BENCH") == "1" {
+		run = func() error { return runBench(os.Args[2], os.Args[3], repeats) }
 	}
 	if indent := os.Getenv("ESC_CANONICAL"); indent != "" {
 		run = func() error { return runCanonical(indent) }

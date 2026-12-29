@@ -540,6 +540,19 @@ priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: Provi
     out.end_object()
 }
 
+/// The whole `esc.Environment` of an evaluation and its diagnostics.
+pub fn environment_json(move run: Outcome) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    write_diags(mut out, "evalDiags", run.graph.ast, run.diags)
+    if run.value is .Some(value) {
+        out.key("eval")
+        write_environment(mut out, mut run, value)
+    }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
 /// Checks, evaluates and, if asked, rotates an environment, writing what the
 /// upstream tests keep in `expected.json`.
 pub fn golden_json(source: str, name: str, environments: std.json.Value, context: std.json.Value, show_secrets: bool, rotate: bool, rotate_paths: Vec<str>) -> str needs { Providers } {

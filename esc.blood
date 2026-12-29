@@ -596,7 +596,7 @@ priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, d
                 let key_node = keys[i] ?? continue
                 let key = r.g.ast.nodes[key_node].text.clone()
                 if !names.is_empty() && names[names.len() - 1] == key {
-                    node_error(mut r, keys[i], "duplicate key ${std.json.encode(key)}")
+                    node_error(mut r, keys[i], "duplicate key ${go_quoted(key)}")
                     continue
                 }
                 let inherited: Option<u64> = .None
@@ -900,11 +900,11 @@ priv fn nearest(key: str, candidates: Vec<str>) -> str {
         }
     }
     if best.is_empty() { return "" }
-    "; did you mean ${std.json.encode(best)}?"
+    "; did you mean ${go_quoted(best)}?"
 }
 
 priv fn unknown_property(mut r: Run, walk: Walk, at: u64, key: str, candidates: Vec<str>) -> u64 {
-    error_at(mut r, walk, at, "unknown property ${std.json.encode(key)}${nearest(key, candidates)}")
+    error_at(mut r, walk, at, "unknown property ${go_quoted(key)}${nearest(key, candidates)}")
     invalid(mut r, walk, at)
 }
 
@@ -1403,7 +1403,7 @@ priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Opt
         return .None
     }
     let found = r.environments.get(name) ?? {
-        node_error(mut r, at, "environment ${std.json.encode(name)} not found")
+        node_error(mut r, at, "environment ${go_quoted(name)} not found")
         return .None
     }
     let source = if found.as_str() is .Some(text) { text.clone() } else { found.encode() }
@@ -1520,9 +1520,9 @@ priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
     for i in order {
         let key = r.g.ast.nodes[keys[i]].text.clone()
         if reserved_key(key) {
-            node_error(mut r, .Some(keys[i]), "${std.json.encode(key)} is a reserved key")
+            node_error(mut r, .Some(keys[i]), "${go_quoted(key)} is a reserved key")
         } else if !names.is_empty() && names[names.len() - 1] == key {
-            node_error(mut r, .Some(keys[i]), "duplicate key ${std.json.encode(key)}")
+            node_error(mut r, .Some(keys[i]), "duplicate key ${go_quoted(key)}")
         } else {
             let inherited: Option<u64> = .None
             if base is .Some(below) { inherited = property(mut r, below, .Some(keys[i]), key, 0) }
@@ -1587,7 +1587,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
     let value: Option<u64> = .None
     let ctx = 0u64
     let loaded = load(source, name, mut r.g.ast, mut load_diags)
-    if loaded is .Some(decl) && (!decl.values.is_empty() || !decl.imports.is_empty()) {
+    if loaded is .Some(decl) && (!decl.values.is_empty() || decl.import_entries != 0) {
         ctx = new_context(mut r, decl.clone(), name, "", true, mode.rotate)
         value = .Some(evaluate_context(mut r, ctx))
     }

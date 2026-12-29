@@ -154,11 +154,11 @@ priv fn schema_string(mut errors: Vec<str>, text: str, schema: std.json.Value, p
     schema_size(mut errors, schema, path, text.len(), "string")
     if schema.get_view("pattern") is .Some(.Str(pattern)) {
         let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? {
-            schema_issue(mut errors, path, "internal error: invalid schema: invalid pattern ${std.json.encode(pattern)}")
+            schema_issue(mut errors, path, "internal error: invalid schema: invalid pattern ${go_quoted(pattern)}")
             return
         }
         if !matcher.is_match_bytes_at(std.bytes.of_str(text), 0) {
-            schema_issue(mut errors, path, "string must match the pattern ${std.json.encode(pattern)}")
+            schema_issue(mut errors, path, "string must match the pattern ${go_quoted(pattern)}")
         }
     }
 }
@@ -385,7 +385,7 @@ priv fn compile_node(schema: std.json.Value, root: std.json.Value, depth: u64) -
             _ => false,
         }
         if !compiled {
-            return .Some("error parsing regexp: invalid pattern ${std.json.encode(pattern)}")
+            return .Some("error parsing regexp: invalid pattern ${go_quoted(pattern)}")
         }
     }
     for key in ["anyOf", "oneOf", "prefixItems"] {

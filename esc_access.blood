@@ -157,34 +157,33 @@ priv fn edit_distance(a: Vec<u8>, b: Vec<u8>) -> u64 {
     row[b.len()]
 }
 
-/// The `; did you mean "x"?` suffix for an unknown property, or nothing.
-pub fn did_you_mean(wanted: str, candidates: std.json.Value) -> str {
-    let target = fold(wanted)
-    let best = ""
-    let distance = (target.len() + 1) / 2
-    if candidates is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let candidate = fold(keys[i])
-            let d = edit_distance(target, candidate)
-            if d < distance {
-                distance = d
-                best = keys[i].clone()
-            }
-        }
-    }
-    if best.is_empty() { return "" }
-    "; did you mean ${std.json.encode(best)}?"
-}
-
 priv fn hex_digit(n: u8) -> u8 { if n < 10 { 48 + n } else { 87 + n } }
 
-// Go's strconv.Quote for the characters ESC values hold in practice.
+// What Go's `unicode.IsPrint` rejects beyond ASCII: controls, spaces other
+// than ASCII, invisible format characters, private use and non-characters.
+priv fn go_hidden(c: u32) -> bool {
+    c < 0xa1 || c == 0xad || c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f)
+        || (c >= 0x205f && c <= 0x206f) || c == 0x3000 || (c >= 0xe000 && c <= 0xf8ff) || c == 0xfeff
+        || (c >= 0xfff0 && c <= 0xfffb) || c == 0xfffe || c == 0xffff || (c >= 0xe0000 && c <= 0xe007f)
+        || c >= 0xf0000
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, c: u32, digits: u32) {
+    let shift = (digits - 1) * 4
+    loop {
+        out.push_byte(hex_digit(((c >> shift) & 15).to_u8()))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+}
+
+// Go's strconv.Quote.
 priv fn go_quote(mut out: std.bytes.Bytes, text: str) {
     out.push_byte(34)
-    for i in 0..text.len() {
-        let c = text.byte(i)
+    for scalar in text.chars() {
+        let c: u32 = scalar
         match c {
-            34 | 92 => { out.push_byte(92); out.push_byte(c) },
+            34 | 92 => { out.push_byte(92); out.push_byte(c.to_u8()) },
             7 => out.push_str("\\a"),
             8 => out.push_str("\\b"),
             9 => out.push_str("\\t"),
@@ -195,13 +194,31 @@ priv fn go_quote(mut out: std.bytes.Bytes, text: str) {
             _ => {
                 if c < 32 || c == 127 {
                     out.push_str("\\x")
-                    out.push_byte(hex_digit(c / 16))
-                    out.push_byte(hex_digit(c % 16))
-                } else { out.push_byte(c) }
+                    push_hex(mut out, c, 2)
+                } else if c < 127 {
+                    out.push_byte(c.to_u8())
+                } else if !go_hidden(c) {
+                    let part = ""
+                    std.text.push_scalar(mut part, c)
+                    out.push_str(part)
+                } else if c < 0x10000 {
+                    out.push_str("\\u")
+                    push_hex(mut out, c, 4)
+                } else {
+                    out.push_str("\\U")
+                    push_hex(mut out, c, 8)
+                }
             },
         }
     }
     out.push_byte(34)
+}
+
+/// `%q`, as upstream's messages quote names.
+pub fn go_quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    go_quote(mut out, text)
+    out.to_str() ?? ""
 }
 
 /// ESC string conversion, used by interpolation and `fn::toString`.

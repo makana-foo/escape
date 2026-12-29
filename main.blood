@@ -41,7 +41,13 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
         return
     }
     let result = ""
-    if (std.sys.Env.var("ESC_GOLDEN") ?? "") == "1" {
+    if (std.sys.Env.var("ESC_BENCH") ?? "") == "1" {
+        for i in 0..repetitions {
+            let run = esc.evaluate_environment(source, name, environments, context, esc.EvalMode {})
+            let text = esc.environment_json(move run)
+            if i + 1 == repetitions { result = move text }
+        }
+    } else if (std.sys.Env.var("ESC_GOLDEN") ?? "") == "1" {
         result = esc.golden_json(source, name, environments, context, show_secrets, rotate, rotate_paths)
     } else {
         let checking = (std.sys.Env.var("ESC_CHECK") ?? "") == "1"

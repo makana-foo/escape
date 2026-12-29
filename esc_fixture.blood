@@ -63,7 +63,7 @@ layer FixtureProviders: esc.Providers {
     fn schema(name: str) -> esc.ProviderSchema fails { esc.ProviderError } {
         let unrestricted = std.json.Value.Bool(true)
         match name {
-            "test" | "secret-wrapper" => esc.ProviderSchema { inputs: unrestricted.clone(), outputs: move unrestricted },
+            "test" | "secret-wrapper" | "bench" => esc.ProviderSchema { inputs: unrestricted.clone(), outputs: move unrestricted },
             "error" => {
                 let input = std.json.Value.parse(r#"{"type":"object","properties":{"why":{"type":"string"}},"required":["why"]}"#) ?? std.json.Value.Bool(true)
                 esc.ProviderSchema { inputs: move input, outputs: move unrestricted }
@@ -79,6 +79,7 @@ layer FixtureProviders: esc.Providers {
     fn open(name: str, inputs: esc.ProviderValue, _context: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
         match name {
             "test" | "schema" => esc.ProviderValue { value: inputs.value.clone(), secret_paths: inputs.secret_paths.clone() },
+            "bench" => esc.ProviderValue { value: std.json.Value.Str("0s") },
             "secret-wrapper" => esc.ProviderValue { value: inputs.value.clone(), secret: true },
             "error" => {
                 let why = inputs.value.get("why") ?? std.json.Value.Null

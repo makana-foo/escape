@@ -368,8 +368,9 @@ priv fn roll_indent(mut s: Scanner, column: u64, number: Option<u64>, kind: Toke
     s.indents.push(s.indent)
     s.indent = column.to_i64()
     if s.indents.len() > 10000 { scan_fail(s, s.mark, "exceeded max depth of 10000")? }
+    // go-yaml appends when the token it would precede has already been read.
     let position: Option<u64> = .None
-    if number is .Some(n) { position = .Some(n - s.parsed) }
+    if number is .Some(n) && n >= s.parsed { position = .Some(n - s.parsed) }
     insert_token(mut s, position, punctuation(kind, mark, mark))
 }
 
@@ -385,7 +386,9 @@ priv fn fetch_value(mut s: Scanner) fails { YamlFault } {
     let last = s.simple_keys.len() - 1
     if key_still_valid(mut s, last)? {
         let key = s.simple_keys[last]
-        insert_token(mut s, .Some(key.token_number - s.parsed), punctuation(.Key, key.mark, key.mark))
+        let position: Option<u64> = .None
+        if key.token_number >= s.parsed { position = .Some(key.token_number - s.parsed) }
+        insert_token(mut s, position, punctuation(.Key, key.mark, key.mark))
         roll_indent(mut s, key.mark.column, .Some(key.token_number), .BlockMappingStart, key.mark)?
         s.simple_keys[last].possible = false
         let _ = s.key_by_token.remove(key.token_number)
@@ -406,7 +409,6 @@ priv fn skip_comment(mut s: Scanner) {
 
 priv fn scan_to_next_token(mut s: Scanner) {
     while true {
-        if s.mark.column == 0 && peek(s, 0) == 0xef && peek(s, 1) == 0xbb && peek(s, 2) == 0xbf { skip(mut s) }
         while peek(s, 0) == 32 || ((s.flow_level > 0 || !s.simple_key_allowed) && peek(s, 0) == 9) { skip(mut s) }
         if peek(s, 0) == 35 { skip_comment(mut s) }
         if !is_break(s) { break }

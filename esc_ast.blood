@@ -64,6 +64,8 @@ pub struct Import { name: u64, merge: bool }
 
 pub struct Decl {
     imports: Vec<Import>,
+    // Entries under `imports`, including those too broken to name anything.
+    import_entries: u64 = 0,
     keys: Vec<u64>,
     values: Vec<u64>,
 }
@@ -98,6 +100,8 @@ priv fn identifier_char(c: u8, digit: bool) -> bool {
 
 // East Asian wide and fullwidth ranges, and the marks that add no width.
 priv fn scalar_width(c: u32) -> u64 {
+    // Control characters and the byte order mark take no width.
+    if c < 32 || (c >= 127 && c < 160) || c == 0xfeff { return 0 }
     if c < 0x300 { return 1 }
     if (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff)
         || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f)
@@ -208,7 +212,8 @@ priv fn node_span(r: Reader, id: u64) -> Option<Span> {
 // the value as it is.
 priv fn scalar_span(r: Reader, id: u64, start: u64, end: u64) -> Option<Span> {
     let node = r.tree.nodes[id]
-    if node.style != .Plain && node.style != .Flow { return .None }
+    // Nor for a tagged scalar, whose style go-yaml records as the tag's.
+    if (node.style != .Plain && node.style != .Flow) || !node.tag.is_empty() { return .None }
     let whole = node_span(r, id) ?? { return .None }
     if whole.begin.line != whole.end.line { return .None }
     let value = node.value
@@ -280,17 +285,8 @@ priv fn raw_string(r: Reader, mut ast: Ast, yaml: u64, path: str, text: str) -> 
 }
 
 priv fn parse_expr(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64) -> u64 {
-    if depth >= 128 {
-        r.failed = true
-        r.diags.push(Diag { summary: "exceeded max depth", path: path.clone() })
-        return synthetic(mut ast, .Null, "")
-    }
     let kind = r.tree.nodes[yaml].kind
     let span = node_span(r, yaml)
-    if !r.tree.nodes[yaml].problem.is_empty() {
-        r.failed = true
-        r.diags.push(Diag { summary: r.tree.nodes[yaml].problem.clone(), span, path: path.clone() })
-    }
     match kind {
         .Null => add(mut ast, Node { kind: .Null, span, path: path.clone() }),
         .Bool => {
@@ -312,21 +308,43 @@ priv fn parse_expr(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64
             add(mut ast, Node { kind: .Array, span, path: path.clone(), items: move items })
         },
         .Map => parse_object(mut r, mut ast, yaml, path, depth),
-        .Alias => {
-            r.failed = true
-            r.diags.push(Diag { summary: "alias nodes are not supported", span, path: path.clone() })
-            add(mut ast, Node { kind: .Null, span, path: path.clone() })
-        },
+        // Refused while decoding.
+        .Alias => add(mut ast, Node { kind: .Null, span, path: path.clone() }),
     }
 }
 
-// The decode diagnostics go-yaml's tree gets before the AST is parsed.
-priv fn key_text(mut r: Reader, yaml: u64, path: str) -> str {
-    if r.tree.nodes[yaml].kind != .Str {
+// What upstream reports while decoding go-yaml's tree, before any of it is
+// read as an environment. Any such error ends the load.
+priv fn decode_check(mut r: Reader, id: u64, path: str, depth: u64) {
+    if !r.tree.nodes[id].problem.is_empty() {
         r.failed = true
-        r.diags.push(Diag { summary: "mapping keys must be strings", span: node_span(r, yaml), path: path.clone() })
+        r.diags.push(Diag { summary: r.tree.nodes[id].problem.clone(), span: node_span(r, id), path: path.clone() })
     }
-    r.tree.nodes[yaml].value.clone()
+    if r.tree.nodes[id].kind == .Alias {
+        r.failed = true
+        r.diags.push(Diag { summary: "alias nodes are not supported", span: node_span(r, id), path: path.clone() })
+        return
+    }
+    if depth >= 128 {
+        r.failed = true
+        r.diags.push(Diag { summary: "exceeded max depth", path: path.clone() })
+        return
+    }
+    let children = r.tree.nodes[id].items.clone()
+    if r.tree.nodes[id].kind == .Map {
+        for i in 0..children.len() / 2 {
+            let key = children[i * 2]
+            let at = join_key(path, r.tree.nodes[key].value)
+            decode_check(mut r, key, at, depth + 1)
+            if r.tree.nodes[key].kind != .Str {
+                r.failed = true
+                r.diags.push(Diag { summary: "mapping keys must be strings", span: node_span(r, key), path: at.clone() })
+            }
+            decode_check(mut r, children[i * 2 + 1], at, depth + 1)
+        }
+    } else {
+        for i in 0..children.len() { decode_check(mut r, children[i], "$path[$i]", depth + 1) }
+    }
 }
 
 priv fn builtin_kind(name: str) -> Option<NodeKind> {
@@ -366,7 +384,6 @@ priv fn parse_object(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u
         let key = r.tree.nodes[children[0]].value.clone()
         let at = join_key(path, key)
         if builtin_kind(key) is .Some(kind) {
-            let _ = key_text(mut r, children[0], at)
             let name = raw_string(r, mut ast, children[0], at, key)
             let args = parse_expr(mut r, mut ast, children[1], at, depth + 1)
             return parse_builtin(mut r, mut ast, kind, span, path, name, args)
@@ -379,7 +396,7 @@ priv fn parse_object(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u
             let key = r.tree.nodes[children[i * 2]].value
             if key.starts_with("fn::") {
                 r.diags.push(Diag {
-                    summary: "illegal call to builtin function: ${std.json.encode(key)} must be the only key within its containing object",
+                    summary: "illegal call to builtin function: ${go_quoted(key)} must be the only key within its containing object",
                     span,
                     path: path.clone(),
                 })
@@ -391,7 +408,6 @@ priv fn parse_object(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u
     for i in 0..count {
         let key_node = children[i * 2]
         let at = join_key(path, r.tree.nodes[key_node].value)
-        let _ = key_text(mut r, key_node, at)
         let key = parse_expr(mut r, mut ast, key_node, at, depth + 1)
         if ast.nodes[key].kind == .Str {
             keys.push(.Some(key))
@@ -602,7 +618,7 @@ priv fn parse_import(mut r: Reader, mut ast: Ast, yaml: u64, path: str, mut decl
         for i in 0..fields.len() / 2 {
             let field_name = r.tree.nodes[fields[i * 2]].value.clone()
             if !seen.insert(field_name.clone()) {
-                node_report(mut r, fields[i * 2], join_key(at, field_name), "duplicate key ${std.json.encode(field_name)}", 2)
+                node_report(mut r, fields[i * 2], join_key(at, field_name), "duplicate key ${go_quoted(field_name)}", 2)
             }
             if same_field(field_name, "merge") {
                 let value = parse_expr(mut r, mut ast, fields[i * 2 + 1], join_key(at, field_name), 0)
@@ -628,37 +644,39 @@ priv fn parse_environment(mut r: Reader, mut ast: Ast, mut decl: Decl) {
     for i in 0..children.len() / 2 {
         let key_node = children[i * 2]
         let value = children[i * 2 + 1]
-        let key = key_text(mut r, key_node, r.tree.nodes[key_node].value)
+        let key = r.tree.nodes[key_node].value.clone()
         let at = join_key("", key)
         if !seen.insert(key.clone()) {
-            node_report(mut r, key_node, at, "duplicate key ${std.json.encode(key)}", 2)
+            node_report(mut r, key_node, at, "duplicate key ${go_quoted(key)}", 2)
         }
         if same_field(key, "description") {
             let parsed = parse_expr(mut r, mut ast, value, at, 0)
             if ast.nodes[parsed].kind != .Str { report_at(mut r, ast, parsed, "description must be a string") }
         } else if same_field(key, "imports") {
+            // A repeated field replaces the earlier one, even when it is invalid.
+            decl.imports.clear()
+            decl.import_entries = 0
             if r.tree.nodes[value].kind != .Seq {
                 node_report(mut r, value, at, "imports must be a list", 1)
                 continue
             }
             let entries = r.tree.nodes[value].items.clone()
-            decl.imports.clear()
+            decl.import_entries = entries.len()
             for j in 0..entries.len() { parse_import(mut r, mut ast, entries[j], "$at[$j]", mut decl) }
         } else if same_field(key, "values") {
+            decl.keys.clear()
+            decl.values.clear()
             if r.tree.nodes[value].kind != .Map {
                 node_report(mut r, value, at, "values must be an object", 1)
                 continue
             }
             let entries = r.tree.nodes[value].items.clone()
-            decl.keys.clear()
-            decl.values.clear()
             for j in 0..entries.len() / 2 {
                 let entry = r.tree.nodes[entries[j * 2]].value.clone()
                 let entry_path = join_key(at, entry)
-                let _ = key_text(mut r, entries[j * 2], entry_path)
                 if entry.starts_with("fn::") {
                     node_report(mut r, entries[j * 2], entry_path,
-                        "builtin function call ${std.json.encode(entry)} not allowed at the top level", 1)
+                        "builtin function call ${go_quoted(entry)} not allowed at the top level", 1)
                 }
                 decl.keys.push(raw_string(r, mut ast, entries[j * 2], entry_path, entry))
                 decl.values.push(parse_expr(mut r, mut ast, entries[j * 2 + 1], entry_path, 0))
@@ -681,14 +699,21 @@ pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Optio
             return .None
         },
     }
-    // An empty file is an empty object; one with only comments is nothing.
-    if tree.empty { return if source.is_empty() { .Some(move decl) } else { .None } }
+    // An empty file is an empty object. go-yaml hands upstream nothing at all
+    // for comments or a null document, which is not one.
+    if tree.empty && source.is_empty() { return .Some(move decl) }
+    if tree.empty || tree.nodes[tree.root].kind == .Null {
+        diags.push(Diag { summary: "environment must be an object" })
+        return .None
+    }
     ast.files.push(name.clone())
     let r = Reader {
         source: source.clone(), lines: lines_of(source), tree: move tree,
         file: ast.files.len() - 1, failed: false, diags: Vec.new<Diag>(),
     }
-    parse_environment(mut r, mut ast, mut decl)
+    let root = r.tree.root
+    decode_check(mut r, root, "", 0)
+    if !r.failed { parse_environment(mut r, mut ast, mut decl) }
     let failed = r.failed
     for d in move r.diags { diags.push(move d) }
     if failed { .None } else { .Some(move decl) }
