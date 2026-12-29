@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+version=1.26.12
+case "$(uname -m)" in
+    x86_64) arch=amd64; sha=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f ;;
+    aarch64) arch=arm64; sha=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428 ;;
+    *) echo 'Unsupported Go architecture' >&2; exit 1 ;;
+esac
+
+prefix="$HOME/.local"
+install="$prefix/share/escape/go-$version"
+mkdir -p "$prefix/bin" "$(dirname "$install")"
+if [ ! -x "$install/bin/go" ]; then
+    temp=$(mktemp -d "$(dirname "$install")/go.XXXXXXXX")
+    trap 'rm -rf "$temp"' EXIT
+    archive="go$version.linux-$arch.tar.gz"
+    curl --fail --silent --show-error --location --retry 3 "https://go.dev/dl/$archive" -o "$temp/$archive"
+    (cd "$temp"; printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -; tar -xzf "$archive")
+    mv -T "$temp/go" "$install"
+fi
+ln -sfn "$install/bin/go" "$prefix/bin/go"
+
+if ! dpkg-query -W -f='${Status}\n' python3 2>/dev/null | grep -qx 'install ok installed'; then
+    sudo apt-get update
+    sudo apt-get install -y python3
+fi
