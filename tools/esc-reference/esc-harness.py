@@ -24,11 +24,6 @@ SETUP = {
     "inline environment references": {
         "inline-reference", "inline-reference-cycle", "inline-reference-rotateOnly",
     },
-    "fixture provider loader": {
-        "builtin-combine", "builtin-errs", "builtin-nested-secret", "nested-unknowns-secrets",
-        "open", "open-unknown", "schema", "schema-error",
-    },
-    "fixture decrypter": {"ciphertext", "ciphertext-import", "ciphertext-show-secrets", "omnibus"},
     "fixture rotators and rotation requests": {"rotate", "rotate-state", "rotate-paths"},
 }
 UNSUPPORTED = {fixture: reason for reason, fixtures in SETUP.items() for fixture in fixtures}
@@ -68,7 +63,7 @@ def prepare_blood(temp, binary):
     if binary is not None:
         return binary.resolve()
     binary = temp / "esc-blood"
-    command([os.environ.get("BLOOD", "blood"), "build", "--release", "-o", binary], cwd=ROOT)
+    command([os.environ.get("BLOOD", "blood"), "build", "esc_fixture.main", "--release", "-o", binary], cwd=ROOT)
     return binary
 
 
@@ -165,6 +160,7 @@ def main(mode):
         parser.add_argument("--upstream", action="store_true", help="also run the Go-only upstream import/provider benchmark")
     else:
         parser.add_argument("--strict", action="store_true", help="treat unsupported fixture setup as a failure")
+        parser.add_argument("--check", action="store_true", help="compare symbolic check instead of opening environments")
     options = parser.parse_args(sys.argv[2:])
 
     with tempfile.TemporaryDirectory(prefix=f"esc-{mode}-") as directory:
@@ -197,17 +193,22 @@ def main(mode):
             settings = json.loads(overrides.read_bytes()) if overrides.exists() else {}
             root_name = settings.get("rootEnvironment") or name
             go_args = [go, "--esc-reference", root_name, fixture]
+            projected_env = {
+                **go_env,
+                "ESC_CHECK": "1" if not bench and options.check else "0",
+                "ESC_SHOW_SECRETS": "1" if settings.get("showSecrets") else "0",
+            }
             blood_env = {
-                **os.environ,
+                **projected_env,
                 "ESC_NAME": root_name,
                 "ESC_ENVIRONMENTS": json.dumps({
                     path.relative_to(fixture).with_suffix("").as_posix(): path.read_text(encoding="utf-8")
-                    for path in fixture.rglob("*.yaml") if path != fixture / "env.yaml"
+                    for path in fixture.rglob("*.yaml")
                 }),
                 "ESC_CONTEXT": '{"pulumi":{"user":{"id":"USER_123"}}}',
             }
             try:
-                expected = invoke(go_args + [1], source, "Go", go_env)
+                expected = invoke(go_args + [1], source, "Go", projected_env)
                 actual = invoke(blood, source, "Blood", blood_env)
                 if not equal(expected, actual):
                     print(f"FAIL {name}: different projected output")
@@ -217,7 +218,7 @@ def main(mode):
                 if bench:
                     if expected["diagnostics"]:
                         raise ValueError("fixture evaluates with diagnostics; choose a successful workload")
-                    go_time = timed(go_args, source, "Go", expected, options.repeats, options.samples, go_env)
+                    go_time = timed(go_args, source, "Go", expected, options.repeats, options.samples, projected_env)
                     blood_time = timed(blood, source, "Blood", actual, options.repeats, options.samples, blood_env)
                     print(f"{name}: Go {go_time:,.0f} ns/op; Blood {blood_time:,.0f} ns/op; "
                           f"Blood/Go {blood_time / go_time:.2f}x")

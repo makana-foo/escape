@@ -1,0 +1,356 @@
+namespace esc
+
+priv fn schema_issue(mut errors: Vec<str>, path: str, message: str) {
+    errors.push(if path.is_empty() { message.clone() } else { "$path: $message" })
+}
+
+priv fn schema_equal(value: std.json.Value, expected: std.json.Value) -> bool {
+    match (value, expected) {
+        (.Null, .Null) => true,
+        (.Bool(a), .Bool(b)) => a == b,
+        (.Str(a), .Str(b)) => a == b,
+        (.Number(_), .Number(_)) => value.encode() == expected.encode(),
+        (.List(a), .List(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() { if !schema_equal(a[i], b[i]) { return false } }
+            true
+        },
+        (.Object { keys, values }, .Object { keys: other, .. }) => {
+            if keys.len() != other.len() { return false }
+            for i in 0..keys.len() {
+                let field = expected.get_view(keys[i]) ?? { return false }
+                if !schema_equal(values[i], field) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+struct SchemaDecimal {
+    negative: bool,
+    digits: str,
+    scale: i64,
+}
+
+// Preserve decimal order beyond f64's 53 bits without padding exponents with zeroes.
+priv fn schema_decimal(text: str) -> SchemaDecimal {
+    let negative = text.starts_with("-")
+    let start = if negative { 1u64 } else { 0u64 }
+    let exponent = text.find_from("e", start) ?? (text.find_from("E", start) ?? text.len())
+    let mantissa = text[start..exponent].clone()
+    let dot = mantissa.find_from(".", 0) ?? mantissa.len()
+    let fractional = if dot == mantissa.len() { 0u64 } else { mantissa.len() - dot - 1 }
+    let power = 0i64
+    if exponent < text.len() {
+        let at = exponent + 1
+        let subtract = text.byte(at) == 45
+        let first = if subtract || text.byte(at) == 43 { at + 1 } else { at }
+        for i in first..text.len() {
+            // The validator never needs to allocate or iterate at the exponent's scale.
+            if power > 100000000000000000i64 { break }
+            power = power * 10 + (text.byte(i) - 48).to_i64()
+        }
+        if subtract { power = -power }
+    }
+    let digits = mantissa.replace(".", "")
+    let first = 0u64
+    while first < digits.len() && digits.byte(first) == 48 { first = first + 1 }
+    if first == digits.len() { return SchemaDecimal { negative: false, digits: "0", scale: 0 } }
+    let end = digits.len()
+    while digits.byte(end - 1) == 48 { end = end - 1 }
+    let scale = power - fractional.to_i64() + (digits.len() - end).to_i64()
+    SchemaDecimal { negative, digits: digits[first..end].clone(), scale }
+}
+
+priv fn schema_decimal_cmp(a: SchemaDecimal, b: SchemaDecimal) -> i64 {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 } }
+    let direction = if a.negative { -1i64 } else { 1i64 }
+    if a.digits == "0" { return if b.digits == "0" { 0 } else { -1 } }
+    if b.digits == "0" { return 1 }
+    let alen = a.digits.len().to_i64() + a.scale
+    let blen = b.digits.len().to_i64() + b.scale
+    if alen != blen { return if alen < blen { -direction } else { direction } }
+    match std.text.cmp(a.digits, b.digits) {
+        .Less => -direction,
+        .Equal => 0,
+        .Greater => direction,
+    }
+}
+
+// Once the denominator's factors of 2 and 5 are removed, any remaining
+// denominator has to divide the coefficient, independently of the exponent.
+priv fn schema_multiple(a: SchemaDecimal, b: SchemaDecimal) -> bool {
+    if b.digits == "0" { return false }
+    if a.digits == "0" { return true }
+    let scale = a.scale - b.scale
+    if scale < 0 { return false }
+    let divisor = std.num.parse_u64(b.digits) ?? { return false }
+    let remaining = divisor
+    let twos = 0i64
+    let fives = 0i64
+    while remaining % 2 == 0 { remaining = remaining / 2; twos = twos + 1 }
+    while remaining % 5 == 0 { remaining = remaining / 5; fives = fives + 1 }
+    while twos > scale { remaining = remaining * 2; twos = twos - 1 }
+    while fives > scale { remaining = remaining * 5; fives = fives - 1 }
+    if remaining == 1 { return true }
+    let remainder = 0u64
+    for i in 0..a.digits.len() {
+        let digit = (a.digits.byte(i) - 48).to_u64()
+        let step = remainder
+        remainder = digit % remaining
+        // Modular addition without overflowing on large coefficients.
+        for _ in 0..10 {
+            let distance = remaining - step
+            remainder = if remainder >= distance { remainder - distance } else { remainder + step }
+        }
+    }
+    remainder == 0
+}
+
+priv fn schema_numeric(mut errors: Vec<str>, value: std.json.Value, schema: std.json.Value, path: str) {
+    for key in ["multipleOf", "minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"] {
+        if schema.get_view(key) is .Some(limit) && limit is .Number(_) {
+            let text = limit.encode()
+            let actual = schema_decimal(value.encode())
+            let bound = schema_decimal(text)
+            if key == "multipleOf" {
+                if !schema_multiple(actual, bound) { schema_issue(mut errors, path, "expected a multiple of $text") }
+                continue
+            }
+            let cmp = schema_decimal_cmp(actual, bound)
+            let message = match key {
+                "minimum" if cmp < 0 => "expected a number greater than or equal to $text",
+                "exclusiveMinimum" if cmp <= 0 => "expected a number greater than $text",
+                "maximum" if cmp > 0 => "expected a number less than or equal to$text",
+                "exclusiveMaximum" if cmp >= 0 => "expected a number less than $text",
+                _ => "",
+            }
+            if !message.is_empty() { schema_issue(mut errors, path, message) }
+        }
+    }
+}
+
+priv fn schema_size(mut errors: Vec<str>, schema: std.json.Value, path: str, size: u64, kind: str) {
+    let suffix = match kind { "string" => "Length", "array" => "Items", _ => "Properties" }
+    for prefix in ["min", "max"] {
+        let key = "$prefix$suffix"
+        let raw = schema.get_view(key) ?? { continue }
+        let bound = raw.as_u64() ?? { continue }
+        let min = prefix == "min"
+        if (min && size < bound) || (!min && size > bound) {
+            let how = if min { "least" } else { "most" }
+            let message = match kind {
+                "string" => "expected a string of at $how length $bound",
+                "array" => "expected an array with at $how $bound items",
+                _ => "expected an object with at $how $bound properties",
+            }
+            schema_issue(mut errors, path, message)
+        }
+    }
+}
+
+priv fn schema_string(mut errors: Vec<str>, text: str, schema: std.json.Value, path: str) {
+    schema_size(mut errors, schema, path, text.len(), "string")
+    if schema.get_view("pattern") is .Some(.Str(pattern)) {
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? {
+            schema_issue(mut errors, path, "internal error: invalid schema: invalid pattern ${std.json.encode(pattern)}")
+            return
+        }
+        if !matcher.is_match_bytes_at(std.bytes.of_str(text), 0) {
+            schema_issue(mut errors, path, "string must match the pattern ${std.json.encode(pattern)}")
+        }
+    }
+}
+
+priv fn schema_missing(value: std.json.Value, required: std.json.Value, mut missing: str) {
+    if required is .List(names) {
+        for i in 0..names.len() {
+            if names[i] is .Str(key) && value.get_view(key).is_none() {
+                if !missing.is_empty() { missing.push(", ") }
+                missing.push(key)
+            }
+        }
+    }
+}
+
+priv fn schema_ref(root: std.json.Value, reference: str) -> Option<std.json.Value> {
+    if reference == "#" { return .Some(root.clone()) }
+    if !reference.starts_with("#/") { return .None }
+    let current = root.clone()
+    let start = 2u64
+    loop {
+        let end = reference.find_from("/", start) ?? reference.len()
+        let segment = reference[start..end].clone()
+        let slashed = segment.replace("~1", "/")
+        let key = slashed.replace("~0", "~")
+        let target = if current.is_array() {
+            let index = std.num.parse_u64(key) ?? { return .None }
+            current.at(index) ?? { return .None }
+        } else {
+            current.get(key) ?? { return .None }
+        }
+        if end == reference.len() { return .Some(move target) }
+        current = move target
+        start = end + 1
+    }
+}
+
+priv fn schema_check(mut errors: Vec<str>, value: std.json.Value, schema: std.json.Value,
+                     root: std.json.Value, path: str, ref_depth: u64) {
+    if schema is .Bool(accepted) {
+        if !accepted { schema_issue(mut errors, path, "value is not allowed") }
+        return
+    }
+    if !schema.is_object() { return }
+    if schema.get_view("$$ref") is .Some(.Str(reference)) {
+        if ref_depth >= 128 {
+            schema_issue(mut errors, path, "internal error: cyclic schema reference")
+        } else if schema_ref(root, reference) is .Some(target) {
+            schema_check(mut errors, value, target, root, path, ref_depth + 1)
+        } else {
+            schema_issue(mut errors, path, "internal error: invalid schema reference $reference")
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if schema.get_view(key) is .Some(.List(branches)) && branches.len() != 0 {
+            let one = key == "oneOf"
+            let matched = false
+            let failures = Vec.new<str>()
+            for i in 0..branches.len() {
+                let trial = Vec.new<str>()
+                schema_check(mut trial, value, branches[i], root, path, ref_depth)
+                if trial.is_empty() {
+                    if one && matched {
+                        schema_issue(mut errors, path, "exactly one subschema may match")
+                        break
+                    }
+                    matched = true
+                    if !one { break }
+                } else if !matched {
+                    for j in 0..trial.len() { failures.push(trial[j].clone()) }
+                }
+            }
+            if !matched {
+                for i in 0..failures.len() { errors.push(failures[i].clone()) }
+                let message = if one { "exactly one subschema must match" } else { "at least one subschema must match" }
+                schema_issue(mut errors, path, message)
+            }
+        }
+    }
+    if schema.get_view("const") is .Some(expected) && !expected.is_null() && !schema_equal(value, expected) {
+        schema_issue(mut errors, path, "expected ${expected.encode()}")
+    }
+    if schema.get_view("enum") is .Some(options) && options is .List(choices) && choices.len() != 0 {
+        let matched = false
+        for i in 0..choices.len() {
+            if schema_equal(value, choices[i]) { matched = true; break }
+        }
+        if !matched {
+            let message = if choices.len() == 1 { "expected ${choices[0].encode()}" } else { "expected one of ${options.encode()}" }
+            schema_issue(mut errors, path, message)
+        }
+    }
+    let actual = type_name(value)
+    if schema.get_view("type") is .Some(.Str(expected)) && !expected.is_empty() && expected != actual {
+        schema_issue(mut errors, path, "expected $expected, got $actual")
+        return
+    }
+    match value {
+        .Number(_) => schema_numeric(mut errors, value, schema, path),
+        .Str(text) => schema_string(mut errors, text, schema, path),
+        .List(items) => {
+            schema_size(mut errors, schema, path, items.len(), "array")
+            let prefix = schema.get_view("prefixItems")
+            let rest = schema.get_view("items")
+            if prefix.is_some() || rest.is_some() {
+                for i in 0..items.len() {
+                    if prefix is .Some(tuple) && tuple.at_view(i) is .Some(rule) {
+                        schema_check(mut errors, items[i], rule, root, "$path[$i]", ref_depth)
+                    } else if rest is .Some(rule) {
+                        schema_check(mut errors, items[i], rule, root, "$path[$i]", ref_depth)
+                    }
+                }
+            }
+        },
+        .Object { keys, values } => {
+            schema_size(mut errors, schema, path, keys.len(), "object")
+            let properties = schema.get_view("properties")
+            let extra = schema.get_view("additionalProperties")
+            if properties.is_some() || extra.is_some() {
+                let order = Vec.with_capacity<u64>(keys.len())
+                for i in 0..keys.len() { order.push(i) }
+                order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+                for i in 0..order.len() {
+                    let index = order[i]
+                    let key = keys[index]
+                    if properties is .Some(fields) && fields.get_view(key) is .Some(field) {
+                        schema_check(mut errors, values[index], field, root, property_path(path, key), ref_depth)
+                    } else if extra is .Some(field) {
+                        schema_check(mut errors, values[index], field, root, property_path(path, key), ref_depth)
+                    }
+                }
+            }
+            let missing = ""
+            if schema.get_view("required") is .Some(required) { schema_missing(value, required, mut missing) }
+            if schema.get_view("dependentRequired") is .Some(.Object { keys: triggers, values: requirements }) {
+                for i in 0..triggers.len() {
+                    if value.get_view(triggers[i]).is_some() { schema_missing(value, requirements[i], mut missing) }
+                }
+            }
+            if !missing.is_empty() { schema_issue(mut errors, path, "missing required properties: $missing") }
+        },
+        _ => (),
+    }
+}
+
+pub fn schema_errors(value: std.json.Value, schema: std.json.Value, path: str) -> Vec<str> {
+    let errors = Vec.new<str>()
+    schema_check(mut errors, value, schema, schema, path, 0)
+    errors
+}
+
+test "schema reports nested tuple and required errors at their own paths" {
+    let value = std.json.Value.parse(r#"{"an.item":[{"x":false},7,8]}"#)?
+    let schema = std.json.Value.parse(r#"{"properties":{"an.item":{"prefixItems":[{"required":["y"],"properties":{"x":{"type":"string"}}},{"const":9}],"items":false}}}"#)?
+    let errors = schema_errors(value, schema, "input")
+    assert errors.len() == 4
+    assert errors[0] == r#"input["an.item"][0].x: expected string, got boolean"#
+    assert errors[1] == r#"input["an.item"][0]: missing required properties: y"#
+    assert errors[2] == r#"input["an.item"][1]: expected 9"#
+    assert errors[3] == r#"input["an.item"][2]: value is not allowed"#
+}
+
+test "schema discards failed branches on success and rejects ambiguous oneOf" {
+    let value = std.json.Value.parse(r#"{"b":1,"a":null}"#)?
+    let schema = std.json.Value.parse(r#"{"anyOf":[false,{"const":{"a":null,"b":1}}],"oneOf":[true,{"type":"object"}]}"#)?
+    let errors = schema_errors(value, schema, "")
+    assert errors.len() == 1
+    assert errors[0] == "exactly one subschema may match"
+}
+
+test "schema bounds retain exact decimal precision and count string bytes" {
+    let value = std.json.Value.parse(r#"[9007199254740993,0.3,"é"]"#)?
+    let schema = std.json.Value.parse(r#"{"prefixItems":[{"maximum":9007199254740992},{"multipleOf":0.1},{"maxLength":1}]}"#)?
+    let errors = schema_errors(value, schema, "")
+    assert errors.len() == 2
+    assert errors[0] == "[0]: expected a number less than or equal to9007199254740992"
+    assert errors[1] == "[2]: expected a string of at most length 1"
+}
+
+test "schema patterns search within strings and honor anchors" {
+    let value = std.json.Value.parse(r#"["before foo42 after","fooX","xfoo42"]"#)?
+    let schema = std.json.Value.parse(r#"{"prefixItems":[{"pattern":"foo[0-9]+"},{"pattern":"^foo[0-9]+$"},{"pattern":"^foo[0-9]+$"}]}"#)?
+    let errors = schema_errors(value, schema, "input")
+    assert errors.len() == 2
+    assert errors[0] == r#"input[1]: string must match the pattern "^foo[0-9]+$""#
+    assert errors[1] == r#"input[2]: string must match the pattern "^foo[0-9]+$""#
+}
+
+test "schema references resolve escaped definition names" {
+    let value = std.json.Value.parse(r#"{"a":true}"#)?
+    let schema = std.json.Value.parse(r#"{"$defs":{"a/b~":{"type":"number"}},"properties":{"a":{"$ref":"\u0023/$defs/a~1b~0"}}}"#)?
+    let errors = schema_errors(value, schema, "root")
+    assert errors.len() == 1
+    assert errors[0] == "root.a: expected number, got boolean"
+}

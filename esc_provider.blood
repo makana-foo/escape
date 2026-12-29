@@ -1,0 +1,35 @@
+namespace esc
+
+pub struct ProviderSchema {
+    inputs: std.json.Value,
+    outputs: std.json.Value,
+}
+
+pub struct ProviderValue {
+    value: std.json.Value,
+    secret: bool = false,
+    secret_paths: Vec<str> = [],
+}
+
+@derive(Show)
+pub struct ProviderError { message: str }
+
+pub service Providers default NoProviders {
+    fn schema(name: str) -> ProviderSchema fails { ProviderError }
+    fn open(name: str, inputs: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
+    fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
+}
+
+pub layer NoProviders: Providers {
+    fn schema(name: str) -> ProviderSchema fails { ProviderError } {
+        fail ProviderError { message: "unknown provider ${std.json.encode(name)}" }
+    }
+
+    fn open(name: str, _inputs: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
+        fail ProviderError { message: "unknown provider ${std.json.encode(name)}" }
+    }
+
+    fn decrypt(_environment: str, _ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError } {
+        fail SecretHostError { message: "no decrypter configured" }
+    }
+}

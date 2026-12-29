@@ -1,0 +1,60 @@
+namespace esc_fixture
+
+priv fn schema_fixture() -> std.json.Value {
+    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"],"additionalProperties":false}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false,"minItems":2,"maxItems":2},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"],"additionalProperties":false},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false,"minItems":2,"maxItems":2},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false,"minItems":3,"maxItems":3},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
+}
+
+layer FixtureProviders: esc.Providers {
+    fn decrypt(_environment: str, ciphertext: [u8]) -> std.bytes.Bytes {
+        // The upstream test host in crypt_test.go flips the high bit.
+        let plaintext = std.bytes.Bytes.with_capacity(ciphertext.len())
+        for b in ciphertext { plaintext.push_byte(b ^ 128) }
+        move plaintext
+    }
+
+    fn schema(name: str) -> esc.ProviderSchema fails { esc.ProviderError } {
+        let unrestricted = std.json.Value.Bool(true)
+        match name {
+            "test" | "secret-wrapper" => esc.ProviderSchema { inputs: unrestricted.clone(), outputs: move unrestricted },
+            "error" => {
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"why":{"type":"string"}},"required":["why"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+                esc.ProviderSchema { inputs: move input, outputs: move unrestricted }
+            },
+            "schema" => {
+                let schema = schema_fixture()
+                esc.ProviderSchema { inputs: schema.clone(), outputs: move schema }
+            },
+            _ => fail esc.ProviderError { message: "unknown provider ${std.json.encode(name)}" },
+        }
+    }
+
+    fn open(name: str, inputs: esc.ProviderValue, _context: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
+        match name {
+            "test" | "schema" => esc.ProviderValue { value: inputs.value.clone(), secret: inputs.secret, secret_paths: inputs.secret_paths.clone() },
+            "secret-wrapper" => esc.ProviderValue { value: inputs.value.clone(), secret: true },
+            "error" => {
+                let why = inputs.value.get("why") ?? std.json.Value.Null
+                let message = why.as_str() ?? "expected a reason"
+                fail esc.ProviderError { message: move message }
+            },
+            _ => fail esc.ProviderError { message: "unknown provider ${std.json.encode(name)}" },
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    provide { std.sys.Host, FixtureProviders } { escape.run()? }
+}
+
+test "checking an open never calls the provider" {
+    let doc = r#"{"values":{"result":{"fn::open::error":{"why":"open was called"}}}}"#
+    let empty = std.json.Value.parse("{}")?
+    provide { FixtureProviders } {
+        let checked = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode { checking: true })?
+        assert checked.unknowns.contains("result")
+        assert checked.diagnostics.is_empty()
+        let opened = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode {})?
+        assert opened.unknowns.contains("result")
+        assert opened.diagnostics.contains("values.result: open was called")
+    }
+}

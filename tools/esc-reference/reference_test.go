@@ -102,7 +102,12 @@ func runReference(name, root string, repeats int) error {
 		}
 		loadDiags = diags
 		if decl != nil {
-			env, evalDiags = EvalEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, EvalOptions{})
+			if os.Getenv("ESC_CHECK") == "1" {
+				showSecrets := os.Getenv("ESC_SHOW_SECRETS") == "1"
+				env, evalDiags = CheckEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, showSecrets, EvalOptions{})
+			} else {
+				env, evalDiags = EvalEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, EvalOptions{})
+			}
 		}
 	}
 

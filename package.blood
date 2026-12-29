@@ -2,4 +2,5 @@ Package {
     name: "escape"
     version: "0.1.0"
     entry: "escape.main"
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
 }

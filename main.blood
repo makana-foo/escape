@@ -1,21 +1,27 @@
 namespace escape
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
-    provide { std.sys.Host } {
-        let source = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
-        let repetitions = if std.sys.Env.arg(0) is .Some(n) { std.num.max(std.num.parse_u64(n)?, 1u64) } else { 1u64 }
-        let name = std.sys.Env.var("ESC_NAME") ?? ""
-        let environments = std.json.Value.parse(std.sys.Env.var("ESC_ENVIRONMENTS") ?? "{}")?
-        let context = std.json.Value.parse(std.sys.Env.var("ESC_CONTEXT") ?? "{}")?
-        let result = ""
-        for i in 0..repetitions {
-            let parsed = esc.yaml_json(source)?
-            let evaluation = esc.evaluate_with_host(parsed, name, environments, context)?
-            if i + 1 == repetitions {
-                result = std.json.encode(evaluation)
-            }
-        }
-        std.sys.Stdio.write_out(result)?
-        std.sys.Stdio.write_out("\n")?
+pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    let source = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
+    let repetitions = if std.sys.Env.arg(0) is .Some(n) { std.num.max(std.num.parse_u64(n)?, 1u64) } else { 1u64 }
+    let name = std.sys.Env.var("ESC_NAME") ?? ""
+    let environments = std.json.Value.parse(std.sys.Env.var("ESC_ENVIRONMENTS") ?? "{}")?
+    let context = std.json.Value.parse(std.sys.Env.var("ESC_CONTEXT") ?? "{}")?
+    let options = esc.EvalMode {
+        checking: (std.sys.Env.var("ESC_CHECK") ?? "") == "1",
+        show_secrets: (std.sys.Env.var("ESC_SHOW_SECRETS") ?? "") == "1",
     }
+    let result = ""
+    for i in 0..repetitions {
+        let parsed = esc.yaml_json(source)?
+        let evaluation = esc.evaluate_with_host(parsed, name, environments, context, options)?
+        if i + 1 == repetitions {
+            result = std.json.encode(evaluation)
+        }
+    }
+    std.sys.Stdio.write_out(result)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    provide { std.sys.Host, esc.NoProviders } { run()? }
 }
