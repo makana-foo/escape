@@ -6,4 +6,5 @@
 *.exp
 *.o
 *.obj
-/escape
+_untracked/
+.devcontainer/
