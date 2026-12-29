@@ -1,7 +1,8 @@
 namespace esc
 
 // Writing rotated state back into a definition, after eval/patch.go and
-// YAMLSyntax.Set. Secret parts are wrapped in `fn::secret`.
+// YAMLSyntax.Set. Secret parts are wrapped in `fn::secret`. Only the patched
+// node's bytes change.
 
 priv fn object_with(key: str, value: std.json.Value) -> std.json.Value {
     let object = std.json.object()
@@ -52,102 +53,189 @@ priv fn wrapped(json: std.json.Value, state: ProviderValue, path: str) -> std.js
     }
 }
 
-// Copies the cell `id` of another document and returns where it went.
-priv fn adopt_cell(mut doc: Document, other: Document, id: u64) -> u64 {
-    let children = other.cells[id].items.clone()
-    let items = Vec.with_capacity<u64>(children.len())
-    for child in children { items.push(adopt_cell(mut doc, other, child)) }
-    add_cell(mut doc, Cell {
-        kind: other.cells[id].kind, style: other.cells[id].style, value: other.cells[id].value.clone(), items: move items,
-    })
-}
-
-// Gives `id` the contents of `new`, keeping its own comments and, as go-yaml's
-// node does, its own style.
-priv fn replace_contents(mut doc: Document, id: u64, new: u64) {
-    let kind = doc.cells[new].kind
-    let value = doc.cells[new].value.clone()
-    let items = doc.cells[new].items.clone()
-    let style = doc.cells[id].style
-    doc.cells[id].kind = kind
-    doc.cells[id].value = move value
-    doc.cells[id].items = move items
-    // A string takes on the old style only if it can be written that way.
-    if kind == .Str {
-        if style == .Plain || style == .Flow { doc.cells[id].fresh = true }
-    } else {
-        doc.cells[id].fresh = false
-        if kind != .Map && kind != .Seq { doc.cells[id].style = .Plain }
+// A value in flow style, with the scalar types and key order of the block
+// form: upstream marshals numbers as strings.
+priv fn flow_text(value: std.json.Value) -> str {
+    match value {
+        .Str(text) => string_scalar(text, true),
+        .Number(_) => "\"${value.encode()}\"",
+        .List(items) => {
+            let parts = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() { parts.push(flow_text(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => yaml_key_order(keys[a], keys[b]) }
+            let parts = Vec.with_capacity<str>(keys.len())
+            for i in order { parts.push("${string_scalar(keys[i], true)}: ${flow_text(values[i])}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        _ => value.encode(),
     }
 }
 
-priv fn empty_cell(mut doc: Document) -> u64 {
-    add_cell(mut doc, Cell { kind: .Null, style: .Plain, value: "" })
+// A value in block style, its later lines moved right by `width`.
+priv fn block_text(value: std.json.Value, width: u64) -> str { indented(encode_yaml(value), width) }
+
+priv fn is_block_value(value: std.json.Value) -> bool {
+    (value.is_array() || value.is_object()) && value.len() != 0
 }
 
-// The empty string means success.
-priv fn set_path(mut doc: Document, id: u64, path: Vec<Accessor>, at: u64, new: u64) -> str {
-    if at == path.len() {
-        replace_contents(mut doc, id, new)
-        return ""
+// Replaces node `id`. `key` is the mapping key holding it, if any. A collection
+// inside a flow collection, or itself in flow style, is written in flow style.
+priv fn replace_node(source: str, tree: YamlTree, id: u64, key: Option<u64>, flow: bool, value: std.json.Value) -> Edit {
+    let node = tree.nodes[id]
+    let start = node.content
+    let end = content_end(source, node)
+    let collection = node.kind == .Map || node.kind == .Seq
+    if flow || (collection && node.style == .Flow) {
+        return Edit { start, end, text: flow_text(value) }
     }
-    let kind = doc.cells[id].kind
-    if kind == .Null && doc.cells[id].value.is_empty() {
-        let shape = match path[at] { .Key(_) => YamlKind.Map, .Index(_) => YamlKind.Seq }
-        doc.cells[id].kind = shape
-        return set_path(mut doc, id, path, at, new)
+    block_replacement(source, tree, id, key, value)
+}
+
+// Replaces node `id`, which is not inside a flow collection, in block style.
+priv fn block_replacement(source: str, tree: YamlTree, id: u64, key: Option<u64>, value: std.json.Value) -> Edit {
+    let node = tree.nodes[id]
+    let start = node.content
+    let end = content_end(source, node)
+    let holder = key ?? {
+        // A sequence element or the document itself.
+        let width = column_of(source, start)
+        let text = block_text(value, width)
+        if start > 0 && source.byte(start - 1) == 45 { text = " $text" }
+        return Edit { start, end, text: move text }
     }
-    if kind == .Seq {
-        let index = match path[at] {
-            .Key(_) => { return "key for an array must be an int" },
-            .Index(i) => i,
-        }
-        let count = doc.cells[id].items.len()
-        if index < 0 || index.to_u64() > count { return "array index out of range" }
-        if index.to_u64() == count {
-            let child = empty_cell(mut doc)
-            doc.cells[id].items.push(child)
-        }
-        let child = doc.cells[id].items[index.to_u64()]
-        return set_path(mut doc, child, path, at + 1, new)
+    let name = tree.nodes[holder]
+    let column = column_of(source, name.content)
+    let after = colon_after(source, name) + 1
+    let same_line = start <= after || line_start(source, start) == line_start(source, name.content)
+    if is_block_value(value) {
+        let text = block_text(value, column + 4)
+        if !same_line { return Edit { start, end, text: block_text(value, column_of(source, start)) } }
+        // The collection goes below its key; a comment stays on the key's line.
+        let stop = line_stop(source, std.num.max(end, after))
+        let rest = source[std.num.max(end, after)..stop].trim().clone()
+        let lead = if rest.is_empty() { "" } else { " $rest" }
+        return Edit { start: after, end: stop, text: "$lead\n${spaces(column + 4)}$text" }
     }
-    if kind == .Map {
-        let key = match path[at] {
-            .Key(key) => key.clone(),
-            .Index(_) => { return "key for a map must be a string" },
+    let text = block_text(value, column)
+    if !same_line || start <= after {
+        return Edit { start: after, end: std.num.max(end, after), text: " $text" }
+    }
+    Edit { start, end, text: move text }
+}
+
+// The value the accessors after `from` select, built around `value`.
+priv fn nested(path: Vec<Accessor>, from: u64, move value: std.json.Value) -> Result<std.json.Value, str> {
+    let at = path.len()
+    while at > from {
+        at = at - 1
+        value = match path[at] {
+            .Key(key) => object_with(key, value),
+            .Index(index) => {
+                if index != 0 { return .Err("array index out of range") }
+                let items = Vec.new<std.json.Value>()
+                items.push(value.clone())
+                std.json.Value.List(move items.items)
+            },
         }
-        let count = doc.cells[id].items.len()
-        for i in 0..count / 2 {
-            if doc.cells[doc.cells[id].items[i * 2]].value == key {
-                let child = doc.cells[id].items[i * 2 + 1]
-                return set_path(mut doc, child, path, at + 1, new)
-            }
-        }
+    }
+    .Ok(move value)
+}
+
+// Adds a last member to the collection `id`.
+priv fn append_member(source: str, tree: YamlTree, id: u64, key: Option<u64>, flow: bool, name: Option<str>, value: std.json.Value) -> Edit {
+    let node = tree.nodes[id]
+    let inside = flow || node.style == .Flow
+    let member = if name is .Some(member) { object_with(member, value) } else {
+        let items = Vec.new<std.json.Value>()
+        items.push(value.clone())
+        std.json.Value.List(move items.items)
+    }
+    if inside {
         // A first member turns `{}` into a block mapping.
-        if count == 0 && doc.cells[id].style == .Flow { doc.cells[id].style = .Plain }
-        let name = add_cell(mut doc, Cell { kind: .Str, style: .Plain, value: move key, fresh: true })
-        let child = empty_cell(mut doc)
-        doc.cells[id].items.push(name)
-        doc.cells[id].items.push(child)
-        return set_path(mut doc, child, path, at + 1, new)
+        if node.items.is_empty() && !flow && node.kind == .Map {
+            return block_replacement(source, tree, id, key, member)
+        }
+        let written = if name is .Some(member) {
+            "${string_scalar(member, true)}: ${flow_text(value)}"
+        } else {
+            flow_text(value)
+        }
+        let close = node.end - 1
+        let text = if node.items.is_empty() { move written } else { ", $written" }
+        return Edit { start: close, end: close, text: move text }
     }
-    "expected an array or an object"
+    let width = node.column - 1
+    let stop = line_stop(source, content_end(source, node))
+    Edit { start: stop, end: stop, text: "\n${spaces(width)}${block_text(member, width)}" }
+}
+
+// The edit that sets `path`, or why it cannot be.
+priv fn set_path(source: str, tree: YamlTree, path: Vec<Accessor>, value: std.json.Value) -> Result<Edit, str> {
+    let id = tree.root
+    let key: Option<u64> = .None
+    let flow = false
+    for at in 0..path.len() {
+        let kind = tree.nodes[id].kind
+        if kind == .Null {
+            let built = match nested(path, at, value.clone()) { .Ok(built) => built.clone(), .Err(why) => return .Err(why.clone()) }
+            return .Ok(replace_node(source, tree, id, key, flow, built))
+        }
+        let inside = flow || tree.nodes[id].style == .Flow
+        if kind == .Seq {
+            let index = match path[at] {
+                .Key(_) => return .Err("key for an array must be an int"),
+                .Index(i) => i,
+            }
+            let count = tree.nodes[id].items.len()
+            if index < 0 || index.to_u64() > count { return .Err("array index out of range") }
+            if index.to_u64() == count {
+                let built = match nested(path, at + 1, value.clone()) { .Ok(built) => built.clone(), .Err(why) => return .Err(why.clone()) }
+                return .Ok(append_member(source, tree, id, key, flow, .None, built))
+            }
+            id = tree.nodes[id].items[index.to_u64()]
+            key = .None
+        } else if kind == .Map {
+            let name = match path[at] {
+                .Key(name) => name.clone(),
+                .Index(_) => return .Err("key for a map must be a string"),
+            }
+            let found: Option<u64> = .None
+            for i in 0..tree.nodes[id].items.len() / 2 {
+                if tree.nodes[tree.nodes[id].items[i * 2]].value == name { found = .Some(i); break }
+            }
+            let member = found ?? {
+                let built = match nested(path, at + 1, value.clone()) { .Ok(built) => built.clone(), .Err(why) => return .Err(why.clone()) }
+                return .Ok(append_member(source, tree, id, key, flow, .Some(move name), built))
+            }
+            key = .Some(tree.nodes[id].items[member * 2])
+            id = tree.nodes[id].items[member * 2 + 1]
+        } else {
+            return .Err("expected an array or an object")
+        }
+        flow = inside
+    }
+    .Ok(replace_node(source, tree, id, key, flow, value))
 }
 
 /// The definition with each patch's state written at its path.
 pub fn apply_patches(source: str, patches: Vec<Patch>) -> str fails { RewriteError } {
-    let doc = read_document(source) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    let out = source.clone()
     for patch in patches {
-        let parsed = parse_access("${patch.path}}", 0)
-        if !parsed.errors.is_empty() { fail RewriteError { message: "invalid patch path ${patch.path}" } }
-        let text = encode_yaml(wrapped(patch.state.value, patch.state, ""))
-        let other = read_document(text) ?? { fail RewriteError { message: "unwritable patch value at ${patch.path}" } }
-        let new = adopt_cell(mut doc, other, other.root)
-        let root = doc.root
-        let why = set_path(mut doc, root, parsed.accessors, 0, new)
-        if !why.is_empty() { fail RewriteError { message: "${patch.path}: $why" } }
+        let parsed_path = parse_access("${patch.path}}", 0)
+        if !parsed_path.errors.is_empty() { fail RewriteError { message: "invalid patch path ${patch.path}" } }
+        // Read again each time: an earlier patch may have moved this one.
+        let tree = parsed(out)?
+        let value = wrapped(patch.state.value, patch.state, "")
+        match set_path(out, tree, parsed_path.accessors, value) {
+            .Ok(edit) => { out = spliced(out, edit) },
+            .Err(why) => fail RewriteError { message: "${patch.path}: $why" },
+        }
     }
-    // Upstream marshals the document's content, without the document's own
-    // comments, with an indent of four.
-    write_document(doc, 4)
+    let _ = parsed(out)?
+    out
 }

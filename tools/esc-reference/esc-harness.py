@@ -243,8 +243,9 @@ def crypt(blood_bin):
 
 
 def emit(blood_bin):
-    """Compare every document either engine writes, byte for byte: secret rewriting of all
-    upstream definitions, and patches from rotations and from the cases beside this file."""
+    """Compare every document either engine writes: secret rewriting of all upstream definitions,
+    and patches from rotations and from the cases beside this file. Upstream re-marshals whole
+    documents while Blood edits them in place, so both are first re-marshaled by go-yaml."""
     with tempfile.TemporaryDirectory(prefix="esc-emit-") as directory:
         temp = Path(directory)
         go, package, go_env = prepare_go(temp)
@@ -265,9 +266,16 @@ def emit(blood_bin):
             # Documents upstream refuses have no expected output.
             if go_run.returncode != 0:
                 return
-            if run.returncode == 0 and run.stdout == go_run.stdout:
-                passed += 1
-                return
+            def canonical(document):
+                return command([go, "--esc-reference", name, str(root), "1"], input=document,
+                               capture_output=True, env={**go_env, "ESC_CANONICAL": "2"}).stdout
+
+            if run.returncode == 0:
+                expected, actual = canonical(go_run.stdout), canonical(run.stdout)
+                if expected == actual:
+                    passed += 1
+                    return
+                go_run.stdout, run.stdout = expected, actual
             failed += 1
             print(f"FAIL {label}: {run.stderr.decode(errors='replace').strip()[:200]}")
             sys.stdout.writelines(list(difflib.unified_diff(

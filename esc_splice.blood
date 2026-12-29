@@ -1,0 +1,95 @@
+namespace esc
+
+// Changing parts of a definition in place. Upstream re-marshals the whole
+// document with go-yaml; replacing only the bytes of what changed leaves the
+// author's layout and comments alone, and means the same.
+
+struct Edit {
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+priv fn spliced(source: str, edit: Edit) -> str {
+    let out = source[0..edit.start].clone()
+    out.push(edit.text)
+    out.push(source[edit.end..source.len()])
+    out
+}
+
+priv fn line_start(source: str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && source.byte(start - 1) != 10 { start = start - 1 }
+    start
+}
+
+priv fn line_stop(source: str, at: u64) -> u64 {
+    let end = source.find_from("\n", at) ?? source.len()
+    if end > at && source.byte(end - 1) == 13 { end - 1 } else { end }
+}
+
+priv fn column_of(source: str, at: u64) -> u64 { at - line_start(source, at) }
+
+// Whether only indentation and `- ` markers come before `at` on its line.
+priv fn opens_line(source: str, at: u64) -> bool {
+    for i in line_start(source, at)..at {
+        let c = source.byte(i)
+        if c != 32 && c != 9 && c != 45 { return false }
+    }
+    true
+}
+
+// Where a node's content ends; a block scalar's extent includes the blank lines
+// and indentation after it.
+priv fn content_end(source: str, node: YamlNode) -> u64 {
+    let end = node.end
+    while end > node.content {
+        let c = source.byte(end - 1)
+        if c != 32 && c != 10 && c != 13 { break }
+        end = end - 1
+    }
+    end
+}
+
+priv fn spaces(width: u64) -> str {
+    let out = ""
+    for _ in 0..width { out.push(" ") }
+    out
+}
+
+// `text` with every non-empty line after the first moved right by `width`.
+priv fn indented(text: str, width: u64) -> str {
+    let body = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let out = ""
+    let start = 0u64
+    while true {
+        let end = body.find_from("\n", start) ?? body.len()
+        if start != 0 && end > start { out.push(spaces(width)) }
+        out.push(body[start..end])
+        if end == body.len() { break }
+        out.push("\n")
+        start = end + 1
+    }
+    out
+}
+
+priv fn has_flow_indicator(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 58 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 63 { return true }
+    }
+    false
+}
+
+// A string as a single-line YAML scalar.
+priv fn string_scalar(value: str, flow: bool) -> str {
+    let out = ""
+    if flow && has_flow_indicator(value) { yaml_double(mut out, value) }
+    else { let _ = yaml_string(mut out, value, 0, true) }
+    out
+}
+
+// The `:` after a mapping key.
+priv fn colon_after(source: str, key: YamlNode) -> u64 {
+    source.find_from(":", key.end) ?? source.len()
+}

@@ -103,6 +103,17 @@ test "rewriting keeps comments and flow layout, and reverses" {
     }
 }
 
+test "patches change only the state they replace" {
+    let source = "# keep\nvalues:\n\n  a:\n    fn::rotate::swap:\n      inputs: {}\n      state: null # old\n\n  b: 1\n"
+    let state = std.json.Value.parse(r#"{"x":"1","y":"s"}"#)?
+    let secrets = Vec.new<str>()
+    secrets.push("y")
+    let patches = Vec.new<esc.Patch>()
+    patches.push(esc.Patch { path: r#"values.a["fn::rotate::swap"].state"#, state: esc.ProviderValue { value: state, secret_paths: secrets } })
+    let out = esc.apply_patches(source, patches)?
+    assert out == "# keep\nvalues:\n\n  a:\n    fn::rotate::swap:\n      inputs: {}\n      state: # old\n          x: \"1\"\n          \"y\":\n              fn::secret: s\n\n  b: 1\n"
+}
+
 test "checking an open never calls the provider" {
     let doc = r#"{"values":{"result":{"fn::open::error":{"why":"open was called"}}}}"#
     let empty = std.json.Value.parse("{}")?

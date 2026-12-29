@@ -19,6 +19,9 @@ pub struct YamlNode {
     at: u64,
     line: u64,
     column: u64,
+    // The bytes of the value itself, after any anchor or tag.
+    content: u64 = 0,
+    end: u64 = 0,
     // Elements of a sequence; alternating keys and values of a mapping.
     items: Vec<u64>,
     anchor: str = "",
@@ -181,6 +184,9 @@ enum EventKind { Alias, Scalar, SequenceStart, SequenceEnd, MappingStart, Mappin
 struct Event {
     kind: EventKind,
     start: Mark,
+    // Byte offsets of a scalar, or of the bracket closing a flow collection.
+    content: u64 = 0,
+    end: u64 = 0,
     value: str = "",
     anchor: str = "",
     tag: str = "",
@@ -225,7 +231,7 @@ priv fn parse_fail(context: Mark, problem_mark: Mark, problem: str) fails { Yaml
     fail yaml_fault(context.line, problem_mark.line, false, problem)
 }
 
-priv fn empty_scalar(mark: Mark) -> Event { event(.Scalar, mark) }
+priv fn empty_scalar(mark: Mark) -> Event { Event { kind: .Scalar, start: mark, content: mark.pos, end: mark.pos } }
 
 priv fn next_event(mut p: YamlParser) -> Event fails { YamlFault } {
     match p.state {
@@ -384,13 +390,14 @@ priv fn parse_node(mut p: YamlParser, block: bool, indentless: bool) -> Event fa
     let (next, at) = peek_token(mut p)?
     if indentless && next == .BlockEntry {
         p.state = .IndentlessSequenceEntry
-        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag }
+        return Event { kind: .SequenceStart, start: first, content: at.pos, anchor: move anchor, tag: move tag }
     }
     if next == .Scalar {
         pop_state(mut p)
         let head = p.scanner.head
         let out = Event {
-            kind: .Scalar, start: first, value: p.scanner.tokens[head].value.clone(), anchor: move anchor,
+            kind: .Scalar, start: first, content: p.scanner.tokens[head].start.pos, end: p.scanner.tokens[head].end.pos,
+            value: p.scanner.tokens[head].value.clone(), anchor: move anchor,
             tag: move tag, style: p.scanner.tokens[head].style,
         }
         skip_token(mut p)
@@ -398,23 +405,23 @@ priv fn parse_node(mut p: YamlParser, block: bool, indentless: bool) -> Event fa
     }
     if next == .FlowSequenceStart {
         p.state = .FlowSequenceFirstEntry
-        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag, style: .Flow }
+        return Event { kind: .SequenceStart, start: first, content: at.pos, anchor: move anchor, tag: move tag, style: .Flow }
     }
     if next == .FlowMappingStart {
         p.state = .FlowMappingFirstKey
-        return Event { kind: .MappingStart, start: first, anchor: move anchor, tag: move tag, style: .Flow }
+        return Event { kind: .MappingStart, start: first, content: at.pos, anchor: move anchor, tag: move tag, style: .Flow }
     }
     if block && next == .BlockSequenceStart {
         p.state = .BlockSequenceFirstEntry
-        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag }
+        return Event { kind: .SequenceStart, start: first, content: at.pos, anchor: move anchor, tag: move tag }
     }
     if block && next == .BlockMappingStart {
         p.state = .BlockMappingFirstKey
-        return Event { kind: .MappingStart, start: first, anchor: move anchor, tag: move tag }
+        return Event { kind: .MappingStart, start: first, content: at.pos, anchor: move anchor, tag: move tag }
     }
     if !anchor.is_empty() || !tag.is_empty() {
         pop_state(mut p)
-        return Event { kind: .Scalar, start: first, anchor: move anchor, tag: move tag }
+        return Event { kind: .Scalar, start: first, content: first.pos, end: first.pos, anchor: move anchor, tag: move tag }
     }
     parse_fail(first, at, "did not find expected node content")?
     event(.StreamEnd, at)
@@ -532,18 +539,19 @@ priv fn flow_sequence_entry(mut p: YamlParser, first: bool) -> Event fails { Yam
         if next == .Key {
             p.state = .FlowSequenceEntryMappingKey
             skip_token(mut p)
-            return Event { kind: .MappingStart, start: at, style: .Flow }
+            return Event { kind: .MappingStart, start: at, content: at.pos, style: .Flow }
         }
         if next != .FlowSequenceEnd {
             p.states.push(.FlowSequenceEntry)
             return parse_node(mut p, false, false)?
         }
     }
-    let (_, end) = peek_token(mut p)?
+    let (_, start_of_end) = peek_token(mut p)?
+    let close = token_end(p).pos
     pop_state(mut p)
     let _ = pop_mark(mut p)
     skip_token(mut p)
-    event(.SequenceEnd, end)
+    Event { kind: .SequenceEnd, start: start_of_end, end: close }
 }
 
 priv fn flow_mapping_key(mut p: YamlParser, first: bool) -> Event fails { YamlFault } {
@@ -578,11 +586,12 @@ priv fn flow_mapping_key(mut p: YamlParser, first: bool) -> Event fails { YamlFa
             return parse_node(mut p, false, false)?
         }
     }
-    let (_, end) = peek_token(mut p)?
+    let (_, start_of_end) = peek_token(mut p)?
+    let close = token_end(p).pos
     pop_state(mut p)
     let _ = pop_mark(mut p)
     skip_token(mut p)
-    event(.MappingEnd, end)
+    Event { kind: .MappingEnd, start: start_of_end, end: close }
 }
 
 priv fn flow_mapping_value(mut p: YamlParser, empty: bool) -> Event fails { YamlFault } {
@@ -638,7 +647,8 @@ priv fn compose_node(mut c: Composer, move head: Event, depth: u64) -> u64 fails
     if depth >= 1000 { fail YamlFault { message: "yaml: exceeded max depth of 1000" } }
     let node = YamlNode {
         kind: .Str, style: head.style, value: "", at: head.start.pos, line: head.start.line + 1,
-        column: head.start.column + 1, items: Vec.new<u64>(), anchor: head.anchor.clone(),
+        column: head.start.column + 1, content: head.content, end: head.end, items: Vec.new<u64>(),
+        anchor: head.anchor.clone(),
     }
     if !head.tag.is_empty() && head.tag != "!" { node.tag = short_tag(head.tag) }
     match head.kind {
@@ -680,9 +690,17 @@ priv fn compose_node(mut c: Composer, move head: Event, depth: u64) -> u64 fails
         let closing = if head.kind == .SequenceStart { EventKind.SequenceEnd } else { EventKind.MappingEnd }
         loop {
             let next = next_event(mut c.parser)?
-            if next.kind == closing { break }
+            if next.kind == closing {
+                c.tree.nodes[id].end = next.end
+                break
+            }
             let child = compose_node(mut c, move next, depth + 1)?
             c.tree.nodes[id].items.push(child)
+        }
+        // A block collection ends where its last member does.
+        if head.style != .Flow && !c.tree.nodes[id].items.is_empty() {
+            let last = c.tree.nodes[id].items[c.tree.nodes[id].items.len() - 1]
+            c.tree.nodes[id].end = c.tree.nodes[last].end
         }
     }
     id

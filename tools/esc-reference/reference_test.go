@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc/syntax"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
@@ -213,6 +215,43 @@ func runRewrite(name, direction string) error {
 	return err
 }
 
+// runCanonical rewrites a document as go-yaml marshals it, so that documents which differ only in
+// layout and quoting compare equal.
+func runCanonical(indent string) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	width, err := strconv.Atoi(indent)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(source, &doc); err != nil {
+		return err
+	}
+	var normalize func(n *yaml.Node)
+	normalize = func(n *yaml.Node) {
+		if n.Kind == yaml.ScalarNode {
+			n.Style &^= yaml.DoubleQuotedStyle | yaml.SingleQuotedStyle
+			if n.Tag == "!!null" {
+				n.Value = "null"
+			}
+		}
+		for _, child := range n.Content {
+			normalize(child)
+		}
+	}
+	normalize(&doc)
+	encoder := yaml.NewEncoder(os.Stdout)
+	encoder.SetIndent(width)
+	// An empty document and an empty mapping define the same environment.
+	if len(doc.Content) == 0 || len(doc.Content[0].Content) == 0 {
+		return nil
+	}
+	return encoder.Encode(doc.Content[0])
+}
+
 // runApply writes the patches in ESC_PATCHES, or those of a rotation, into the definition.
 func runApply(name, root string) error {
 	source, err := io.ReadAll(os.Stdin)
@@ -340,6 +379,9 @@ func TestMain(m *testing.M) {
 	}
 	if direction := os.Getenv("ESC_REWRITE"); direction != "" {
 		run = func() error { return runRewrite(os.Args[2], direction) }
+	}
+	if indent := os.Getenv("ESC_CANONICAL"); indent != "" {
+		run = func() error { return runCanonical(indent) }
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
