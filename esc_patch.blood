@@ -77,7 +77,7 @@ priv fn flow_text(value: std.json.Value) -> str {
 }
 
 // A value in block style, its later lines moved right by `width`.
-priv fn block_text(value: std.json.Value, width: u64) -> str { indented(encode_yaml(value), width) }
+priv fn block_text(value: std.json.Value, width: u64) -> str { indented(yaml_document(value, false), width) }
 
 priv fn is_block_value(value: std.json.Value) -> bool {
     (value.is_array() || value.is_object()) && value.len() != 0
@@ -170,6 +170,13 @@ priv fn append_member(source: str, tree: YamlTree, id: u64, key: Option<u64>, fl
         return Edit { start: close, end: close, text: move text }
     }
     let width = node.column.to_u64() - 1
+    let leaf = id
+    while tree.count(leaf) != 0 { leaf = tree.child(leaf, tree.count(leaf) - 1) }
+    if tree.nodes[leaf].style is .Literal | .Folded && keeps_blank_lines(tree.value(leaf)) {
+        // The blank lines after the last member belong to it.
+        let end = node.end.to_u64()
+        return Edit { start: end, end, text: "${spaces(width)}${block_text(member, width)}\n" }
+    }
     let stop = line_stop(source, content_end(source, node))
     Edit { start: stop, end: stop, text: "\n${spaces(width)}${block_text(member, width)}" }
 }

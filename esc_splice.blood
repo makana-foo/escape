@@ -85,7 +85,7 @@ priv fn has_flow_indicator(text: str) -> bool {
 priv fn string_scalar(value: str, flow: bool) -> str {
     let out = ""
     if flow && has_flow_indicator(value) { yaml_double(mut out, value) }
-    else { let _ = yaml_string(mut out, value, 0, true) }
+    else { let _ = yaml_string(mut out, value, 0, true, false) }
     out
 }
 

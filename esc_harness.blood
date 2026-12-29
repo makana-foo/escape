@@ -337,9 +337,17 @@ priv fn plain_diagnostics(items: buf<std.json.Value>) -> std.json.Value {
 
 priv fn is_diagnostics(key: str) -> bool { key.ends_with("Diags") }
 
+// Go keeps bytes that are not UTF-8 in its strings and escapes them on output, where Blood already
+// has the replacement character. Both spell the same JSON.
+priv fn comparable(text: str, exact: bool) -> str {
+    if exact { return text.clone() }
+    let nested = text.replace("\\\\ufffd", "\u{FFFD}")
+    nested.replace("\\ufffd", "\u{FFFD}")
+}
+
 // A whole environment, as expected.json holds it.
 priv fn golden(text: str, exact: bool) -> std.json.Value fails { Trouble } {
-    let whole = decode(text)?
+    let whole = decode(comparable(text, exact))?
     let .Object { keys, values } = whole else { fail trouble("expected a JSON object") }
     let out = std.json.object()
     for i in 0..keys.len() {
@@ -359,7 +367,7 @@ priv fn golden(text: str, exact: bool) -> std.json.Value fails { Trouble } {
 
 // The compact projection of values that both engines print without ESC_GOLDEN.
 priv fn envelope(text: str, exact: bool) -> std.json.Value fails { Trouble } {
-    let whole = decode(text)?
+    let whole = decode(comparable(text, exact))?
     let out = std.json.object()
     let .Object { keys, values } = whole else { fail trouble("expected a JSON object") }
     for wanted in ["diagnostics", "secrets", "unknowns", "values"] {

@@ -1,0 +1,346 @@
+namespace esc
+
+// Properties of drawn definitions. Those that take a tape also run under `blood test --fuzz`.
+
+// Text dense in what the scanner and the access parser treat specially.
+priv const SOUP: [str; 48] = [
+    " ", "\n", "\t", "\r\n", ":", "-", "[", "]", "{", "}", ",", "'", "\"", "#", "&", "*", "!", "|", ">", "%", "@", "?", ".", "$$",
+    "\\", "a", "1", "~", "é", "世", "\u{2028}", "\u{85}", "\u{FEFF}", "fn::", "$${", "  ", "\n  ", "---\n", "...\n", ": ", "- ", "!!int ",
+    "%TAG ! x\n", "%YAML 1.1\n", "values:\n  ", "\\x4", "\\u00e9", "0x1",
+]
+
+priv fn soup(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) { out.push(SOUP[t.pick(48)]) }
+    out
+}
+
+// A definition from the grammar, or one from nothing in particular.
+priv fn any_document(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        1 => soup(mut t, 24),
+        2 => t.utf8(40),
+        3 => "${esc_grammar.definition(mut t)}${soup(mut t, 4)}",
+        _ => esc_grammar.definition(mut t),
+    }
+}
+
+// Whether every node lies in the source, inside its parent, and after its previous sibling.
+priv fn well_placed(tree: YamlTree, id: u64) -> bool {
+    let node = tree.nodes[id]
+    if node.content > node.end || node.end.to_u64() > tree.source.len() || node.line == 0 || node.column == 0 { return false }
+    let from = node.content
+    for i in 0..tree.count(id) {
+        let child = tree.child(id, i)
+        if tree.nodes[child].content < from || tree.nodes[child].end > node.end { return false }
+        from = tree.nodes[child].end
+        if !well_placed(tree, child) { return false }
+    }
+    true
+}
+
+priv fn evaluated(source: str, checking: bool) -> str {
+    let none = no_environments()
+    provide { esc_fixture.FixtureProviders } {
+        environment_json(evaluate_environment(source, "drawn", none, none, EvalMode { checking }))
+    }
+}
+
+test "any text is read without a trap, into nodes that nest" (seed: u64, mut t: std.Tape) {
+    let source = any_document(mut t)
+    if (try parse_yaml(source)) is .Ok(tree) { assert well_placed(tree, tree.root) }
+    let ast = Ast.new()
+    let diags = Vec.new<Diag>()
+    let decl = load(source, "drawn", mut ast, mut diags)
+    // Whatever cannot be read says why.
+    assert decl.is_some() || !diags.is_empty()
+}
+
+test "definitions evaluate to JSON, the same way each time" (seed: u64, mut t: std.Tape) {
+    let source = any_document(mut t)
+    for checking in [false, true] {
+        let first = evaluated(source, checking)
+        assert (try std.json.decode_value_bytes(std.bytes.of_str(first), 256)).is_ok() || first.contains("exceeded")
+        assert first == evaluated(source, checking)
+    }
+}
+
+// Keys and strings of a drawn value, which YAML could misread.
+priv fn tricky(mut t: std.Tape) -> str { if t.bool() { soup(mut t, 4) } else { t.utf8(6) } }
+
+priv fn drawn_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    match t.pick(if depth == 3 { 4 } else { 6 }) {
+        0 => std.json.Value.Null,
+        1 => std.json.Value.Bool(t.bool()),
+        2 | 3 => std.json.Value.Str(tricky(mut t)),
+        4 => {
+            let items = Vec.new<std.json.Value>()
+            for _ in 0..t.pick(4) { items.push(drawn_value(mut t, depth + 1)) }
+            std.json.Value.List(move items.items)
+        },
+        _ => {
+            let object = std.json.object()
+            let seen = Set.new<str>()
+            for _ in 0..t.pick(4) {
+                let key = tricky(mut t)
+                let value = drawn_value(mut t, depth + 1)
+                if seen.insert(key.clone()) { object.push(key, value) }
+            }
+            std.json.ObjectBuilder.finish(move object)
+        },
+    }
+}
+
+priv fn document_value(source: str) -> std.json.Value fails { YamlFault, std.json.Bad } { std.json.Value.parse(parse_yaml(source)?.json())? }
+
+test "written YAML reads back as the same value" (seed: u64, mut t: std.Tape) {
+    let value = drawn_value(mut t, 0)
+    let block = encode_yaml(value)
+    assert canonical_json(document_value(block)?) == canonical_json(value)
+    let flow = flow_text(value)
+    assert canonical_json(document_value(flow)?) == canonical_json(value)
+}
+
+test "encrypting and then decrypting secrets changes nothing else" (seed: u64, mut t: std.Tape) {
+    let source = esc_grammar.definition(mut t)
+    provide { esc_fixture.FixtureProviders } {
+        let .Ok(sealed) = (try encrypt_secrets(source, "drawn")) else {
+            // Only a document that is not YAML may be refused.
+            assert (try parse_yaml(source)).is_err()
+            return
+        }
+        let .Ok(opened) = (try decrypt_secrets(sealed, "drawn")) else { t.reject(); return }
+        let .Ok(expected) = (try decrypt_secrets(source, "drawn")) else { t.reject(); return }
+        assert canonical_json(document_value(opened)?) == canonical_json(document_value(expected)?)
+        assert encrypt_secrets(sealed, "drawn")? == sealed
+    }
+}
+
+test "a patch sets its path and leaves the rest alone" (seed: u64, mut t: std.Tape) {
+    let source = esc_grammar.definition(mut t)
+    if t.pick(4) == 1 { source.push("\n\n") }
+    let state = drawn_value(mut t, 0)
+    let before = document_value(source) catch { _ => { t.reject(); return } }
+    let values = before.get("values") ?? { t.reject(); return }
+    if !values.is_object() { t.reject(); return }
+    let patches: Vec<Patch> = [Patch { path: "values.patched", state: ProviderValue { value: state.clone() } }]
+    let after = document_value(apply_patches(source, patches)?)?
+    let .Some(.Object { keys, values: members }) = after.get_view("values") else { assert false; return }
+    let rest = std.json.object()
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] == "patched" { found = canonical_json(members[i]) == canonical_json(state) }
+        else { rest.push(keys[i], members[i]) }
+    }
+    assert found && canonical_json(std.json.ObjectBuilder.finish(move rest)) == canonical_json(values)
+    // Writing what is already there changes nothing.
+    let once = apply_patches(source, patches)?
+    assert canonical_json(document_value(apply_patches(once, patches)?)?) == canonical_json(after)
+}
+
+test "base64 decodes what was encoded, wherever its lines break" (seed: u64, mut t: std.Tape) {
+    let data = t.bytes(40)
+    let text = std.enc.base64_str(data.view_of(), .Standard)
+    let broken = ""
+    for i in 0..text.len() {
+        if t.pick(6) == 1 { broken.push("\r\n") }
+        broken.push(text[i..i + 1])
+    }
+    assert decode_base64(broken)? == data
+    if !text.is_empty() { assert (try decode_base64(text[0..text.len() - 1])).is_err() }
+    assert (try decode_base64("$text=")).is_err()
+}
+
+test "a ciphertext envelope with any bit changed is refused" (seed: u64, mut t: std.Tape) {
+    let sealed = encode_ciphertext(t.bytes(24).view_of())
+    let bytes = decode_base64(sealed)?
+    let at = t.pick(bytes.len())
+    bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+    assert (try decode_ciphertext(std.enc.base64_str(bytes.view_of(), .Standard))).is_err()
+}
+
+test "the generator reaches every construct of the grammar" {
+    let wanted = Set.new<str>()
+    for piece in [
+        "fn::toJSON", "fn::toYAML", "fn::toString", "fn::final", "fn::toBase64", "fn::fromBase64", "fn::fromJSON", "fn::secret",
+        "ciphertext: ", "fn::join", "fn::split", "fn::concat", "fn::open: ", "fn::open::", "fn::rotate: ", "fn::rotate::", "fn::validate",
+        "fn::unknown", "imports:", "merge: false", "merge: true", "description:", "environmentVariables", "files", "pulumiConfig",
+        "$${context.", "$${imports.", "$${environments.", "[\"", "[0]", "$$$$", "!!str", "!!int", "!custom", "&anchor", "*anchor",
+        "|-", "|+", ">-", "'", "# note", "---", "\r\n", "unknown:", "\n  - ", "[]", "{}", "$$defs", "anyOf", "oneOf", "prefixItems", "é", "世界",
+    ] { wanted.insert(piece.clone()); }
+    for seed in 0..4000u64 {
+        if wanted.len() == 0 { break }
+        let t = std.tape.fresh(seed)
+        let drawn = esc_grammar.definition(mut t)
+        let met = Vec.new<str>()
+        for piece in wanted.items_view() { if drawn.contains(piece) { met.push(piece.clone()) } }
+        for piece in met { let _ = wanted.remove(piece) }
+    }
+    assert std.text.join(wanted.items_view().to_vec(), " ") == ""
+}
+
+// ---- Exhaustive models. Each state is an input to the real code, whose answer `check` judges.
+
+// A directed graph over three names: bit `3 * from + to` is an edge.
+@derive(Copy)
+struct Graphs { imports: bool }
+
+priv const NODES: [str; 3] = ["a", "b", "c"]
+
+priv fn has_edge(graph: u32, from: u64, to: u64) -> bool { (graph >> (3 * from + to).to_u32()) & 1 == 1 }
+
+// The nodes that can be reached from `from` by one edge or more, as bits.
+priv fn reachable(graph: u32, from: u64) -> u32 {
+    let seen = 0u32
+    let frontier: Vec<u64> = [from]
+    while frontier.try_pop() is .Some(at) {
+        for to in 0..3u64 {
+            let bit = 1u32 << to.to_u32()
+            if has_edge(graph, at, to) && (seen & bit) == 0 {
+                seen |= bit
+                frontier.push(to)
+            }
+        }
+    }
+    seen
+}
+
+// Whether evaluation from `from` meets a cycle.
+priv fn is_cyclic(graph: u32, from: u64) -> bool {
+    let met = reachable(graph, from) | (1u32 << from.to_u32())
+    for node in 0..3u64 {
+        let bit = 1u32 << node.to_u32()
+        if (met & bit) != 0 && (reachable(graph, node) & bit) != 0 { return true }
+    }
+    false
+}
+
+priv fn importing(graph: u32, node: u64) -> str {
+    let out = "imports:"
+    for to in 0..3u64 { if has_edge(graph, node, to) { out.push("\n  - ${NODES[to]}") } }
+    if out == "imports:" { out.push(" []") }
+    "$out\nvalues:\n  ${NODES[node]}: here\n"
+}
+
+priv fn referring(graph: u32) -> str {
+    let out = "values:\n"
+    for node in 0..3u64 {
+        out.push("  ${NODES[node]}: \"x")
+        for to in 0..3u64 { if has_edge(graph, node, to) { out.push("$${${NODES[to]}}") } }
+        out.push("\"\n")
+    }
+    out
+}
+
+priv fn mentions(outcome: Outcome, text: str) -> bool { for d in outcome.diags { if d.summary.contains(text) { break true } } else { false } }
+
+priv fn graph_holds(graph: u32, imports: bool) -> bool {
+    let none = no_environments()
+    provide { NoProviders } {
+        if !imports {
+            let outcome = evaluate_environment(referring(graph), "root", none, none, EvalMode {})
+            let cyclic = is_cyclic(graph, 0) || is_cyclic(graph, 1) || is_cyclic(graph, 2)
+            if mentions(outcome, "cyclic reference") != cyclic { return false }
+            let root = outcome.value ?? return false
+            // Exactly the values that depend on a cycle are unknown.
+            for node in 0..3u64 {
+                let value = member(outcome.graph, root, NODES[node]) ?? return false
+                if outcome.graph.values[value].unknown != is_cyclic(graph, node) { return false }
+            }
+            return true
+        }
+        let definitions = std.json.object()
+        for node in 0..3u64 { definitions.push(NODES[node], std.json.Value.Str(importing(graph, node))) }
+        let outcome = evaluate_environment(importing(graph, 0), "a", std.json.ObjectBuilder.finish(move definitions), none, EvalMode {})
+        if mentions(outcome, "cyclic import") != is_cyclic(graph, 0) { return false }
+        let root = outcome.value ?? return false
+        // Everything reached is merged in, cycles or not.
+        for node in 1..3u64 {
+            let reached = (reachable(graph, 0) & (1u32 << node.to_u32())) != 0
+            if member(outcome.graph, root, NODES[node]).is_some() != reached { return false }
+        }
+        true
+    }
+}
+
+impl verify.Model<u32, u32> for Graphs {
+    fn init(_m: Self, mut out: Vec<u32>) { out.push(0) }
+    fn actions(_m: Self, s: u32, mut out: Vec<u32>) { for edge in 0..9u32 { if (s >> edge) & 1 == 0 { out.push(edge) } } }
+    fn step(_m: Self, s: u32, edge: u32) -> Option<u32> { .Some(s | (1u32 << edge)) }
+    fn check(m: Self, s: u32, mut broken: Vec<verify.FailureId>) {
+        if !graph_holds(s, m.imports) { broken.push(verify.FailureId.invariant("graph $s", .Custom("cycles"))) }
+    }
+}
+
+impl verify.Named<u32> for Graphs {
+    fn action_name(_m: Self, edge: u32) -> str { "${NODES[edge.to_u64() / 3]} to ${NODES[edge.to_u64() % 3]}" }
+}
+
+test "every graph of three imports finds its cycles and merges the rest" {
+    let explored = verify.spec<Graphs, u32, u32>(Graphs { imports: true }).explore(.{ name: "imports" })
+    assert explored.states_len() == 512
+}
+
+test "every graph of three references finds its cycles" {
+    let explored = verify.spec<Graphs, u32, u32>(Graphs { imports: false }).explore(.{ name: "references" })
+    assert explored.states_len() == 512
+}
+
+// Documents of up to `most` pieces, which together reach every state of the scanner's indentation,
+// flow nesting and possible keys.
+@derive(Copy)
+struct Documents { most: u64 }
+
+priv const PIECES: [str; 15] = ["a", ":", " ", "\n", "- ", "? ", "[", "]", "{", "}", ", ", "\"", "#", "\t", "|\n"]
+
+// Scans a whole document, checking the scanner between tokens. A document it refuses holds.
+priv fn scan_holds(source: str) -> bool {
+    let src: [u8] = source
+    let s = scanner(src)
+    while true {
+        if (try fetch_more(mut s, src)).is_err() { return true }
+        // One possible key for each level, and an indentation saved for each open block.
+        if s.simple_keys.len() != s.flow_level + 1 || (s.indents.is_empty() && s.indent != -1) { return false }
+        if s.pos > src.len() { return false }
+        if s.tokens[s.head].kind == .StreamEnd { break }
+        s.head += 1
+    }
+    let open = 0u64
+    let at = 0u32
+    for token in s.tokens {
+        if token.start.pos < at || token.end.pos < token.start.pos { return false }
+        at = token.start.pos
+        if token.kind is .BlockMappingStart | .BlockSequenceStart { open += 1 }
+        if token.kind == .BlockEnd {
+            if open == 0 { return false }
+            open -= 1
+        }
+    }
+    // An unclosed flow collection leaves the blocks around it open, for the parser to refuse.
+    s.flow_level != 0 || open == 0
+}
+
+impl verify.Model<str, u64> for Documents {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("") }
+    fn actions(m: Self, s: str, mut out: Vec<u64>) {
+        // Every piece is counted by a separator that no document holds.
+        let used = 0u64
+        for i in 0..s.len() { if s.byte(i) == 0 { used += 1 } }
+        if used < m.most { for i in 0..15u64 { out.push(i) } }
+    }
+    fn step(_m: Self, s: str, piece: u64) -> Option<str> { .Some("$s${PIECES[piece]}\0") }
+    fn check(_m: Self, s: str, mut broken: Vec<verify.FailureId>) {
+        let source = s.replace("\0", "")
+        let placed = if (try parse_yaml(source)) is .Ok(tree) { well_placed(tree, tree.root) } else { true }
+        if !placed || !scan_holds(source) { broken.push(verify.FailureId.invariant(std.json.encode(source), .Custom("scanner"))) }
+    }
+}
+
+impl verify.Named<u64> for Documents {
+    fn action_name(_m: Self, piece: u64) -> str { std.json.encode(PIECES[piece]) }
+}
+
+test "every short document keeps the scanner consistent" {
+    let explored = verify.spec<Documents, str, u64>(Documents { most: 4 }).explore(.{ name: "scanner" })
+    assert explored.states_len() == 54241
+}

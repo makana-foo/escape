@@ -157,14 +157,19 @@ priv fn yaml_double(mut out: str, text: str) {
     out.push("\"")
 }
 
+// Whether a block scalar needs `+` to end as `text` does.
+priv fn keeps_blank_lines(text: str) -> bool { text == "\n" || text.ends_with("\n\n") }
+
 // Returns true when a literal scalar already emitted its terminating newline.
-priv fn yaml_string(mut out: str, text: str, indent: u64, key: bool) -> bool {
+priv fn yaml_string(mut out: str, text: str, indent: u64, key: bool, keep: bool) -> bool {
     let newline = text.contains("\n")
     let double = false
     for c in text.chars() {
         if yaml_special(c) || (c == 9 && !newline) { double = true }
     }
-    if newline && !key && !double && !text.ends_with(" ") && !text.contains(" \n") {
+    // `|+` takes in whatever blank lines follow it, so it is only for whole documents.
+    let bare = key || (!keep && keeps_blank_lines(text))
+    if newline && !bare && !double && !text.ends_with(" ") && !text.contains(" \n") {
         yaml_literal(mut out, text, indent, 4)
         return true
     }
@@ -252,10 +257,10 @@ priv fn yaml_collection(value: std.json.Value) -> bool {
     (value.is_array() || value.is_object()) && value.len() != 0
 }
 
-priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first: bool) {
+priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first: bool, keep: bool) {
     match value {
         .Str(text) => {
-            if !yaml_string(mut out, text, indent, false) { out.push("\n") }
+            if !yaml_string(mut out, text, indent, false, keep) { out.push("\n") }
         },
         .List(items) => {
             if items.len() == 0 { out.push("[]\n") }
@@ -263,7 +268,7 @@ priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first
                 if i != 0 || !inline_first { yaml_indent(mut out, indent) }
                 out.push("- ")
                 let item = items[i]
-                yaml_node(mut out, item, indent + 2, true)
+                yaml_node(mut out, item, indent + 2, true, keep)
             }
         },
         .Object { keys, values } => {
@@ -274,16 +279,16 @@ priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first
             for i in 0..order.len() {
                 if i != 0 || !inline_first { yaml_indent(mut out, indent) }
                 let index = order[i]
-                yaml_string(mut out, keys[index], 0, true);
+                yaml_string(mut out, keys[index], 0, true, keep);
                 out.push(":")
                 let item = values[index]
                 let child = indent / 4 * 4 + 4
                 if yaml_collection(item) {
                     out.push("\n")
-                    yaml_node(mut out, item, child, false)
+                    yaml_node(mut out, item, child, false, keep)
                 } else {
                     out.push(" ")
-                    yaml_node(mut out, item, child, true)
+                    yaml_node(mut out, item, child, true, keep)
                 }
             }
         },
@@ -300,9 +305,12 @@ priv fn yaml_node(mut out: str, value: std.json.Value, indent: u64, inline_first
     }
 }
 
-pub fn encode_yaml(value: std.json.Value) -> str {
+/// `value` as go-yaml marshals it.
+pub fn encode_yaml(value: std.json.Value) -> str { yaml_document(value, true) }
+
+priv fn yaml_document(value: std.json.Value, keep: bool) -> str {
     let out = ""
-    yaml_node(mut out, value, if yaml_collection(value) { 0u64 } else { 4u64 }, true)
+    yaml_node(mut out, value, if yaml_collection(value) { 0u64 } else { 4u64 }, true, keep)
     out
 }
 

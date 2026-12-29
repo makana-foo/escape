@@ -10,9 +10,9 @@ priv const DEPTH: u64 = 4
 priv const NAMES: [str; 10] = ["a", "b", "c", "d_1", "open", "key.with.dots", "spaced key", "0", "é", "A"]
 
 // Text that YAML, interpolation or a builtin could misread.
-priv const TEXTS: [str; 34] = [
+priv const TEXTS: [str; 36] = [
     "", "x", "hello", "two words", " padded ", "null", "~", "true", "False", "yes", "12", "0777", "0x1F", "0o17", "0b11", "1_000",
-    "-0", "1.50", "1e3", ".5", "2024-01-01", "a: b", "- x", "#c", "it's", "say \"hi\"", "back\\slash", "tab\there", "one\ntwo",
+    "-0", "1.50", "1e3", ".5", "2024-01-01", "a: b", "- x", "#c", "it's", "say \"hi\"", "back\\slash", "tab\there", "one\ntwo", "ends\n", "kept\n\n",
     "世界", "<&>", "$$$${literal}", "{\"k\":[1,null]}", "aGVsbG8=",
 ]
 
@@ -245,7 +245,7 @@ priv fn builtin(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u
         5 => string(mut t, mut w, BASE64[t.pick(7)], f.inner, f.inline),
         6 => string(mut t, mut w, JSON[t.pick(10)], f.inner, f.inline),
         7 => if t.bool() {
-            string(mut t, mut w, TEXTS[t.pick(34)], f.inner, f.inline)
+            string(mut t, mut w, TEXTS[t.pick(36)], f.inner, f.inline)
         } else {
             let sealed = begin(mut t, mut w, true, 1, f.inner, f.inline)
             key(mut t, mut w, sealed, 0, "ciphertext")
@@ -331,7 +331,7 @@ priv fn text(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64)
     } else if t.pick(3) == 1 {
         string(mut t, mut w, interpolated(mut t, w), width, flow)
     } else {
-        string(mut t, mut w, TEXTS[t.pick(34)], width, flow)
+        string(mut t, mut w, TEXTS[t.pick(36)], width, flow)
     }
 }
 
@@ -361,7 +361,7 @@ priv fn object(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u6
 
 priv fn expression(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
     match t.pick(if depth >= DEPTH { 5 } else { 10 }) {
-        0 => string(mut t, mut w, TEXTS[t.pick(34)], width, flow),
+        0 => string(mut t, mut w, TEXTS[t.pick(36)], width, flow),
         1 => w.out.push(NUMBERS[t.pick(14)]),
         2 => {
             let literal = LITERALS[t.pick(9)]
