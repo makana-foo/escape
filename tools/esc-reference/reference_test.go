@@ -1,0 +1,138 @@
+// This file is overlaid into the pinned SDK's eval test package by esc-harness.py.
+// Sharing that package lets the reference use exactly the upstream fixture providers and loaders.
+package eval
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"testing"
+
+	"github.com/pulumi/pulumi/sdk/v3/go/common/esc"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/esc/syntax"
+)
+
+type referenceResult struct {
+	Values      map[string]any `json:"values"`
+	Secrets     []string       `json:"secrets"`
+	Unknowns    []string       `json:"unknowns"`
+	Diagnostics []string       `json:"diagnostics"`
+}
+
+var referenceIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z_0-9]*$`)
+
+func referenceKey(path, key string) string {
+	if referenceIdentifier.MatchString(key) {
+		if path == "" {
+			return key
+		}
+		return path + "." + key
+	}
+	quoted, _ := json.Marshal(key)
+	return path + "[" + string(quoted) + "]"
+}
+
+func (r *referenceResult) project(path string, v esc.Value) any {
+	if v.Secret {
+		r.Secrets = append(r.Secrets, path)
+	}
+	if v.Unknown {
+		r.Unknowns = append(r.Unknowns, path)
+		return nil
+	}
+	switch v := v.Value.(type) {
+	case map[string]esc.Value:
+		return r.projectObject(path, v)
+	case []esc.Value:
+		out := make([]any, len(v))
+		for i, child := range v {
+			out[i] = r.project(path+"["+strconv.Itoa(i)+"]", child)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func (r *referenceResult) projectObject(path string, values map[string]esc.Value) map[string]any {
+	out := make(map[string]any, len(values))
+	for key, child := range values {
+		out[key] = r.project(referenceKey(path, key), child)
+	}
+	return out
+}
+
+func (r *referenceResult) addDiagnostics(diags syntax.Diagnostics) {
+	for _, d := range diags {
+		text := d.Summary
+		if d.Path != "" {
+			text = d.Path + ": " + text
+		}
+		r.Diagnostics = append(r.Diagnostics, text)
+	}
+}
+
+func runReference(name, root string, repeats int) error {
+	source, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	providers := testProviders{}
+	environments := &testEnvironments{root: root}
+	var env *esc.Environment
+	var loadDiags, evalDiags syntax.Diagnostics
+	for range repeats {
+		execContext, err := esc.NewExecContext(map[string]esc.Value{
+			"pulumi": esc.NewValue(map[string]esc.Value{
+				"user": esc.NewValue(map[string]esc.Value{"id": esc.NewValue("USER_123")}),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		decl, diags, err := LoadYAMLBytes(name, source)
+		if err != nil {
+			return err
+		}
+		loadDiags = diags
+		if decl != nil {
+			env, evalDiags = EvalEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, EvalOptions{})
+		}
+	}
+
+	out := referenceResult{Values: map[string]any{}, Secrets: []string{}, Unknowns: []string{}, Diagnostics: []string{}}
+	if env != nil {
+		out.Values = out.projectObject("", env.Properties)
+	}
+	out.addDiagnostics(loadDiags)
+	out.addDiagnostics(evalDiags)
+	slices.Sort(out.Secrets)
+	slices.Sort(out.Unknowns)
+	slices.Sort(out.Diagnostics)
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) < 2 || os.Args[1] != "--esc-reference" {
+		os.Exit(m.Run())
+	}
+	if len(os.Args) != 5 {
+		fmt.Fprintln(os.Stderr, "usage: esc-reference --esc-reference NAME FIXTURE_DIR REPEATS < environment.yaml")
+		os.Exit(2)
+	}
+	repeats, err := strconv.Atoi(os.Args[4])
+	if err != nil || repeats < 1 {
+		fmt.Fprintln(os.Stderr, "REPEATS must be a positive integer")
+		os.Exit(2)
+	}
+	if err := runReference(os.Args[2], os.Args[3], repeats); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

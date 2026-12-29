@@ -1,0 +1,232 @@
+import argparse
+import difflib
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from decimal import Decimal
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MODULE = "github.com/pulumi/pulumi/sdk/v3"
+VERSION = "v3.283.0"
+REVISION = "7642fa4892ea3fea59d47b1d54c40b87c85d41e2"
+SUM = "h1:dMhvJz+ClwXqf//NOfGxpV8TJwdm1DDPQD6CiQkhxuQ="
+PACKAGE = Path("go/common/esc/eval")
+# Each of these requires setup outside the stdin-only Blood protocol. Syntax
+# errors that mention a provider, import, or ciphertext need no such setup.
+SETUP = {
+    "fixture import loader": {
+        "anonymous-environment", "builtin-final", "ciphertext-import", "ciphertext-show-secrets",
+        "import-cycle", "import-cycle-2", "import-invalid", "import-merge", "import-merge-2", "imports",
+        "inline-reference", "inline-reference-cycle", "inline-reference-rotateOnly", "invalid-access",
+        "merge-base", "merge-replace", "merge-unknown", "omnibus",
+    },
+    "fixture provider loader": {
+        "builtin-combine", "builtin-errs", "builtin-nested-secret", "nested-unknowns-secrets",
+        "open", "open-unknown", "schema", "schema-error",
+    },
+    "fixture execution context": {"context-interpolation"},
+    "fixture decrypter": {"ciphertext"},
+    "fixture rotators and rotation requests": {"rotate", "rotate-state", "rotate-paths"},
+}
+UNSUPPORTED = {fixture: reason for reason, fixtures in SETUP.items() for fixture in fixtures}
+FIELDS = {"values", "secrets", "unknowns", "diagnostics"}
+
+
+def command(args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def prepare_go(temp):
+    local_go = Path.home() / ".local/bin/go"
+    go = os.environ.get("GO") or shutil.which("go") or local_go
+    env = {**os.environ, "GOWORK": "off", "PULUMI_ACCEPT": "false"}
+    download = command([go, "mod", "download", "-json", f"{MODULE}@{VERSION}"],
+                       stdout=subprocess.PIPE, env=env)
+    sdk = json.loads(download.stdout)
+    origin = sdk.get("Origin", {}).get("Hash")
+    if sdk.get("Sum") != SUM or (origin is not None and origin != REVISION):
+        raise ValueError(f"downloaded SDK does not match {MODULE}@{VERSION} ({REVISION})")
+    # Go forbids overlays inside GOMODCACHE. Leave the verified download
+    # untouched and compile the reference against a temporary copy.
+    module = temp / "sdk"
+    shutil.copytree(sdk["Dir"], module)
+    package = module / PACKAGE
+    overlay = temp / "overlay.json"
+    overlay.write_text(json.dumps({"Replace": {
+        str(package / "esc_reference_test.go"): str(Path(__file__).with_name("reference_test.go")),
+    }}), encoding="utf-8")
+    binary = temp / "esc-reference"
+    command([go, "test", "-mod=readonly", "-c", "-overlay", overlay, "-o", binary, f"./{PACKAGE}"],
+            cwd=module, env=env)
+    return binary, package, env
+
+
+def prepare_blood(temp, binary):
+    if binary is not None:
+        return binary.resolve()
+    binary = temp / "esc-blood"
+    command([os.environ.get("BLOOD", "blood"), "build", "--release", "-o", binary], cwd=ROOT)
+    return binary
+
+
+def decode_envelope(data):
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant {value}")
+
+    def unique_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    result = json.loads(data, parse_int=Decimal, parse_float=Decimal,
+                        parse_constant=reject_constant, object_pairs_hook=unique_keys)
+    if not isinstance(result, dict) or result.keys() != FIELDS or not isinstance(result["values"], dict):
+        raise ValueError("expected JSON envelope with values object and secrets, unknowns, diagnostics arrays")
+    for field in FIELDS - {"values"}:
+        values = result[field]
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ValueError(f"{field} must be an array of strings")
+        values.sort()
+    return result
+
+
+def equal(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def render(value):
+    # Preserve exact JSON numbers in the diff, including large fixture integers.
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(map(render, value)) + "]"
+    if isinstance(value, dict):
+        return "{\n" + ",\n".join(json.dumps(k) + ": " + render(v) for k, v in sorted(value.items())) + "\n}"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def invoke(args, source, engine):
+    try:
+        out = command(args, input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return decode_envelope(out.stdout)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"{engine} exited {exc.returncode}: {exc.stderr.decode(errors='replace').strip()}") from exc
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"{engine}: {exc}") from exc
+
+
+def print_diff(expected, actual):
+    sys.stdout.writelines(difflib.unified_diff(
+        (render(expected) + "\n").splitlines(keepends=True),
+        (render(actual) + "\n").splitlines(keepends=True), fromfile="Go", tofile="Blood"))
+
+
+def timed(args, source, engine, expected, repeats, samples):
+    durations = []
+    for _ in range(samples):
+        start = time.perf_counter_ns()
+        out = command(args + [repeats], input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        durations.append((time.perf_counter_ns() - start) / repeats)
+        envelope = decode_envelope(out.stdout)
+        if not equal(expected, envelope):
+            raise ValueError(f"{engine} changed its output under repetition")
+    return statistics.median(durations)
+
+
+def positive(value):
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def main(mode):
+    bench = mode == "bench"
+    parser = argparse.ArgumentParser(prog=f"esc-{mode}")
+    parser.add_argument("fixtures", nargs="*", metavar="FIXTURE", help=(
+        "benchmark fixture names (default: literals, interp, builtin-concat)" if bench else
+        "upstream evaluator fixture names (default: all)"))
+    parser.add_argument("--blood-bin", type=Path, help="use a prebuilt Blood CLI instead of building it")
+    if bench:
+        parser.add_argument("--repeats", type=positive, default=200, help="evaluations per process (default: 200)")
+        parser.add_argument("--samples", type=positive, default=3, help="processes per engine (default: 3)")
+        parser.add_argument("--upstream", action="store_true", help="also run the Go-only upstream import/provider benchmark")
+    else:
+        parser.add_argument("--strict", action="store_true", help="treat unsupported fixture setup as a failure")
+    options = parser.parse_args(sys.argv[2:])
+
+    with tempfile.TemporaryDirectory(prefix=f"esc-{mode}-") as directory:
+        temp = Path(directory)
+        go, package, go_env = prepare_go(temp)
+        fixtures = package / "testdata/eval"
+        available = {path.name for path in fixtures.iterdir() if (path / "expected.json").is_file()}
+        names = options.fixtures or (["literals", "interp", "builtin-concat"] if bench else sorted(available))
+        missing = set(names) - available
+        if missing:
+            parser.error("unknown fixture(s): " + ", ".join(sorted(missing)))
+        if not bench:
+            command([go, "-test.run=^TestEval$"], cwd=package, env=go_env)
+        elif options.upstream:
+            print("Go-only upstream benchmark (Blood lacks its fixture imports and providers)", flush=True)
+            command([go, "-test.run=^$", "-test.bench=^BenchmarkEval$", f"-test.benchtime={options.repeats}x"],
+                    cwd=package, env=go_env)
+
+        blood = [prepare_blood(temp, options.blood_bin)] if any(name not in UNSUPPORTED for name in names) else None
+        passed = failed = skipped = 0
+        for name in names:
+            reason = UNSUPPORTED.get(name)
+            if reason:
+                print(f"SKIP {name}: Blood CLI cannot supply {reason}")
+                skipped += 1
+                continue
+            fixture = fixtures / name
+            source = (fixture / "env.yaml").read_bytes()
+            overrides = fixture / "overrides.json"
+            settings = json.loads(overrides.read_bytes()) if overrides.exists() else {}
+            go_args = [go, "--esc-reference", settings.get("rootEnvironment") or name, fixture]
+            try:
+                expected = invoke(go_args + [1], source, "Go")
+                actual = invoke(blood, source, "Blood")
+                if not equal(expected, actual):
+                    print(f"FAIL {name}: different projected output")
+                    print_diff(expected, actual)
+                    failed += 1
+                    continue
+                if bench:
+                    if expected["diagnostics"]:
+                        raise ValueError("fixture evaluates with diagnostics; choose a successful workload")
+                    go_time = timed(go_args, source, "Go", expected, options.repeats, options.samples)
+                    blood_time = timed(blood, source, "Blood", actual, options.repeats, options.samples)
+                    print(f"{name}: Go {go_time:,.0f} ns/op; Blood {blood_time:,.0f} ns/op; "
+                          f"Blood/Go {blood_time / go_time:.2f}x")
+                else:
+                    print(f"PASS {name}")
+                passed += 1
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"FAIL {name}: {exc}")
+                failed += 1
+        print(f"{passed} passed, {failed} failed, {skipped} skipped")
+        return int(bool(failed or (skipped and (bench or options.fixtures or options.strict))))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1]))
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"ESC harness: {exc}")
