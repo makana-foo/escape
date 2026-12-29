@@ -12,6 +12,49 @@ layer FixtureProviders: esc.Providers {
         move plaintext
     }
 
+    // The swap and echo rotators of the upstream eval_test.go.
+    fn rotator(name: str) -> esc.RotatorSchema fails { esc.ProviderError } {
+        let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+        match name {
+            "swap" => esc.RotatorSchema { inputs: std.json.Value.Bool(true), state: pair.clone(), outputs: move pair, rotate_only: Vec.new<str>() },
+            "echo" => {
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+                let state = std.json.Value.parse(r#"{"type":"object","properties":{"current":{"type":"string"},"previous":{"type":"string"}},"required":["current"]}"#) ?? std.json.Value.Bool(true)
+                let rotate_only = Vec.new<str>()
+                rotate_only.push("next")
+                esc.RotatorSchema { inputs: move input, state: state.clone(), outputs: move state, rotate_only: move rotate_only }
+            },
+            _ => fail esc.ProviderError { message: "unknown rotator ${std.json.encode(name)}" },
+        }
+    }
+
+    fn rotator_open(name: str, inputs: std.json.Value, state: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
+        if name == "echo" {
+            let next = inputs.get("next") ?? std.json.Value.Null
+            let current = state.get("current") ?? std.json.Value.Null
+            if !next.is_null() && next != current {
+                fail esc.ProviderError { message: "oh no! inputs were evaluated outside of rotation" }
+            }
+        }
+        let outputs = if state.is_null() { std.json.Value.parse("{}") ?? std.json.Value.Null } else { state.clone() }
+        esc.ProviderValue { value: move outputs }
+    }
+
+    fn rotate(name: str, inputs: std.json.Value, state: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
+        let next = std.json.object()
+        if name == "echo" {
+            let value = inputs.get("next") ?? {
+                fail esc.ProviderError { message: "oh no! rotateOnly inputs were not evaluated during rotation" }
+            }
+            next.push("current", value)
+            next.push("previous", state.get("current") ?? std.json.Value.Null)
+        } else {
+            next.push("a", state.get("b") ?? std.json.Value.Null)
+            next.push("b", state.get("a") ?? std.json.Value.Null)
+        }
+        esc.ProviderValue { value: std.json.ObjectBuilder.finish(move next) }
+    }
+
     fn schema(name: str) -> esc.ProviderSchema fails { esc.ProviderError } {
         let unrestricted = std.json.Value.Bool(true)
         match name {

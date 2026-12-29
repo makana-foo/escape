@@ -1,11 +1,19 @@
 namespace esc
 
+/// New rotator state, to be written back into the definition at `path`.
+@derive(std.Json)
+pub struct Patch {
+    path: str,
+    value: std.json.Value,
+}
+
 @derive(std.Json)
 pub struct Evaluation {
     values: std.json.Value,
     secrets: Vec<str>,
     unknowns: Vec<str>,
     diagnostics: Vec<str>,
+    @std.Json(omit_empty) patches: Vec<Patch>,
 }
 
 struct State {
@@ -25,6 +33,9 @@ struct State {
     environment: str,
     budget: u64,
     diagnostics: Vec<str>,
+    host: Host,
+    // Whether this is the environment being opened, not one it imports.
+    root_document: bool,
 }
 
 priv fn diagnostic_path(path: str) -> str {
@@ -225,7 +236,19 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
     let raw = false
     let v = std.json.Value.Null
     let fallback = s.base.get(first) ?? std.json.Value.Null
-    if s.special.get_view(first).is_some() {
+    let at = 1u64
+    if first == "environments" {
+        // `${environments.project.name…}` imports `project/name` where it is used.
+        if accessors.len() < 3 { return mark_unknown(mut s, path) }
+        let project = match accessors[1] { .Key(key) => key.clone(), .Index(_) => { return mark_unknown(mut s, path) } }
+        let environment = match accessors[2] { .Key(key) => key.clone(), .Index(_) => { return mark_unknown(mut s, path) } }
+        let ref = "$project/$environment"
+        let imported = import_environment(mut s, ref, path, depth) ?? { return mark_unknown(mut s, path) }
+        from = property_path(property_path(property_path("", first), project), environment)
+        prefix_metadata(mut s, imported, from)
+        v = imported.evaluation.values.clone()
+        at = 3
+    } else if s.special.get_view(first).is_some() {
         v = s.special.get(first) ?? std.json.Value.Null
     } else if s.definitions.get_view(first).is_some() {
         v = s.definitions.get(first) ?? std.json.Value.Null
@@ -236,7 +259,6 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
         return access_error(mut s, path, "unknown property ${std.json.encode(first)}${did_you_mean(first, s.definitions)}")
     }
     let inherited_secret = false
-    let at = 1u64
     while at < accessors.len() {
         if raw && (builtin_object(v) || (!v.is_object() && !v.is_array())) {
             v = memo(mut s, v, from, depth)
@@ -274,6 +296,56 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
         rebase_own(mut s, from, path)
     }
     v
+}
+
+priv fn prefixed(prefix: str, path: str) -> str {
+    if path.starts_with("[") { "$prefix$path" } else { "$prefix.$path" }
+}
+
+priv fn prefix_metadata(mut s: State, imported: DocumentResult, prefix: str) {
+    for path in imported.evaluation.secrets { s.secret.insert(prefixed(prefix, path)); }
+    for path in imported.evaluation.unknowns { s.unknown.insert(prefixed(prefix, path)); }
+}
+
+// Loads and evaluates an imported environment once, reporting failures at `location`.
+priv fn import_environment(mut s: State, ref: str, location: str, depth: u64) -> Option<DocumentResult> needs { Providers } {
+    if s.host.active.contains(ref) || depth >= 64 {
+        diagnose_at(mut s, location, "cyclic import of $ref")
+        return .None
+    }
+    if s.host.cache.lookup(ref) is .Some(cached) { return .Some(cached.clone()) }
+    let input = s.host.environments.get(ref) ?? {
+        diagnose_at(mut s, location, "environment ${std.json.encode(ref)} not found")
+        return .None
+    }
+    let parsed = if input.as_str() is .Some(source) {
+        let json = yaml_json(source) ?? {
+            diagnose_at(mut s, location, "invalid environment YAML")
+            return .None
+        }
+        std.json.Value.parse(json) ?? {
+            diagnose_at(mut s, location, "invalid environment YAML")
+            return .None
+        }
+    } else { input.clone() }
+    s.host.active.insert(ref.clone());
+    let parent_root = s.host.root.clone()
+    if parent_root == "<yaml>" || parent_root.is_empty() { s.host.root = ref.clone() }
+    let result = evaluate_document(mut s.host, parsed, ref, depth + 1)
+    s.host.root = move parent_root
+    s.host.active.remove(ref);
+    s.host.cache.insert(ref.clone(), result.clone())
+    for d in result.evaluation.diagnostics { s.diagnostics.push(d.clone()) }
+    .Some(move result)
+}
+
+// `location` is a value path, or already an `imports[i]` location.
+priv fn diagnose_at(mut s: State, location: str, message: str) {
+    if location.starts_with("imports[") {
+        s.diagnostics.push("$location: $message")
+    } else {
+        diagnose(mut s, location, message)
+    }
 }
 
 priv fn rebase_own(mut s: State, from: str, to: str) {
@@ -400,12 +472,138 @@ priv fn mark_unknown(mut s: State, path: str) -> std.json.Value {
     std.json.Value.Null
 }
 
+priv fn rotator_call(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
+    let call = property_path(path, name)
+    let short = name != "fn::rotate"
+    if !arg.is_object() {
+        let fields = if short { "'inputs' and 'state'" } else { "'provider', 'inputs' and 'state'" }
+        diagnose(mut s, call, "the argument to fn::rotate must be an object containing $fields")
+        return mark_unknown(mut s, path)
+    }
+    let provider = if short { name[12..name.len()].clone() } else {
+        let field = arg.get("provider") ?? {
+            diagnose(mut s, call, "missing provider name ('provider')")
+            return mark_unknown(mut s, path)
+        }
+        field.as_str() ?? {
+            diagnose(mut s, property_path(call, "provider"), "provider name must be a string literal")
+            return mark_unknown(mut s, path)
+        }
+    }
+    let expr = arg.get("inputs") ?? {
+        diagnose(mut s, call, "missing provider inputs ('inputs')")
+        return mark_unknown(mut s, path)
+    }
+    let state_expr = arg.get("state") ?? std.json.Value.Null
+    if !state_expr.is_null() && !state_expr.is_object() {
+        diagnose(mut s, property_path(call, "state"), "rotation state must be an object literal")
+    }
+    let schema = try { Providers.rotator(provider)? } catch {
+        ProviderError { message } => {
+            diagnose(mut s, path, message)
+            return mark_unknown(mut s, path)
+        },
+    }
+    let rotating = s.host.rotate && s.root_document
+    let target = diagnostic_path(path)
+    let selected = rotating && (s.host.rotate_paths.is_empty() || s.host.rotate_paths.contains(target))
+    // Rotation-only inputs are evaluated when rotating, and when checking the
+    // root so that its author must have access to what they reference.
+    let skip = !s.root_document || (!s.host.rotate && !s.checking)
+    let inputs_path = property_path(call, "inputs")
+    let inputs = if expr is .Object { keys, values } && !builtin_object(expr) {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if skip && schema.rotate_only.contains(keys[i]) { continue }
+            out.push(keys[i], memo(mut s, values[i], property_path(inputs_path, keys[i]), depth))
+        }
+        std.json.ObjectBuilder.finish(move out)
+    } else {
+        expression(mut s, expr, inputs_path, depth + 1)
+    }
+    let state_path = property_path(call, "state")
+    let state = expression(mut s, state_expr, state_path, depth + 1)
+    let secrets = Vec.new<str>()
+    let input_unknowns = Vec.new<str>()
+    collect_metadata(s, inputs, inputs_path, mut secrets, mut input_unknowns)
+    let state_unknowns = Vec.new<str>()
+    collect_metadata(s, state, state_path, mut secrets, mut state_unknowns)
+    let valid = true
+    if input_unknowns.is_empty() {
+        let required = schema.inputs.clone()
+        if skip && !schema.rotate_only.is_empty() {
+            required = without_required(required, schema.rotate_only)
+        }
+        let errors = schema_errors(inputs, required, diagnostic_path(inputs_path))
+        valid = errors.is_empty()
+        report(mut s, errors)
+    }
+    if state_unknowns.is_empty() {
+        let errors = schema_errors(state, nullable(schema.state), diagnostic_path(state_path))
+        if !errors.is_empty() { valid = false }
+        report(mut s, errors)
+    }
+    if !valid || !input_unknowns.is_empty() || !state_unknowns.is_empty() || s.checking {
+        return mark_unknown(mut s, path)
+    }
+    if selected {
+        let next = try { Providers.rotate(provider, inputs, state)? } catch {
+            ProviderError { message } => {
+                diagnose(mut s, path, "rotate: $message")
+                return mark_unknown(mut s, path)
+            },
+        }
+        state = next.value.clone()
+        s.host.patches.push(Patch { path: "${property_path(target, name)}.state", value: move next.value })
+    }
+    let output = try { Providers.rotator_open(provider, inputs, state)? } catch {
+        ProviderError { message } => {
+            diagnose(mut s, path, message)
+            return mark_unknown(mut s, path)
+        },
+    }
+    if output.secret { mark_secret(mut s, output.value, path) }
+    move output.value
+}
+
+priv fn without_required(schema: std.json.Value, skipped: Vec<str>) -> std.json.Value {
+    let required = schema.get("required") ?? { return schema.clone() }
+    let kept = Vec.new<std.json.Value>()
+    for i in 0..required.len() {
+        let name = required.at(i) ?? std.json.Value.Null
+        if !skipped.contains(name.as_str() ?? "") { kept.push(move name) }
+    }
+    let out = std.json.object()
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "required" { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push("required", std.json.Value.List(move kept.items))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn nullable(schema: std.json.Value) -> std.json.Value {
+    let none = std.json.object()
+    none.push("type", std.json.Value.Str("null"))
+    let branches = Vec.new<std.json.Value>()
+    branches.push(schema.clone())
+    branches.push(std.json.ObjectBuilder.finish(move none))
+    let out = std.json.object()
+    out.push("oneOf", std.json.Value.List(move branches.items))
+    std.json.ObjectBuilder.finish(move out)
+}
+
 priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
     let call_path = property_path(path, name)
     let provider = ""
     let expr = std.json.Value.Null
     let inputs_path = call_path.clone()
     if name == "fn::open" {
+        if !arg.is_object() {
+            diagnose(mut s, call_path, "the argument to fn::open must be an object containing 'provider' and 'inputs'")
+            return mark_unknown(mut s, path)
+        }
         let field = arg.get("provider") ?? {
             diagnose(mut s, call_path, "missing provider name ('provider')")
             return mark_unknown(mut s, path)
@@ -473,6 +671,7 @@ priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, d
 
 priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
     if name == "fn::open" || name.starts_with("fn::open::") { return open_provider(mut s, name, arg, path, depth) }
+    if name == "fn::rotate" || name.starts_with("fn::rotate::") { return rotator_call(mut s, name, arg, path, depth) }
     if name == "fn::validate" {
         let call_path = property_path(path, name)
         let value_expr = arg.get("value") ?? {
@@ -717,6 +916,18 @@ struct Host {
     cache: Map<str, DocumentResult>,
     checking: bool,
     show_secrets: bool,
+    rotate: bool,
+    rotate_paths: Set<str>,
+    patches: Vec<Patch>,
+}
+
+// Stands in for the host while a document's state owns it.
+priv fn detached_host() -> Host {
+    Host {
+        environments: std.json.Value.Null, context: std.json.Value.Null, root: "",
+        active: Set.new<str>(), cache: Map.new<str, DocumentResult>(), checking: false,
+        show_secrets: false, rotate: false, rotate_paths: Set.new<str>(), patches: Vec.new<Patch>(),
+    }
 }
 
 priv fn named_environment(name: str) -> std.json.Value {
@@ -733,7 +944,8 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
         unknown: Set.new<str>(), final_paths: Set.new<str>(), own: Map.new<str, std.json.Value>(),
         checking: host.checking,
         show_secrets: host.show_secrets, environment: name.clone(), budget: 32 * 1024 * 1024,
-        diagnostics: Vec.new<str>(),
+        diagnostics: Vec.new<str>(), root_document: depth == 0,
+        host: std.mem.replace(mut host, detached_host()),
     }
     if !doc.is_object() { state.diagnostics.push("expected environment object") }
     let namespaces = std.json.object()
@@ -754,60 +966,22 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
                 state.diagnostics.push("imports[$i]: import must be a string or an object")
                 continue
             }
-            if host.active.contains(ref) || depth >= 64 {
-                state.diagnostics.push("imports[$i]: cyclic import of $ref")
-                continue
-            }
-            let imported = if host.cache.lookup(ref) is .Some(cached) {
-                cached.clone()
-            } else {
-                let input = host.environments.get(ref) ?? {
-                    state.diagnostics.push("imports[$i]: environment ${std.json.encode(ref)} not found")
-                    continue
-                }
-                let parsed = if input.as_str() is .Some(source) {
-                    let json = yaml_json(source) ?? {
-                        state.diagnostics.push("imports[$i]: invalid environment YAML")
-                        continue
-                    }
-                    std.json.Value.parse(json) ?? {
-                        state.diagnostics.push("imports[$i]: invalid environment YAML")
-                        continue
-                    }
-                } else { input.clone() }
-                host.active.insert(ref.clone());
-                let parent_root = host.root.clone()
-                if parent_root == "<yaml>" || parent_root.is_empty() { host.root = ref.clone() }
-                let result = evaluate_document(mut host, parsed, ref, depth + 1)
-                host.root = move parent_root
-                host.active.remove(ref);
-                host.cache.insert(ref.clone(), result.clone())
-                for d in result.evaluation.diagnostics { state.diagnostics.push(d.clone()) }
-                result
-            }
+            let imported = import_environment(mut state, ref, "imports[$i]", depth) ?? { continue }
             imports.push(ref, imported.evaluation.values)
-            let prefix = property_path("imports", ref)
-            for child in imported.final_paths {
-                if do_merge { state.final_paths.insert(child.clone()); }
+            prefix_metadata(mut state, imported, property_path("imports", ref))
+            if do_merge {
+                for path in imported.final_paths { state.final_paths.insert(path.clone()); }
+                for path in imported.evaluation.secrets { state.secret.insert(path.clone()); }
+                for path in imported.evaluation.unknowns { state.unknown.insert(path.clone()); }
+                state.base = merge(state.base, imported.evaluation.values)
             }
-            for child in imported.evaluation.secrets {
-                let full = if child.starts_with("[") { "$prefix$child" } else { "$prefix.$child" }
-                state.secret.insert(move full);
-                if do_merge { state.secret.insert(child.clone()); }
-            }
-            for child in imported.evaluation.unknowns {
-                let full = if child.starts_with("[") { "$prefix$child" } else { "$prefix.$child" }
-                state.unknown.insert(move full);
-                if do_merge { state.unknown.insert(child.clone()); }
-            }
-            if do_merge { state.base = merge(state.base, imported.evaluation.values) }
         }
     } else if !entries.is_null() { state.diagnostics.push("imports: expected a list") }
     namespaces.push("imports", std.json.ObjectBuilder.finish(move imports))
     let context = std.json.object()
-    context.push("rootEnvironment", named_environment(host.root))
+    context.push("rootEnvironment", named_environment(state.host.root))
     context.push("currentEnvironment", named_environment(name))
-    namespaces.push("context", merge(host.context, std.json.ObjectBuilder.finish(move context)))
+    namespaces.push("context", merge(state.host.context, std.json.ObjectBuilder.finish(move context)))
     state.special = std.json.ObjectBuilder.finish(move namespaces)
     let values = std.json.object()
     if definitions is .Object { keys, values: items } {
@@ -837,7 +1011,11 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
     unknowns.sort()
     let final_paths = Vec.new<str>()
     for path in state.final_paths.items_view() { final_paths.push(path.clone()) }
-    let evaluation = Evaluation { values: move merged, secrets: move secrets, unknowns: move unknowns, diagnostics: std.mem.take(mut state.diagnostics) }
+    host = std.mem.replace(mut state.host, detached_host())
+    let evaluation = Evaluation {
+        values: move merged, secrets: move secrets, unknowns: move unknowns,
+        diagnostics: std.mem.take(mut state.diagnostics), patches: Vec.new<Patch>(),
+    }
     DocumentResult { evaluation: move evaluation, final_paths: move final_paths }
 }
 
@@ -859,10 +1037,12 @@ priv fn collect_metadata(state: State, value: std.json.Value, path: str, mut sec
     }
 }
 
-@derive(Copy)
 pub struct EvalMode {
     checking: bool = false,
     show_secrets: bool = false,
+    rotate: bool = false,
+    // Property paths of the rotators to rotate; all of them when empty.
+    rotate_paths: Vec<str> = [],
 }
 
 pub fn evaluate_with_host(document: str, name: str, environments: std.json.Value, context: std.json.Value, options: EvalMode) -> Evaluation needs { Providers } fails { std.json.Bad } {
@@ -870,18 +1050,30 @@ pub fn evaluate_with_host(document: str, name: str, environments: std.json.Value
     let host = Host {
         environments: environments.clone(), context: context.clone(), root: name.clone(),
         active: Set.new<str>(), cache: Map.new<str, DocumentResult>(),
-        checking: options.checking, show_secrets: options.show_secrets,
+        checking: options.checking, show_secrets: options.show_secrets, rotate: options.rotate,
+        rotate_paths: Set.new<str>(), patches: Vec.new<Patch>(),
+    }
+    for requested in options.rotate_paths {
+        let parsed = parse_access("$requested}", 0)
+        let canonical = ""
+        for part in parsed.accessors { canonical = extend_path(canonical, part) }
+        host.rotate_paths.insert(diagnostic_path(canonical));
     }
     host.active.insert(name.clone());
     let result = evaluate_document(mut host, doc, name, 0)
-    move result.evaluation
+    let evaluation = result.evaluation.clone()
+    evaluation.patches = std.mem.take(mut host.patches)
+    move evaluation
 }
 
 /// The result for a definition that could not be read.
 pub fn syntax_failure(source: str, at: u64) -> Evaluation {
     let diagnostics = Vec.new<str>()
     diagnostics.push(yaml_error(source, at))
-    Evaluation { values: empty_object(), secrets: Vec.new<str>(), unknowns: Vec.new<str>(), diagnostics: move diagnostics }
+    Evaluation {
+        values: empty_object(), secrets: Vec.new<str>(), unknowns: Vec.new<str>(),
+        diagnostics: move diagnostics, patches: Vec.new<Patch>(),
+    }
 }
 
 pub fn evaluate_json(document: str) -> Evaluation needs { Providers } fails { std.json.Bad } {

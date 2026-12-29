@@ -15,13 +15,20 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/esc/syntax"
+	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 )
 
 type referenceResult struct {
 	Values      map[string]any `json:"values"`
 	Secrets     []string       `json:"secrets"`
 	Unknowns    []string       `json:"unknowns"`
-	Diagnostics []string       `json:"diagnostics"`
+	Diagnostics []string         `json:"diagnostics"`
+	Patches     []referencePatch `json:"patches,omitempty"`
+}
+
+type referencePatch struct {
+	Path  string `json:"path"`
+	Value any    `json:"value"`
 }
 
 var referenceIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z_0-9]*$`)
@@ -87,6 +94,21 @@ func runReference(name, root string, repeats int) error {
 	environments := &testEnvironments{root: root}
 	var env *esc.Environment
 	var loadDiags, evalDiags syntax.Diagnostics
+	var rotation RotationResult
+	var rotatePaths []resource.PropertyPath
+	var requested []string
+	if raw := os.Getenv("ESC_ROTATE_PATHS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+			return err
+		}
+	}
+	for _, text := range requested {
+		path, err := resource.ParsePropertyPath(text)
+		if err != nil {
+			return err
+		}
+		rotatePaths = append(rotatePaths, path)
+	}
 	for range repeats {
 		execContext, err := esc.NewExecContext(map[string]esc.Value{
 			"pulumi": esc.NewValue(map[string]esc.Value{
@@ -102,7 +124,9 @@ func runReference(name, root string, repeats int) error {
 		}
 		loadDiags = diags
 		if decl != nil {
-			if os.Getenv("ESC_CHECK") == "1" {
+			if os.Getenv("ESC_ROTATE") == "1" {
+				env, rotation, evalDiags = RotateEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, rotatePaths, EvalOptions{})
+			} else if os.Getenv("ESC_CHECK") == "1" {
 				showSecrets := os.Getenv("ESC_SHOW_SECRETS") == "1"
 				env, evalDiags = CheckEnvironment(ctx, name, decl, rot128{}, providers, environments, execContext, showSecrets, EvalOptions{})
 			} else {
@@ -114,6 +138,10 @@ func runReference(name, root string, repeats int) error {
 	out := referenceResult{Values: map[string]any{}, Secrets: []string{}, Unknowns: []string{}, Diagnostics: []string{}}
 	if env != nil {
 		out.Values = out.projectObject("", env.Properties)
+	}
+	for _, patch := range rotation.Patches() {
+		var ignored referenceResult
+		out.Patches = append(out.Patches, referencePatch{Path: patch.DocPath, Value: ignored.project("", patch.Replacement)})
 	}
 	out.addDiagnostics(loadDiags)
 	out.addDiagnostics(evalDiags)

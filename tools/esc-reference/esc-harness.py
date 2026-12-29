@@ -20,14 +20,11 @@ SUM = "h1:dMhvJz+ClwXqf//NOfGxpV8TJwdm1DDPQD6CiQkhxuQ="
 PACKAGE = Path("go/common/esc/eval")
 # Each of these requires setup outside the stdin-only Blood protocol. Syntax
 # errors that mention a provider, import, or ciphertext need no such setup.
-SETUP = {
-    "inline environment references": {
-        "inline-reference", "inline-reference-cycle", "inline-reference-rotateOnly",
-    },
-    "fixture rotators and rotation requests": {"rotate", "rotate-state", "rotate-paths"},
-}
+SETUP = {}
 UNSUPPORTED = {fixture: reason for reason, fixtures in SETUP.items() for fixture in fixtures}
 FIELDS = {"values", "secrets", "unknowns", "diagnostics"}
+# Present only when a rotation produced new state.
+OPTIONAL_FIELDS = {"patches"}
 
 
 def command(args, **kwargs):
@@ -81,8 +78,10 @@ def decode_envelope(data):
 
     result = json.loads(data, parse_int=Decimal, parse_float=Decimal,
                         parse_constant=reject_constant, object_pairs_hook=unique_keys)
-    if not isinstance(result, dict) or result.keys() != FIELDS or not isinstance(result["values"], dict):
+    if (not isinstance(result, dict) or result.keys() - OPTIONAL_FIELDS != FIELDS
+            or not isinstance(result["values"], dict)):
         raise ValueError("expected JSON envelope with values object and secrets, unknowns, diagnostics arrays")
+    result.get("patches", []).sort(key=lambda patch: patch["path"])
     for field in FIELDS - {"values"}:
         values = result[field]
         if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
@@ -161,6 +160,7 @@ def main(mode):
     else:
         parser.add_argument("--strict", action="store_true", help="treat unsupported fixture setup as a failure")
         parser.add_argument("--check", action="store_true", help="compare symbolic check instead of opening environments")
+        parser.add_argument("--rotate", action="store_true", help="compare rotation for the fixtures that request it")
     options = parser.parse_args(sys.argv[2:])
 
     with tempfile.TemporaryDirectory(prefix=f"esc-{mode}-") as directory:
@@ -197,6 +197,8 @@ def main(mode):
                 **go_env,
                 "ESC_CHECK": "1" if not bench and options.check else "0",
                 "ESC_SHOW_SECRETS": "1" if settings.get("showSecrets") else "0",
+                "ESC_ROTATE": "1" if not bench and options.rotate and settings.get("rotate") else "0",
+                "ESC_ROTATE_PATHS": json.dumps(settings.get("rotatePaths") or []),
             }
             blood_env = {
                 **projected_env,

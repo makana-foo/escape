@@ -6,14 +6,17 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     let name = std.sys.Env.var("ESC_NAME") ?? ""
     let environments = std.json.Value.parse(std.sys.Env.var("ESC_ENVIRONMENTS") ?? "{}")?
     let context = std.json.Value.parse(std.sys.Env.var("ESC_CONTEXT") ?? "{}")?
-    let options = esc.EvalMode {
-        checking: (std.sys.Env.var("ESC_CHECK") ?? "") == "1",
-        show_secrets: (std.sys.Env.var("ESC_SHOW_SECRETS") ?? "") == "1",
-    }
+    let rotate_paths: Vec<str> = std.json.decode(std.sys.Env.var("ESC_ROTATE_PATHS") ?? "[]")?
     let result = ""
     for i in 0..repetitions {
         let evaluation = try {
             let parsed = esc.yaml_json(source)?
+            let options = esc.EvalMode {
+                checking: (std.sys.Env.var("ESC_CHECK") ?? "") == "1",
+                show_secrets: (std.sys.Env.var("ESC_SHOW_SECRETS") ?? "") == "1",
+                rotate: (std.sys.Env.var("ESC_ROTATE") ?? "") == "1",
+                rotate_paths: rotate_paths.clone(),
+            }
             esc.evaluate_with_host(parsed, name, environments, context, options)?
         } catch {
             std.Malformed { at } => esc.syntax_failure(source, at),
