@@ -1,0 +1,269 @@
+namespace esc
+
+// Property access parsing and value formatting, mirroring ast/property.go,
+// internal/spell and value.toString in the pinned SDK.
+
+pub enum Accessor { Key(str), Index(i64) }
+
+pub struct ParsedAccess {
+    accessors: Vec<Accessor>,
+    end: u64,
+    errors: Vec<str>,
+}
+
+priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+priv fn ends_name(c: u8) -> bool { c == 46 || c == 91 || c == 125 || is_space(c) }
+
+/// Parses the body of `${`, starting just after the brace.
+pub fn parse_access(text: str, start: u64) -> ParsedAccess {
+    let out = ParsedAccess { accessors: Vec.new<Accessor>(), end: start, errors: Vec.new<str>() }
+    let at = start
+    while true {
+        if at == text.len() {
+            out.errors.push("missing closing brace '}' in interpolation")
+            break
+        }
+        let c = text.byte(at)
+        if c == 125 {
+            at = at + 1
+            break
+        }
+        if c == 91 {
+            parse_subscript(text, mut at, mut out)
+            continue
+        }
+        if is_space(c) {
+            out.errors.push("missing closing brace '}' in interpolation")
+            break
+        }
+        if c == 46 { at = at + 1 }
+        let first = at
+        while at < text.len() && !ends_name(text.byte(at)) { at = at + 1 }
+        if at == first { out.errors.push("property name must not be empty") }
+        out.accessors.push(Accessor.Key(text[first..at].clone()))
+    }
+    if out.accessors.is_empty() { out.accessors.push(Accessor.Key("")) }
+    out.end = at
+    out
+}
+
+priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
+    at = at + 1
+    if at == text.len() {
+        out.errors.push("subscript is missing closing bracket ']'")
+        out.accessors.push(Accessor.Key(""))
+        return
+    }
+    let parsed = Accessor.Key("")
+    if text.byte(at) == 34 {
+        at = at + 1
+        let key = std.bytes.Bytes.new()
+        while true {
+            if at == text.len() {
+                out.errors.push("key subscript is missing closing quote '\"'")
+                break
+            }
+            let c = text.byte(at)
+            at = at + 1
+            if c == 34 {
+                if key.is_empty() { out.errors.push("key subscript must not be empty") }
+                break
+            }
+            if c == 92 && at < text.len() && text.byte(at) == 34 {
+                key.push_byte(34)
+                at = at + 1
+            } else {
+                key.push_byte(c)
+            }
+        }
+        // Only whole ASCII delimiters were removed, so the bytes stay UTF-8.
+        parsed = Accessor.Key(key.to_str() ?? "")
+    } else {
+        let first = at
+        while at < text.len() && text.byte(at) != 93 && !ends_name(text.byte(at)) { at = at + 1 }
+        let digits = text[first..at].clone()
+        let numeric = true
+        let index = std.num.parse_i64(digits) ?? { numeric = false; 0i64 }
+        if numeric {
+            if out.accessors.is_empty() {
+                out.errors.push("the first accessor must be a property name or key subscript, not a numeric subscript")
+            }
+            parsed = Accessor.Index(index)
+        } else {
+            out.errors.push("numeric subscript must be a positive base-10 integer")
+            parsed = Accessor.Key(move digits)
+        }
+    }
+    if at < text.len() && text.byte(at) == 93 {
+        at = at + 1
+    } else {
+        out.errors.push("subscript is missing closing bracket ']'")
+    }
+    out.accessors.push(move parsed)
+}
+
+priv fn fold(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 95 { continue }
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out
+}
+
+priv fn edit_distance(a: Vec<u8>, b: Vec<u8>) -> u64 {
+    let row = Vec.with_capacity<u64>(b.len() + 1)
+    for j in 0..=b.len() { row.push(j) }
+    for i in 1..=a.len() {
+        let previous = row[0]
+        row[0] = i
+        for j in 1..=b.len() {
+            let substitute = previous + (if a[i - 1] == b[j - 1] { 0u64 } else { 1u64 })
+            previous = row[j]
+            row[j] = std.num.min(substitute, std.num.min(row[j - 1] + 1, previous + 1))
+        }
+    }
+    row[b.len()]
+}
+
+/// The `; did you mean "x"?` suffix for an unknown property, or nothing.
+pub fn did_you_mean(wanted: str, candidates: std.json.Value) -> str {
+    let target = fold(wanted)
+    let best = ""
+    let distance = (target.len() + 1) / 2
+    if candidates is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let candidate = fold(keys[i])
+            let d = edit_distance(target, candidate)
+            if d < distance {
+                distance = d
+                best = keys[i].clone()
+            }
+        }
+    }
+    if best.is_empty() { return "" }
+    "; did you mean ${std.json.encode(best)}?"
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { 48 + n } else { 87 + n } }
+
+// Go's strconv.Quote for the characters ESC values hold in practice.
+priv fn go_quote(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        match c {
+            34 | 92 => { out.push_byte(92); out.push_byte(c) },
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            _ => {
+                if c < 32 || c == 127 {
+                    out.push_str("\\x")
+                    out.push_byte(hex_digit(c / 16))
+                    out.push_byte(hex_digit(c % 16))
+                } else { out.push_byte(c) }
+            },
+        }
+    }
+    out.push_byte(34)
+}
+
+/// ESC string conversion, used by interpolation and `fn::toString`.
+pub fn value_string(value: std.json.Value) -> str {
+    match value {
+        .Str(text) => text.clone(),
+        .Null => "",
+        .List(items) => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(44) }
+                go_quote(mut out, value_string(items[i]))
+            }
+            out.to_str() ?? ""
+        },
+        .Object { keys, values } => {
+            let out = std.bytes.Bytes.new()
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            for i in 0..order.len() {
+                if i != 0 { out.push_byte(44) }
+                go_quote(mut out, keys[order[i]])
+                out.push_byte(61)
+                go_quote(mut out, value_string(values[order[i]]))
+            }
+            out.to_str() ?? ""
+        },
+        _ => value.encode(),
+    }
+}
+
+// encoding/json escapes HTML characters and the JS line separators in strings.
+priv fn go_json_string(mut out: std.bytes.Bytes, text: str) {
+    let plain = std.json.encode(text)
+    if !plain.contains("<") && !plain.contains(">") && !plain.contains("&")
+        && !plain.contains("\u{2028}") && !plain.contains("\u{2029}") {
+        out.push_str(plain)
+        return
+    }
+    let less = plain.replace("<", "\\u003c")
+    let greater = less.replace(">", "\\u003e")
+    let amp = greater.replace("&", "\\u0026")
+    let line = amp.replace("\u{2028}", "\\u2028")
+    out.push_str(line.replace("\u{2029}", "\\u2029"))
+}
+
+priv fn write_json(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Str(text) => go_json_string(mut out, text),
+        .List(items) => {
+            out.push_byte(91)
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(44) }
+                write_json(mut out, items[i])
+            }
+            out.push_byte(93)
+        },
+        .Object { keys, values } => {
+            out.push_byte(123)
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            for i in 0..order.len() {
+                if i != 0 { out.push_byte(44) }
+                go_json_string(mut out, keys[order[i]])
+                out.push_byte(58)
+                write_json(mut out, values[order[i]])
+            }
+            out.push_byte(125)
+        },
+        _ => out.push_str(value.encode()),
+    }
+}
+
+/// `encoding/json`'s output for an ESC value, used by `fn::toJSON`.
+pub fn canonical_json(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, value)
+    out.to_str() ?? ""
+}
+
+test "access parsing reports the upstream errors and recovers" {
+    let parsed = parse_access("open[\"foo}", 0)
+    assert parsed.accessors.len() == 2
+    assert parsed.errors.len() == 3
+    assert parsed.end == 10
+}
+
+test "string conversion quotes nested values with sorted keys" {
+    let value = std.json.Value.parse(r#"{"b":[1,"x"],"a":null}"#)?
+    assert value_string(value) == r#""a"="","b"="\"1\",\"x\"""#
+    assert canonical_json(value) == r#"{"a":null,"b":[1,"x"]}"#
+}

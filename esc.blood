@@ -166,50 +166,98 @@ priv fn builtin_object(expr: std.json.Value) -> bool {
     false
 }
 
-priv fn reference(mut s: State, name: str, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    if name.is_empty() { return problem(mut s, path, "unknown property \"\"") }
-    let at = 0u64
-    let first = accessor(name, mut at) ?? { return problem(mut s, path, "invalid property access $name") }
-    let from = match first {
-        .Key(key) => property_path("", key),
-        _ => { return problem(mut s, path, "expected property name") },
+priv fn access_error(mut s: State, path: str, message: str) -> std.json.Value {
+    diagnose(mut s, path, message)
+    mark_unknown(mut s, path)
+}
+
+// The value selected by one accessor, or the upstream diagnostic for why there is none.
+priv fn step(receiver: std.json.Value, part: Accessor) -> Result<std.json.Value, str> {
+    match receiver {
+        .List(items) => {
+            match part {
+                .Key(_) => .Err("cannot access an array element using a property name"),
+                .Index(index) => {
+                    if index < 0 { return .Err("array indices must not be negative") }
+                    let at = index.to_u64()
+                    if at >= items.len() {
+                        return .Err("array index $index out-of-bounds for array of length ${items.len()}")
+                    }
+                    .Ok(items[at].clone())
+                },
+            }
+        },
+        .Object { .. } => {
+            match part {
+                .Index(_) => .Err("cannot access an object property using an integer index"),
+                .Key(key) => {
+                    let next = receiver.get(key) ?? {
+                        return .Err("unknown property ${std.json.encode(key)}${did_you_mean(key, receiver)}")
+                    }
+                    .Ok(move next)
+                },
+            }
+        },
+        _ => .Err("receiver must be an array or an object"),
     }
-    let special = child(s.special, first)
-    let raw = special.is_none()
-    let fallback = child(s.base, first)
-    let v = if special is .Some(value) {
-        value.clone()
-    } else if child(s.definitions, first) is .Some(local) {
-        local
-    } else if fallback is .Some(base) {
-        raw = false
-        base.clone()
-    } else { return problem(mut s, path, "unknown property $name") }
+}
+
+priv fn extend_path(parent: str, part: Accessor) -> str {
+    match part {
+        .Key(key) => property_path(parent, key),
+        .Index(index) => "$parent[$index]",
+    }
+}
+
+priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64) -> std.json.Value needs { Providers } {
+    let first = match accessors[0] {
+        .Key(key) => key.clone(),
+        .Index(_) => { return access_error(mut s, path, "cannot access an object property using an integer index") },
+    }
+    let from = property_path("", first)
+    // `raw` walks the definition so that siblings are not evaluated eagerly.
+    let raw = false
+    let v = std.json.Value.Null
+    let fallback = s.base.get(first) ?? std.json.Value.Null
+    if s.special.get_view(first).is_some() {
+        v = s.special.get(first) ?? std.json.Value.Null
+    } else if s.definitions.get_view(first).is_some() {
+        v = s.definitions.get(first) ?? std.json.Value.Null
+        raw = true
+    } else if s.base.get_view(first).is_some() {
+        v = fallback.clone()
+    } else {
+        return access_error(mut s, path, "unknown property ${std.json.encode(first)}${did_you_mean(first, s.definitions)}")
+    }
     let inherited_secret = false
-    while at < name.len() {
+    let at = 1u64
+    while at < accessors.len() {
         if raw && (builtin_object(v) || (!v.is_object() && !v.is_array())) {
             v = memo(mut s, v, from, depth)
             raw = false
         }
         if !raw {
-            if s.unknown.contains(from) {
-                s.unknown.insert(path.clone());
-                return std.json.Value.Null
-            }
+            if s.unknown.contains(from) { return mark_unknown(mut s, path) }
             inherited_secret = inherited_secret || s.secret.contains(from)
         }
-        let part = accessor(name, mut at) ?? { return problem(mut s, path, "invalid property access $name") }
-        from = match part {
-            .Key(key) => property_path(from, key),
-            .Index(index) => "$from[$index]",
+        let next = match step(v, accessors[at]) {
+            .Ok(found) => {
+                fallback = step(fallback, accessors[at]).ok() ?? std.json.Value.Null
+                found.clone()
+            },
+            .Err(message) => {
+                if !raw || !fallback.is_object() { return access_error(mut s, path, message) }
+                // JSON merge patch: a property the definition lacks comes from the imports.
+                raw = false
+                match step(fallback, accessors[at]) {
+                    .Ok(found) => found.clone(),
+                    .Err(missing) => { return access_error(mut s, path, missing) },
+                }
+            },
         }
-        fallback = if fallback is .Some(base) { child(base, part) } else { .None }
-        v = if child(v, part) is .Some(next) {
-            next
-        } else if raw && fallback is .Some(base) {
-            raw = false
-            base.clone()
-        } else { return problem(mut s, path, "unknown property $name") }
+        from = extend_path(from, accessors[at])
+        v = move next
+        at = at + 1
     }
     if raw { v = memo(mut s, v, from, depth) }
     if inherited_secret { s.secret.insert(path.clone()); }
@@ -263,11 +311,6 @@ priv fn type_name(value: std.json.Value) -> str {
     }
 }
 
-priv fn rendered(v: std.json.Value) -> str {
-    if v.as_str() is .Some(text) { return text }
-    v.encode()
-}
-
 priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.Value needs { Providers } {
     let at = 0u64
     let literal = 0u64
@@ -289,18 +332,28 @@ priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.
             at = at + 1
             continue
         }
-        let end = text.find_from("}", at + 2) ?? { return problem(mut s, path, "unterminated interpolation") }
-        let name = text[at + 2..end].clone()
-        let v = reference(mut s, name, path, depth)
-        if at == 0 && end + 1 == text.len() { return v }
+        let parsed = parse_access(text, at + 2)
+        for message in parsed.errors { diagnose(mut s, path, message) }
+        let v = reference(mut s, parsed.accessors, path, depth)
+        if at == 0 && parsed.end == text.len() { return v }
+        let secrets = Vec.new<str>()
+        let unknowns = Vec.new<str>()
+        collect_metadata(s, v, path, mut secrets, mut unknowns)
+        if !secrets.is_empty() { s.secret.insert(path.clone()); }
+        if !unknowns.is_empty() { s.unknown.insert(path.clone()); }
         out.push(text[literal..at])
-        out.push(rendered(v))
-        at = end + 1
+        out.push(value_string(v))
+        at = parsed.end
         literal = at
     }
     if s.unknown.contains(path) { return std.json.Value.Null }
     out.push(text[literal..text.len()])
     std.json.Value.Str(move out)
+}
+
+priv fn expected_type(mut s: State, path: str, call: str, expected: str, got: std.json.Value) -> std.json.Value {
+    diagnose(mut s, call, "expected $expected, got ${type_name(got)}")
+    mark_unknown(mut s, path)
 }
 
 priv fn mark_unknown(mut s: State, path: str) -> std.json.Value {
@@ -345,11 +398,11 @@ priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, d
     let secret_paths = Vec.new<str>()
     let unknowns = Vec.new<str>()
     collect_metadata(s, inputs, inputs_path, mut secret_paths, mut unknowns)
+    if !unknowns.is_empty() { return mark_unknown(mut s, path) }
     if !inputs.is_object() {
         diagnose(mut s, inputs_path, "provider inputs must be an object")
         return mark_unknown(mut s, path)
     }
-    if !unknowns.is_empty() { return mark_unknown(mut s, path) }
     let errors = schema_errors(inputs, schema.inputs, diagnostic_path(inputs_path))
     if !errors.is_empty() {
         for error in move errors { s.diagnostics.push(move error) }
@@ -397,15 +450,21 @@ priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: 
         for err in schema_errors(value, schema, location) { s.diagnostics.push(err.clone()) }
         return value
     }
-    let v = expression(mut s, arg, path, depth + 1)
-    if s.unknown.contains(path) { return std.json.Value.Null }
-    if name == "fn::join" || name == "fn::toJSON" || name == "fn::toYAML" || name == "fn::toString" {
-        let secrets = Vec.new<str>()
-        let unknowns = Vec.new<str>()
-        collect_metadata(s, v, path, mut secrets, mut unknowns)
-        if !secrets.is_empty() { s.secret.insert(path.clone()); }
-        if !unknowns.is_empty() { return mark_unknown(mut s, path) }
+    // Arguments are evaluated at the call's own path, as upstream reports them.
+    let call = property_path(path, name)
+    let v = expression(mut s, arg, call, depth + 1)
+    if name == "fn::final" {
+        rebase_metadata(mut s.secret, call, path)
+        rebase_metadata(mut s.unknown, call, path)
+        rebase_metadata(mut s.final_paths, call, path)
+        s.final_paths.insert(path.clone());
+        return v
     }
+    let secrets = Vec.new<str>()
+    let unknowns = Vec.new<str>()
+    collect_metadata(s, v, call, mut secrets, mut unknowns)
+    if !secrets.is_empty() { s.secret.insert(path.clone()); }
+    if !unknowns.is_empty() { return mark_unknown(mut s, path) }
     match name {
         "fn::secret" => {
             s.secret.insert(path.clone());
@@ -429,55 +488,61 @@ priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: 
             }
             v
         },
-        "fn::final" => {
-            s.final_paths.insert(path.clone());
-            v
-        },
-        "fn::toJSON" => std.json.Value.Str(v.encode()),
+        "fn::toJSON" => std.json.Value.Str(canonical_json(v)),
         "fn::toYAML" => std.json.Value.Str(encode_yaml(v)),
-        "fn::toString" => std.json.Value.Str(rendered(v)),
+        "fn::toString" => std.json.Value.Str(value_string(v)),
         "fn::toBase64" => {
-            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
             std.json.Value.Str(encode_base64(text))
         },
         "fn::fromBase64" => {
-            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
             let decoded = decode_base64(text) ?? { return problem(mut s, path, "invalid base64 string") }
             std.json.Value.Str(move decoded)
         },
         "fn::fromJSON" => {
-            let text = v.as_str() ?? { return problem(mut s, path, "expected string") }
+            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
             let decoded = std.json.Value.parse(text) ?? { return problem(mut s, path, "invalid JSON") }
             if s.secret.contains(path) { mark_secret(mut s, decoded, path) }
             decoded
         },
         "fn::join" => {
             if !v.is_array() || v.len() != 2 {
-                let at = property_path(path, name)
-                problem(mut s, at, "the argument to fn::join must be a two-valued list");
-                s.unknown.remove(at);
-                s.unknown.insert(path.clone());
-                return std.json.Value.Null
+                diagnose(mut s, call, "the argument to fn::join must be a two-valued list")
+                return mark_unknown(mut s, path)
             }
-            let delim_value = v.at(0) ?? { return problem(mut s, path, "expected delimiter and values") }
-            let delim = delim_value.as_str() ?? { return problem(mut s, path, "expected delimiter string") }
-            let values = v.at(1) ?? { return problem(mut s, path, "expected array") }
-            if !values.is_array() { return problem(mut s, path, "expected array") }
+            let delim = v.at(0) ?? std.json.Value.Null
+            let values = v.at(1) ?? std.json.Value.Null
+            let valid = delim.is_str()
+            if !valid { diagnose(mut s, "$call[0]", "expected string, got ${type_name(delim)}") }
             let chunks = Vec.new<str>()
-            for i in 0..values.len() {
-                let item = values.at(i) ?? { return problem(mut s, path, "expected array element") }
-                let text = item.as_str() ?? { return problem(mut s, path, "expected string") }
-                chunks.push(move text)
+            if !values.is_array() {
+                diagnose(mut s, "$call[1]", "expected array, got ${type_name(values)}")
+                valid = false
+            } else {
+                // A literal list blames the element; a computed one blames the whole argument.
+                let spec = arg.at(1) ?? std.json.Value.Null
+                for i in 0..values.len() {
+                    let item = values.at(i) ?? std.json.Value.Null
+                    if item.as_str() is .Some(text) {
+                        chunks.push(text.clone())
+                    } else {
+                        valid = false
+                        if spec.is_array() {
+                            diagnose(mut s, "$call[1][$i]", "expected string, got ${type_name(item)}")
+                        } else {
+                            diagnose(mut s, "$call[1]", "[$i]: expected string, got ${type_name(item)}")
+                        }
+                    }
+                }
             }
-            std.json.Value.Str(std.text.join(chunks, delim))
+            if !valid { return mark_unknown(mut s, path) }
+            std.json.Value.Str(std.text.join(chunks, delim.as_str() ?? ""))
         },
         "fn::split" => {
             if !v.is_array() || v.len() != 2 {
-                let at = property_path(path, name)
-                problem(mut s, at, "the argument to fn::split must be a two-valued list");
-                s.unknown.remove(at);
-                s.unknown.insert(path.clone());
-                return std.json.Value.Null
+                diagnose(mut s, call, "the argument to fn::split must be a two-valued list")
+                return mark_unknown(mut s, path)
             }
             let a = v.at(0) ?? { return problem(mut s, path, "expected delimiter") }
             let b = v.at(1) ?? { return problem(mut s, path, "expected string") }
@@ -554,9 +619,14 @@ priv fn expression(mut s: State, expr: std.json.Value, path: str, depth: u64) ->
         },
         .Object { keys, values } => {
             let result = std.json.object()
+            let seen = Set.new<str>()
             for i in 0..keys.len() {
                 let key = keys[i]
                 let value = values[i]
+                if !seen.insert(key.clone()) {
+                    diagnose(mut s, property_path(path, key), "duplicate key ${std.json.encode(key)}")
+                    continue
+                }
                 if interpolated_key(key) {
                     diagnose(mut s, property_path(path, key), "object keys must be strings")
                     continue
@@ -700,16 +770,20 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
     namespaces.push("context", merge(host.context, std.json.ObjectBuilder.finish(move context)))
     state.special = std.json.ObjectBuilder.finish(move namespaces)
     let values = std.json.object()
-    if definitions is .Object { keys, .. } {
+    if definitions is .Object { keys, values: items } {
+        let seen = Set.new<str>()
         for i in 0..keys.len() {
             let key = keys[i]
+            if !seen.insert(key.clone()) {
+                diagnose(mut state, property_path("", key), "duplicate key ${std.json.encode(key)}")
+                continue
+            }
             if key.starts_with("fn::") && keys.len() == 1 {
                 diagnose(mut state, property_path("", key), "builtin function call ${std.json.encode(key)} not allowed at the top level")
             } else if key == "imports" || key == "context" || key == "environments" {
                 state.diagnostics.push("values.$key: ${std.json.encode(key)} is a reserved key")
             } else {
-                let item = definitions.get(key) ?? std.json.Value.Null
-                values.push(key, memo(mut state, item, property_path("", key), 0))
+                values.push(key, memo(mut state, items[i], property_path("", key), 0))
             }
         }
     } else {
