@@ -14,7 +14,7 @@ priv fn complain(g: Graph, mut diags: Vec<Diag>, loc: Loc, message: str) -> bool
     let summary = if loc.prefix { "${loc.path}: $message" } else { message.clone() }
     let span = expr_span(g, loc.expr)
     let path = ""
-    if g.exprs[loc.expr].node is .Some(node) { path = g.ast.nodes[node].path.clone() }
+    if g.exprs[loc.expr].node is .Some(node) { path = g.ast.path_of(node) }
     diags.push(Diag { summary: move summary, span, path: move path })
     false
 }

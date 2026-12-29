@@ -87,7 +87,7 @@ priv fn is_block_value(value: std.json.Value) -> bool {
 // inside a flow collection, or itself in flow style, is written in flow style.
 priv fn replace_node(source: str, tree: YamlTree, id: u64, key: Option<u64>, flow: bool, value: std.json.Value) -> Edit {
     let node = tree.nodes[id]
-    let start = node.content
+    let start = node.content.to_u64()
     let end = content_end(source, node)
     let collection = node.kind == .Map || node.kind == .Seq
     if flow || (collection && node.style == .Flow) {
@@ -99,7 +99,7 @@ priv fn replace_node(source: str, tree: YamlTree, id: u64, key: Option<u64>, flo
 // Replaces node `id`, which is not inside a flow collection, in block style.
 priv fn block_replacement(source: str, tree: YamlTree, id: u64, key: Option<u64>, value: std.json.Value) -> Edit {
     let node = tree.nodes[id]
-    let start = node.content
+    let start = node.content.to_u64()
     let end = content_end(source, node)
     let holder = key ?? {
         // A sequence element or the document itself.
@@ -109,9 +109,9 @@ priv fn block_replacement(source: str, tree: YamlTree, id: u64, key: Option<u64>
         return Edit { start, end, text: move text }
     }
     let name = tree.nodes[holder]
-    let column = column_of(source, name.content)
+    let column = column_of(source, name.content.to_u64())
     let after = colon_after(source, name) + 1
-    let same_line = start <= after || line_start(source, start) == line_start(source, name.content)
+    let same_line = start <= after || line_start(source, start) == line_start(source, name.content.to_u64())
     if is_block_value(value) {
         let text = block_text(value, column + 4)
         if !same_line { return Edit { start, end, text: block_text(value, column_of(source, start)) } }
@@ -157,7 +157,7 @@ priv fn append_member(source: str, tree: YamlTree, id: u64, key: Option<u64>, fl
     }
     if inside {
         // A first member turns `{}` into a block mapping.
-        if node.items.is_empty() && !flow && node.kind == .Map {
+        if node.count == 0 && !flow && node.kind == .Map {
             return block_replacement(source, tree, id, key, member)
         }
         let written = if name is .Some(member) {
@@ -165,11 +165,11 @@ priv fn append_member(source: str, tree: YamlTree, id: u64, key: Option<u64>, fl
         } else {
             flow_text(value)
         }
-        let close = node.end - 1
-        let text = if node.items.is_empty() { move written } else { ", $written" }
+        let close = node.end.to_u64() - 1
+        let text = if node.count == 0 { move written } else { ", $written" }
         return Edit { start: close, end: close, text: move text }
     }
-    let width = node.column - 1
+    let width = node.column.to_u64() - 1
     let stop = line_stop(source, content_end(source, node))
     Edit { start: stop, end: stop, text: "\n${spaces(width)}${block_text(member, width)}" }
 }
@@ -191,13 +191,13 @@ priv fn set_path(source: str, tree: YamlTree, path: Vec<Accessor>, value: std.js
                 .Key(_) => return .Err("key for an array must be an int"),
                 .Index(i) => i,
             }
-            let count = tree.nodes[id].items.len()
+            let count = tree.count(id)
             if index < 0 || index.to_u64() > count { return .Err("array index out of range") }
             if index.to_u64() == count {
                 let built = match nested(path, at + 1, value.clone()) { .Ok(built) => built.clone(), .Err(why) => return .Err(why.clone()) }
                 return .Ok(append_member(source, tree, id, key, flow, .None, built))
             }
-            id = tree.nodes[id].items[index.to_u64()]
+            id = tree.child(id, index.to_u64())
             key = .None
         } else if kind == .Map {
             let name = match path[at] {
@@ -205,15 +205,15 @@ priv fn set_path(source: str, tree: YamlTree, path: Vec<Accessor>, value: std.js
                 .Index(_) => return .Err("key for a map must be a string"),
             }
             let found: Option<u64> = .None
-            for i in 0..tree.nodes[id].items.len() / 2 {
-                if tree.nodes[tree.nodes[id].items[i * 2]].value == name { found = .Some(i); break }
+            for i in 0..tree.count(id) / 2 {
+                if tree.value(tree.child(id, i * 2)) == name { found = .Some(i); break }
             }
             let member = found ?? {
                 let built = match nested(path, at + 1, value.clone()) { .Ok(built) => built.clone(), .Err(why) => return .Err(why.clone()) }
                 return .Ok(append_member(source, tree, id, key, flow, .Some(move name), built))
             }
-            key = .Some(tree.nodes[id].items[member * 2])
-            id = tree.nodes[id].items[member * 2 + 1]
+            key = .Some(tree.child(id, member * 2))
+            id = tree.child(id, member * 2 + 1)
         } else {
             return .Err("expected an array or an object")
         }

@@ -13,9 +13,9 @@ struct Mark { pos: u32 = 0, index: u32 = 0, line: u32 = 0, column: u32 = 0 }
 
 /// A range of the source, or of the decoded text when it had to be decoded.
 @derive(Copy)
-pub struct Text { lo: u32 = 0, hi: u32 = 0, decoded: bool = false }
+pub struct Lexeme { lo: u32 = 0, hi: u32 = 0, decoded: bool = false }
 
-pub fn Text.is_empty(t: Text) -> bool { t.lo == t.hi }
+pub fn Lexeme.is_empty(t: Lexeme) -> bool { t.lo == t.hi }
 
 @derive(Copy, Eq)
 enum TokenKind {
@@ -30,9 +30,9 @@ struct Token {
     start: Mark,
     end: Mark,
     // A scalar's text, an anchor's name, or a tag handle.
-    value: Text = Text {},
+    value: Lexeme = Lexeme {},
     // A tag's suffix or a `%TAG` prefix.
-    suffix: Text = Text {},
+    suffix: Lexeme = Lexeme {},
     style: YamlStyle = .Plain,
     // Whether a `%YAML` directive names a version go-yaml reads.
     compatible: bool = true,
@@ -346,7 +346,7 @@ priv fn fetch_next(mut s: Scanner, src: [u8]) fails { YamlFault } {
             s.tokens.push(token)
         },
         _ => {
-            let plain = !is_indicator(c) || (c == '-' && !is_blank(peek(src, s.pos + 1))) || (!flow && (c == '?' || c == ':'))
+            let plain = (!is_indicator(c) && !is_blank(c)) || (c == '-' && !is_blank(peek(src, s.pos + 1))) || (!flow && (c == '?' || c == ':'))
             if !plain && !(c is '*' | '&' | '!' | '\'' | '"') {
                 fail scan_fault(s, mark_of(s), "found character that cannot start any token")
             }
@@ -423,10 +423,10 @@ priv fn fetch_value(mut s: Scanner) fails { YamlFault } {
 
 // ---- Directives, anchors and tags
 
-priv fn source_text(lo: u64, hi: u64) -> Text { Text { lo: lo.to_u32(), hi: hi.to_u32() } }
+priv fn source_text(lo: u64, hi: u64) -> Lexeme { Lexeme { lo: lo.to_u32(), hi: hi.to_u32() } }
 
 // The text decoded since `lo`.
-priv fn decoded_text(s: Scanner, lo: u64) -> Text { Text { lo: lo.to_u32(), hi: s.decoded.len().to_u32(), decoded: true } }
+priv fn decoded_text(s: Scanner, lo: u64) -> Lexeme { Lexeme { lo: lo.to_u32(), hi: s.decoded.len().to_u32(), decoded: true } }
 
 priv fn scan_directive(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
     let start = mark_of(s)
@@ -449,7 +449,7 @@ priv fn scan_directive(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
         token.value = scan_tag_handle(mut s, src, true, start)?
         if !is_blank(peek(src, s.pos)) { fail scan_fault(s, start, "did not find expected whitespace") }
         skip_blanks(mut s, src)
-        token.suffix = scan_tag_uri(mut s, src, Text {}, start)?
+        token.suffix = scan_tag_uri(mut s, src, Lexeme {}, start)?
         if !is_blankz(src, s.pos) { fail scan_fault(s, start, "did not find expected whitespace or line break") }
     } else {
         fail scan_fault(s, start, "found unknown directive name")
@@ -483,24 +483,24 @@ priv fn scan_anchor(mut s: Scanner, src: [u8], kind: TokenKind) -> Token fails {
 
 priv fn scan_tag(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
     let start = mark_of(s)
-    let handle = Text {}
-    let suffix = Text {}
+    let handle = Lexeme {}
+    let suffix = Lexeme {}
     if peek(src, s.pos + 1) == '<' {
         step(mut s, 2)
-        suffix = scan_tag_uri(mut s, src, Text {}, start)?
+        suffix = scan_tag_uri(mut s, src, Lexeme {}, start)?
         if peek(src, s.pos) != '>' { fail scan_fault(s, start, "did not find the expected '>'") }
         step(mut s, 1)
     } else {
         handle = scan_tag_handle(mut s, src, false, start)?
         if handle.hi - handle.lo > 1 && src[handle.hi.to_u64() - 1] == '!' {
-            suffix = scan_tag_uri(mut s, src, Text {}, start)?
+            suffix = scan_tag_uri(mut s, src, Lexeme {}, start)?
         } else {
             // What looked like a handle is the start of a suffix to `!`, or a lone `!`.
-            let bang = Text { lo: handle.lo, hi: handle.lo + 1 }
+            let bang = Lexeme { lo: handle.lo, hi: handle.lo + 1 }
             suffix = scan_tag_uri(mut s, src, handle, start)?
             if suffix.is_empty() {
                 suffix = bang
-                handle = Text {}
+                handle = Lexeme {}
             } else {
                 handle = bang
             }
@@ -510,7 +510,7 @@ priv fn scan_tag(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
     Token { kind: .Tag, start, end: mark_of(s), value: handle, suffix }
 }
 
-priv fn scan_tag_handle(mut s: Scanner, src: [u8], directive: bool, start: Mark) -> Text fails { YamlFault } {
+priv fn scan_tag_handle(mut s: Scanner, src: [u8], directive: bool, start: Mark) -> Lexeme fails { YamlFault } {
     if peek(src, s.pos) != '!' { fail scan_fault(s, start, "did not find expected '!'") }
     let from = s.pos
     step(mut s, 1)
@@ -525,7 +525,7 @@ priv fn is_uri_byte(c: u8) -> bool {
 }
 
 // A tag's URI, after what `head` holds past its `!`.
-priv fn scan_tag_uri(mut s: Scanner, src: [u8], head: Text, start: Mark) -> Text fails { YamlFault } {
+priv fn scan_tag_uri(mut s: Scanner, src: [u8], head: Lexeme, start: Mark) -> Lexeme fails { YamlFault } {
     let lo = s.decoded.len()
     if !head.is_empty() { s.decoded.push_bytes(src[head.lo.to_u64() + 1..head.hi.to_u64()]) }
     let from = s.pos
@@ -754,7 +754,7 @@ priv fn scan_escape(mut s: Scanner, src: [u8], start: Mark) fails { YamlFault } 
         fail scan_fault(s, start, "found invalid Unicode character escape code")
     }
     step(mut s, digits)
-    s.decoded.push_scalar(code)
+    let _ = s.decoded.push_scalar(code)
 }
 
 // The end of the run of plain text at `from`: a blank, a line break, or what ends the scalar.
@@ -810,6 +810,6 @@ priv fn scan_plain(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
         if !flow && s.column.to_i64() < indent { break }
     }
     if breaks.any { s.simple_key_allowed = true }
-    let value = if lo is .Some(from) { decoded_text(s, from) } else { Text { lo: start.pos, hi: end.pos } }
+    let value = if lo is .Some(from) { decoded_text(s, from) } else { Lexeme { lo: start.pos, hi: end.pos } }
     Token { kind: .Scalar, start, end, value }
 }

@@ -142,7 +142,7 @@ pub fn expr_span(g: Graph, expr: u64) -> Option<Span> {
 
 priv fn node_path(g: Graph, expr: u64) -> str {
     let node = g.exprs[expr].node ?? { return "" }
-    g.ast.nodes[node].path.clone()
+    g.ast.path_of(node)
 }
 
 priv fn node_error(mut r: Run, node: Option<u64>, move summary: str) {
@@ -150,7 +150,7 @@ priv fn node_error(mut r: Run, node: Option<u64>, move summary: str) {
     let path = ""
     if node is .Some(id) {
         span = r.g.ast.nodes[id].span
-        path = r.g.ast.nodes[id].path.clone()
+        path = r.g.ast.path_of(id)
     }
     r.diags.push(Diag { summary: move summary, span, path: move path })
 }
@@ -164,7 +164,7 @@ priv fn accessor_error(mut r: Run, node: Option<u64>, span: Option<Span>, move s
     let path = ""
     if node is .Some(id) {
         if at.is_none() { at = r.g.ast.nodes[id].span }
-        path = r.g.ast.nodes[id].path.clone()
+        path = r.g.ast.path_of(id)
     }
     r.diags.push(Diag { summary: move summary, span: at, path: move path })
 }
@@ -566,56 +566,58 @@ priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, d
     let secret_child = false
     let schema = match kind {
         .Null | .Bool | .Number | .Str => {
-            let schema = literal_schema(kind, r.g.ast.nodes[node].text)
+            let schema = literal_schema(kind, r.g.ast.text_of(node))
             return new_expr(mut r, Expr { kind: .Literal, node: syntax, path: path.clone(), base, schema })
         },
         .Interpolate => s_type("string"),
         .Symbol => s_always(),
         .Array => {
-            let elements = r.g.ast.nodes[node].items.clone()
-            for i in 0..elements.len() {
-                items.push(declare(mut r, "$path[$i]", .Some(elements[i]), .None, depth + 1))
+            for i in 0..r.g.ast.count(node) {
+                let element = r.g.ast.element(node, i)
+                items.push(declare(mut r, "$path[$i]", .Some(element), .None, depth + 1))
             }
             s_array(s_always())
         },
         .Object => {
-            let keys = r.g.ast.nodes[node].keys.clone()
-            let values = r.g.ast.nodes[node].items.clone()
-            let order = Vec.with_capacity<u64>(keys.len())
-            for i in 0..keys.len() { if keys[i].is_some() { order.push(i) } }
+            let count = r.g.ast.count(node)
+            let order = Vec.with_capacity<u64>(count)
+            for i in 0..count { if r.g.ast.key(node, i).is_some() { order.push(i) } }
             // A stable sort, so that the first of two equal keys is the one declared.
             order.sort_by { (a: u64, b: u64) -> Ordering =>
-                let left = keys[a] ?? 0u64
-                let right = keys[b] ?? 0u64
-                match std.text.cmp(r.g.ast.nodes[left].text, r.g.ast.nodes[right].text) {
+                let left = r.g.ast.key(node, a) ?? 0u64
+                let right = r.g.ast.key(node, b) ?? 0u64
+                match std.text.cmp(r.g.ast.text_of(left), r.g.ast.text_of(right)) {
                     .Equal => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal },
                     other => other,
                 }
             }
             for i in order {
-                let key_node = keys[i] ?? continue
-                let key = r.g.ast.nodes[key_node].text.clone()
+                let key_node = r.g.ast.key(node, i) ?? continue
+                let value = r.g.ast.entry(node, i)
+                let key = r.g.ast.text_of(key_node).to_owned()
                 if !names.is_empty() && names[names.len() - 1] == key {
-                    node_error(mut r, keys[i], "duplicate key ${go_quoted(key)}")
+                    node_error(mut r, .Some(key_node), "duplicate key ${go_quoted(key)}")
                     continue
                 }
                 let inherited: Option<u64> = .None
-                if base is .Some(below) { inherited = property(mut r, below, keys[i], key, 0) }
-                items.push(declare(mut r, join_key(path, key), .Some(values[i]), inherited, depth + 1))
+                if base is .Some(below) { inherited = property(mut r, below, .Some(key_node), key, 0) }
+                items.push(declare(mut r, join_key(path, key), .Some(value), inherited, depth + 1))
                 names.push(move key)
             }
             s_open_object()
         },
         .Secret => {
-            let ops = r.g.ast.nodes[node].ops.clone()
-            let operand = if ops[0].is_some() { ops[0] } else { ops[1] }
+            let plain = r.g.ast.operand(node, 0)
+            let operand = if plain.is_some() { plain } else { r.g.ast.operand(node, 1) }
             items.push(declare_operand(mut r, operand, depth))
             secret_child = true
             s_type("string")
         },
         _ => {
-            let ops = r.g.ast.nodes[node].ops.clone()
-            for i in 0..ops.len() { items.push(declare_operand(mut r, ops[i], depth)) }
+            for i in 0..r.g.ast.count(node) {
+                let operand = r.g.ast.operand(node, i)
+                items.push(declare_operand(mut r, operand, depth))
+            }
             match kind {
                 .Concat => s_array(s_always()),
                 .Split => s_array(s_type("string")),
@@ -706,9 +708,9 @@ priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotat
 priv fn literal(mut r: Run, x: u64) -> u64 {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
     let data = match r.g.ast.nodes[node].kind {
-        .Bool => Data.Bool(r.g.ast.nodes[node].text == "true"),
-        .Number => Data.Number(r.g.ast.nodes[node].text.clone()),
-        .Str => Data.Str(r.g.ast.nodes[node].text.clone()),
+        .Bool => Data.Bool(r.g.ast.text_of(node) == "true"),
+        .Number => Data.Number(r.g.ast.text_of(node).to_owned()),
+        .Str => Data.Str(r.g.ast.text_of(node).to_owned()),
         _ => Data.Null,
     }
     new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone(), data: move data })
@@ -793,11 +795,11 @@ priv fn unknown_result(mut r: Run, value: u64) -> u64 {
 priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
     let out = result(mut r, x)
     let node = r.g.exprs[x].node ?? { return unknown_result(mut r, out) }
-    let count = r.g.ast.nodes[node].parts.len()
+    let count = r.g.ast.count(node)
     let text = ""
     for i in 0..count {
-        text.push(r.g.ast.nodes[node].parts[i].text)
-        if r.g.ast.nodes[node].parts[i].access.is_empty() { continue }
+        text.push(r.g.ast.part(node, i).text)
+        if r.g.ast.part(node, i).access.is_empty() { continue }
         let found = access_value(mut r, ctx, x, i, s_always())
         let part = text_of(r.g, found)
         r.g.values[out].unknown = contains_unknowns(r.g, out) || part.unknown
@@ -815,8 +817,8 @@ priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
 // Resolves one property access of `x` to a private copy of the value.
 priv fn access_value(mut r: Run, ctx: u64, x: u64, part: u64, accept: std.json.Value) -> u64 needs { Providers } {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
-    let accessors = r.g.ast.nodes[node].parts[part].access.clone()
-    let spans = r.g.ast.nodes[node].parts[part].spans.clone()
+    let accessors = r.g.ast.part(node, part).access.clone()
+    let spans = r.g.ast.part(node, part).spans.clone()
     while r.g.exprs[x].access.len() <= part { r.g.exprs[x].access.push(Vec.new<u64>()) }
     r.g.exprs[x].access[part] = Vec.filled<u64>(accessors.len(), std.u64.MAX)
     let walk = Walk { ctx, x, part, node: .Some(node), accessors: move accessors, spans: move spans }
@@ -889,13 +891,12 @@ priv fn object_key(mut r: Run, walk: Walk, at: u64) -> Option<str> {
 }
 
 priv fn nearest(key: str, candidates: Vec<str>) -> str {
-    let target = fold(key)
     let best = ""
-    let distance = (target.len() + 1) / 2
+    let limit = (folded(key).len() + 1) / 2
     for candidate in candidates {
-        let d = edit_distance(target, fold(candidate))
-        if d < distance {
-            distance = d
+        if limit == 0 { break }
+        if name_distance(key, candidate, limit - 1) is .Some(distance) {
+            limit = distance
             best = candidate.clone()
         }
     }
@@ -962,7 +963,7 @@ priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs
         } else if kind == .Node && syntax == .Secret {
             // Secrets are transparent to accessors.
             let node = r.g.exprs[receiver].node ?? { return invalid(mut r, walk, at) }
-            if r.g.ast.nodes[node].ops[0].is_none() {
+            if r.g.ast.operand(node, 0).is_none() {
                 expr_error(mut r, walk.x, "internal error: no receiver")
                 return invalid(mut r, walk, at)
             }
@@ -1073,14 +1074,14 @@ priv fn walk_unknown(mut r: Run, walk: Walk, move schema: std.json.Value, from: 
 
 priv fn secret(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
-    if r.g.ast.nodes[node].ops[0].is_some() {
+    if r.g.ast.operand(node, 0).is_some() {
         let inner = r.g.exprs[x].items[0]
         return evaluate(mut r, ctx, inner, s_type("string"), false)
     }
     let out = result(mut r, x)
     r.g.values[out].secret = true
-    let cipher_node = r.g.ast.nodes[node].ops[1] ?? { return unknown_result(mut r, out) }
-    let payload = try { decode_ciphertext(r.g.ast.nodes[cipher_node].text)? } catch {
+    let cipher_node = r.g.ast.operand(node, 1) ?? { return unknown_result(mut r, out) }
+    let payload = try { decode_ciphertext(r.g.ast.text_of(cipher_node))? } catch {
         e => {
             expr_error(mut r, x, "invalid ciphertext: ${e.detail()}")
             return unknown_result(mut r, out)
@@ -1103,8 +1104,8 @@ priv fn secret(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
 
 priv fn operand_text(g: Graph, x: u64, at: u64) -> Option<str> {
     let node = g.exprs[x].node ?? { return .None }
-    let id = g.ast.nodes[node].ops[at] ?? { return .None }
-    .Some(g.ast.nodes[id].text.clone())
+    let id = g.ast.operand(node, at) ?? { return .None }
+    .Some(g.ast.text_of(id).to_owned())
 }
 
 priv fn open(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
@@ -1185,8 +1186,8 @@ priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
             },
         }
         let node = r.g.exprs[x].node ?? { return unknown_result(mut r, out) }
-        let name = r.g.ast.nodes[node].name ?? return unknown_result(mut r, out)
-        let path = join_key(doc_path, r.g.ast.nodes[name].text)
+        let name = r.g.ast.name(node) ?? return unknown_result(mut r, out)
+        let path = join_key(doc_path, r.g.ast.text_of(name))
         r.patches.push(Patch { path: "$path.state", state: next.clone() })
         // The new state is opened as if it had already been written back.
         current = next.clone()
@@ -1337,7 +1338,8 @@ priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs {
     if kind == .ToBase64 {
         r.g.values[out].data = .Str(encode_base64(text))
     } else if kind == .FromBase64 {
-        let decoded = try { decode_base64(text)? } catch {
+        // ESC exports the decoded Go string as UTF-8 JSON, replacing invalid bytes.
+        let decoded = try { std.text.from_utf8_lossy(decode_base64(text)?.view_of()) } catch {
             std.Malformed { at } => {
                 expr_error(mut r, x, "decoding base64 string: illegal base64 data at input byte $at")
                 return unknown_result(mut r, out)
@@ -1345,10 +1347,9 @@ priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs {
         }
         r.g.values[out].data = .Str(move decoded)
     } else {
-        let decoded = match decode_json_value(text) {
-            .Ok(decoded) => decoded.clone(),
-            .Err(message) => {
-                expr_error(mut r, x, "decoding JSON string: $message")
+        let decoded = decode_json_value(text) catch {
+            std.json.Bad { at, .. } => {
+                expr_error(mut r, x, "decoding JSON string: invalid JSON at byte $at")
                 return unknown_result(mut r, out)
             },
         }
@@ -1453,9 +1454,9 @@ priv fn named_def(mut r: Run, name: str) -> u64 {
     let spans = Vec.new<Option<Span>>()
     spans.push(.None)
     parts.push(Part { text: "", access: move access, spans: move spans })
-    r.g.ast.nodes.push(Node { kind: .Symbol, span: .None, path: "", parts: move parts })
+    let node = r.g.ast.add_parts(.Symbol, .None, ROOT_PATH, move parts)
     new_expr(mut r, Expr {
-        kind: .Node, node: .Some(r.g.ast.nodes.len() - 1), path: "", base: .None, schema: s_always(),
+        kind: .Node, node: .Some(node), path: "", base: .None, schema: s_always(),
     })
 }
 
@@ -1464,7 +1465,7 @@ priv fn evaluate_imports(mut r: Run, ctx: u64) needs { Providers } {
     let mine = Map.new<str, u64>()
     let names = Vec.new<str>()
     for entry in imports {
-        let name = r.g.ast.nodes[entry.name].text.clone()
+        let name = r.g.ast.text_of(entry.name).to_owned()
         let found = evaluate_import(mut r, ctx, .Some(entry.name), name) ?? continue
         if !mine.contains(name) { names.push(name.clone()) }
         mine.insert(name.clone(), found)
@@ -1510,7 +1511,7 @@ priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
     let order = Vec.with_capacity<u64>(keys.len())
     for i in 0..keys.len() { order.push(i) }
     order.sort_by { (a: u64, b: u64) -> Ordering =>
-        match std.text.cmp(r.g.ast.nodes[keys[a]].text, r.g.ast.nodes[keys[b]].text) {
+        match std.text.cmp(r.g.ast.text_of(keys[a]), r.g.ast.text_of(keys[b])) {
             .Equal => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal },
             other => other,
         }
@@ -1518,7 +1519,7 @@ priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
     let names = Vec.new<str>()
     let items = Vec.new<u64>()
     for i in order {
-        let key = r.g.ast.nodes[keys[i]].text.clone()
+        let key = r.g.ast.text_of(keys[i]).to_owned()
         if reserved_key(key) {
             node_error(mut r, .Some(keys[i]), "${go_quoted(key)} is a reserved key")
         } else if !names.is_empty() && names[names.len() - 1] == key {
@@ -1530,9 +1531,9 @@ priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
             names.push(move key)
         }
     }
-    r.g.ast.nodes.push(Node { kind: .Object, span: .None, path: "" })
+    let node = r.g.ast.add(Node { kind: .Object })
     let root = new_expr(mut r, Expr {
-        kind: .Node, node: .Some(r.g.ast.nodes.len() - 1), path: "<$name>", base, schema: s_open_object(),
+        kind: .Node, node: .Some(node), path: "<$name>", base, schema: s_open_object(),
         items: move items, keys: move names,
     })
     r.contexts[ctx].root = root
@@ -1599,7 +1600,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
     }
     Outcome {
         graph: Graph {
-            ast: Ast { nodes: std.mem.take(mut r.g.ast.nodes), files: std.mem.take(mut r.g.ast.files) },
+            ast: std.mem.replace(mut r.g.ast, Ast.new()),
             exprs: std.mem.take(mut r.g.exprs),
             values: std.mem.take(mut r.g.values),
         },

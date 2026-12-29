@@ -93,16 +93,16 @@ priv fn write_schema(mut out: std.json.Writer, key: str, schema: std.json.Value)
 }
 
 priv fn write_access_parts(mut out: std.json.Writer, g: Graph, x: u64, node: u64, part: u64, environment: str) {
-    let count = g.ast.nodes[node].parts[part].access.len()
+    let count = g.ast.part(node, part).access.len()
     out.begin_array()
     for i in 0..count {
         out.begin_object()
-        match g.ast.nodes[node].parts[part].access[i] {
+        match g.ast.part(node, part).access[i] {
             .Key(key) => out.field_str("key", key),
             .Index(index) => out.field_i64("index", index),
         }
         out.key("range")
-        write_range(mut out, g, g.ast.nodes[node].parts[part].spans[i], environment)
+        write_range(mut out, g, g.ast.part(node, part).spans[i], environment)
         // An accessor that never resolved keeps a zero range.
         let found: Option<Span> = .None
         let owner = ""
@@ -138,9 +138,9 @@ priv fn arg_record(names: Vec<str>, schemas: Vec<std.json.Value>) -> std.json.Va
 
 priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
     let kind = g.ast.nodes[node].kind
-    let name = g.ast.nodes[node].name ?? return
-    let args = g.ast.nodes[node].items[0]
-    let call = g.ast.nodes[name].text.clone()
+    let name = g.ast.name(node) ?? return
+    let args = g.ast.nodes[node].argument.to_u64()
+    let call = g.ast.text_of(name).to_owned()
     out.key("builtin")
     out.begin_object()
     out.field_str("name", call)
@@ -219,7 +219,7 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
         },
         .Secret => {
             write_schema(mut out, "argSchema", s_always())
-            if g.ast.nodes[node].ops[0].is_some() {
+            if g.ast.operand(node, 0).is_some() {
                 write_operand(mut out, g, "arg", x, 0, environment, depth)
             } else {
                 out.key("arg")
@@ -299,12 +299,12 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
     }
     if g.exprs[x].kind == .Literal {
         match g.ast.nodes[node].kind {
-            .Bool => { out.field_bool("literal", g.ast.nodes[node].text == "true") },
+            .Bool => { out.field_bool("literal", g.ast.text_of(node) == "true") },
             .Number => {
                 out.key("literal")
-                write_number(mut out, g.ast.nodes[node].text)
+                write_number(mut out, g.ast.text_of(node))
             },
-            .Str => { out.field_str("literal", g.ast.nodes[node].text) },
+            .Str => { out.field_str("literal", g.ast.text_of(node)) },
             _ => (),
         }
         out.end_object()
@@ -314,12 +314,12 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
         .Interpolate => {
             out.key("interpolate")
             out.begin_array()
-            for part in 0..g.ast.nodes[node].parts.len() {
+            for part in 0..g.ast.count(node) {
                 out.begin_object()
-                if !g.ast.nodes[node].parts[part].text.is_empty() {
-                    out.field_str("text", g.ast.nodes[node].parts[part].text)
+                if !g.ast.part(node, part).text.is_empty() {
+                    out.field_str("text", g.ast.part(node, part).text)
                 }
-                if !g.ast.nodes[node].parts[part].access.is_empty() {
+                if !g.ast.part(node, part).access.is_empty() {
                     out.key("value")
                     write_access_parts(mut out, g, x, node, part, environment)
                 }
@@ -344,9 +344,9 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
         .Object => {
             let spans = Map.new<str, Option<Span>>()
             let names = Vec.new<str>()
-            for i in 0..g.ast.nodes[node].keys.len() {
-                let key = g.ast.nodes[node].keys[i] ?? continue
-                let name = g.ast.nodes[key].text.clone()
+            for i in 0..g.ast.count(node) {
+                let key = g.ast.key(node, i) ?? continue
+                let name = g.ast.text_of(key).to_owned()
                 if !spans.contains(name) { names.push(name.clone()) }
                 spans.insert(name.clone(), g.ast.nodes[key].span)
             }

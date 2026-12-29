@@ -16,9 +16,9 @@ priv fn parsed(source: str) -> YamlTree fails { RewriteError } {
 
 // The value of a mapping whose only key is `name`.
 priv fn sole_member(tree: YamlTree, id: u64, name: str) -> Option<u64> {
-    if tree.nodes[id].kind != .Map || tree.nodes[id].items.len() != 2 { return .None }
-    if tree.nodes[tree.nodes[id].items[0]].value != name { return .None }
-    .Some(tree.nodes[id].items[1])
+    if tree.nodes[id].kind != .Map || tree.count(id) != 2 { return .None }
+    if tree.value(tree.child(id, 0)) != name { return .None }
+    .Some(tree.child(id, 1))
 }
 
 // A `fn::secret` call: its mapping, and whether it is inside a flow collection
@@ -32,15 +32,15 @@ struct SecretCall {
 priv fn secret_calls(tree: YamlTree, id: u64, flow: bool, in_values: bool, mut out: Vec<SecretCall>) {
     let inside = flow || tree.nodes[id].style == .Flow
     if sole_member(tree, id, "fn::secret").is_some() { out.push(SecretCall { mapping: id, flow: inside, in_values }) }
-    let count = tree.nodes[id].items.len()
+    let count = tree.count(id)
     if tree.nodes[id].kind == .Map {
         for i in 0..count / 2 {
-            let key = tree.nodes[tree.nodes[id].items[i * 2]].value
+            let key = tree.value(tree.child(id, i * 2))
             let values = in_values || (id == tree.root && key == "values")
-            secret_calls(tree, tree.nodes[id].items[i * 2 + 1], inside, values, mut out)
+            secret_calls(tree, tree.child(id, i * 2 + 1), inside, values, mut out)
         }
     } else {
-        for i in 0..count { secret_calls(tree, tree.nodes[id].items[i], inside, in_values, mut out) }
+        for i in 0..count { secret_calls(tree, tree.child(id, i), inside, in_values, mut out) }
     }
 }
 
@@ -80,9 +80,7 @@ priv fn revealed(value: std.json.Value, known: Map<str, str>) -> std.json.Value 
 }
 
 priv fn json_of(tree: YamlTree) -> std.json.Value fails { RewriteError } {
-    let out = std.json.Writer.new()
-    write_node(mut out, tree, tree.root)
-    std.json.Value.parse(std.json.Writer.finish(move out)) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    std.json.Value.parse(tree.json()) ?? { fail RewriteError { message: "invalid environment YAML" } }
 }
 
 priv fn checked(tree: YamlTree, move rewritten: str, known: Map<str, str>) -> str fails { RewriteError } {
@@ -99,27 +97,28 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
     let edits = Vec.new<Edit>()
     let known = Map.new<str, str>()
     for call in calls {
-        let argument = tree.nodes[tree.nodes[call.mapping].items[1]]
+        let id = tree.child(call.mapping, 1)
+        let argument = tree.nodes[id]
         if argument.kind != .Str { continue }
-        let sealed = try { Providers.encrypt(environment, std.bytes.of_str(argument.value))? } catch {
+        let sealed = try { Providers.encrypt(environment, std.bytes.of_str(tree.value(id)))? } catch {
             SecretHostError { message } => fail RewriteError { message: "encrypting: $message" },
         }
         let cipher = encode_ciphertext(sealed.view_of())
-        let start = argument.content
+        let start = argument.content.to_u64()
         let text = "ciphertext: $cipher"
         if call.flow {
             text = "{$text}"
         } else {
-            let key = tree.nodes[tree.nodes[call.mapping].items[0]]
+            let key = tree.nodes[tree.child(call.mapping, 0)]
             let after = colon_after(source, key) + 1
             // A value on the key's line moves to its own, below the key.
             if source[after..start].trim().is_empty() && line_start(source, after) == line_start(source, start) {
                 start = after
-                text = "\n${spaces(column_of(source, key.content) + 2)}ciphertext: $cipher"
+                text = "\n${spaces(column_of(source, key.content.to_u64()) + 2)}ciphertext: $cipher"
             }
         }
         edits.push(Edit { start, end: content_end(source, argument), text: move text })
-        known.insert(move cipher, argument.value.clone())
+        known.insert(move cipher, tree.value(id).to_owned())
     }
     checked(tree, apply_edits(source, edits), known)?
 }
@@ -133,10 +132,10 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
     for call in calls {
         // Upstream only decrypts below `values`.
         if !call.in_values { continue }
-        let id = tree.nodes[call.mapping].items[1]
+        let id = tree.child(call.mapping, 1)
         let field = sole_member(tree, id, "ciphertext") ?? continue
         if tree.nodes[field].kind != .Str { continue }
-        let cipher = tree.nodes[field].value.clone()
+        let cipher = tree.value(field).to_owned()
         let payload = try { decode_ciphertext(cipher)? } catch {
             e => fail RewriteError { message: e.message() },
         }
@@ -145,10 +144,10 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
         }
         let plaintext = opened.to_str() ?? { fail RewriteError { message: "decrypted secret is not UTF-8" } }
         let argument = tree.nodes[id]
-        let start = argument.content
+        let start = argument.content.to_u64()
         let text = string_scalar(plaintext, call.flow)
         if !call.flow {
-            let after = colon_after(source, tree.nodes[tree.nodes[call.mapping].items[0]]) + 1
+            let after = colon_after(source, tree.nodes[tree.child(call.mapping, 0)]) + 1
             // Comments between the key and the mapping stay where they are.
             if !source[after..start].contains("#") {
                 start = after

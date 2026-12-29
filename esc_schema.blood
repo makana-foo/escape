@@ -4,29 +4,6 @@ priv fn schema_issue(mut errors: Vec<str>, path: str, message: str) {
     errors.push(if path.is_empty() { message.clone() } else { "$path: $message" })
 }
 
-priv fn schema_equal(value: std.json.Value, expected: std.json.Value) -> bool {
-    match (value, expected) {
-        (.Null, .Null) => true,
-        (.Bool(a), .Bool(b)) => a == b,
-        (.Str(a), .Str(b)) => a == b,
-        (.Number(_), .Number(_)) => value.encode() == expected.encode(),
-        (.List(a), .List(b)) => {
-            if a.len() != b.len() { return false }
-            for i in 0..a.len() { if !schema_equal(a[i], b[i]) { return false } }
-            true
-        },
-        (.Object { keys, values }, .Object { keys: other, .. }) => {
-            if keys.len() != other.len() { return false }
-            for i in 0..keys.len() {
-                let field = expected.get_view(keys[i]) ?? { return false }
-                if !schema_equal(values[i], field) { return false }
-            }
-            true
-        },
-        _ => false,
-    }
-}
-
 struct SchemaDecimal {
     negative: bool,
     digits: str,
@@ -159,17 +136,6 @@ priv fn schema_string(mut errors: Vec<str>, text: str, schema: std.json.Value, p
         }
         if !matcher.is_match_bytes_at(std.bytes.of_str(text), 0) {
             schema_issue(mut errors, path, "string must match the pattern ${go_quoted(pattern)}")
-        }
-    }
-}
-
-priv fn schema_missing(value: std.json.Value, required: std.json.Value, mut missing: str) {
-    if required is .List(names) {
-        for i in 0..names.len() {
-            if names[i] is .Str(key) && value.get_view(key).is_none() {
-                if !missing.is_empty() { missing.push(", ") }
-                missing.push(key)
-            }
         }
     }
 }

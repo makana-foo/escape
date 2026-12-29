@@ -17,9 +17,9 @@ pub struct YamlNode {
     invalid: bool = false,
     // The scalar as go-yaml reports it: decoded for quoted and block scalars, the source text for
     // plain ones. The anchor's name for an alias.
-    value: Text = Text {},
+    value: Lexeme = Lexeme {},
     // An explicit tag, in its short form.
-    tag: Text = Text {},
+    tag: Lexeme = Lexeme {},
     // Where the node starts, counted from one.
     line: u32,
     column: u32,
@@ -41,7 +41,7 @@ pub struct YamlTree {
     empty: bool,
 }
 
-priv fn YamlTree.text(tree: YamlTree, text: Text) -> view str from { tree } {
+priv fn YamlTree.text(tree: YamlTree, text: Lexeme) -> view str from { tree } {
     if text.decoded { tree.decoded[text.lo.to_u64()..text.hi.to_u64()] } else { tree.source[text.lo.to_u64()..text.hi.to_u64()] }
 }
 
@@ -229,7 +229,7 @@ priv fn parse_fault(context: Mark, problem_mark: Mark, problem: str) -> YamlFaul
 }
 
 // Bytes of the source or of what has been decoded so far.
-priv fn owned_text(p: YamlParser, src: [u8], text: Text) -> str fails { YamlFault } {
+priv fn owned_text(p: YamlParser, src: [u8], text: Lexeme) -> str fails { YamlFault } {
     let bytes: [u8] = if text.decoded { p.scanner.decoded.view_of() } else { src }
     bytes[text.lo.to_u64()..text.hi.to_u64()].to_str() ?? { fail YamlFault { message: "yaml: invalid UTF-8" } }
 }

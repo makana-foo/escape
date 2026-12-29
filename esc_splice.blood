@@ -42,8 +42,8 @@ priv fn opens_line(source: str, at: u64) -> bool {
 // Where a node's content ends; a block scalar's extent includes the blank lines
 // and indentation after it.
 priv fn content_end(source: str, node: YamlNode) -> u64 {
-    let end = node.end
-    while end > node.content {
+    let end = node.end.to_u64()
+    while end > node.content.to_u64() {
         let c = source.byte(end - 1)
         if c != 32 && c != 10 && c != 13 { break }
         end = end - 1
@@ -91,5 +91,5 @@ priv fn string_scalar(value: str, flow: bool) -> str {
 
 // The `:` after a mapping key.
 priv fn colon_after(source: str, key: YamlNode) -> u64 {
-    source.find_from(":", key.end) ?? source.len()
+    source.find_from(":", key.end.to_u64()) ?? source.len()
 }

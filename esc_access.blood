@@ -24,6 +24,11 @@ priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 133 || 
 
 priv fn ends_name(c: u8) -> bool { c == 46 || c == 91 || c == 125 || is_space(c) }
 
+// Part of `text`, or nothing where a space byte inside a character was taken for a delimiter.
+priv fn cut(text: str, from: u64, to: u64) -> str {
+    if std.text.get_view(text, from, to) is .Some(found) { found.to_owned() } else { "" }
+}
+
 /// Parses the body of `${`, starting just after the brace.
 pub fn parse_access(text: str, start: u64) -> ParsedAccess {
     let out = ParsedAccess {
@@ -58,10 +63,7 @@ pub fn parse_access(text: str, start: u64) -> ParsedAccess {
         let first = at
         while at < text.len() && !ends_name(text.byte(at)) { at = at + 1 }
         if at == first { issue(mut out, "property name must not be empty", begin, at) }
-        // Cut only at ASCII delimiters, or at a space byte inside a character.
-        let name = std.bytes.Bytes.new()
-        for i in first..at { name.push_byte(text.byte(i)) }
-        out.accessors.push(Accessor.Key(name.to_str() ?? ""))
+        out.accessors.push(Accessor.Key(cut(text, first, at)))
         out.spans.push((begin, at))
     }
     if out.accessors.is_empty() {
@@ -108,9 +110,7 @@ priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
     } else {
         let first = at
         while at < text.len() && text.byte(at) != 93 && !ends_name(text.byte(at)) { at = at + 1 }
-        let raw = std.bytes.Bytes.new()
-        for i in first..at { raw.push_byte(text.byte(i)) }
-        let digits = raw.to_str() ?? ""
+        let digits = cut(text, first, at)
         let numeric = true
         let index = std.num.parse_i64(digits) ?? { numeric = false; 0i64 }
         if numeric {
@@ -132,32 +132,12 @@ priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
     out.spans.push((begin, at))
 }
 
-priv fn fold(text: str) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(text.len())
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if c == 95 { continue }
-        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
-    }
-    out
-}
+priv fn folded(name: str) -> str { std.text.ascii_lower_str(name.replace("_", "")) }
 
-priv fn edit_distance(a: Vec<u8>, b: Vec<u8>) -> u64 {
-    let row = Vec.with_capacity<u64>(b.len() + 1)
-    for j in 0..=b.len() { row.push(j) }
-    for i in 1..=a.len() {
-        let previous = row[0]
-        row[0] = i
-        for j in 1..=b.len() {
-            let substitute = previous + (if a[i - 1] == b[j - 1] { 0u64 } else { 1u64 })
-            previous = row[j]
-            row[j] = std.num.min(substitute, std.num.min(row[j - 1] + 1, previous + 1))
-        }
-    }
-    row[b.len()]
+// How many edits apart two names are, ignoring case and underscores, unless it is more than `cap`.
+priv fn name_distance(a: str, b: str, cap: u64) -> Option<u64> {
+    std.text.damerau_levenshtein(folded(a), folded(b), cap)
 }
-
-priv fn hex_digit(n: u8) -> u8 { if n < 10 { 48 + n } else { 87 + n } }
 
 // What Go's `unicode.IsPrint` rejects beyond ASCII: controls, spaces other
 // than ASCII, invisible format characters, private use and non-characters.
@@ -171,7 +151,7 @@ priv fn go_hidden(c: u32) -> bool {
 priv fn push_hex(mut out: std.bytes.Bytes, c: u32, digits: u32) {
     let shift = (digits - 1) * 4
     loop {
-        out.push_byte(hex_digit(((c >> shift) & 15).to_u8()))
+        out.push_byte(std.enc.hex_digit_lower(((c >> shift) & 15).to_u64()))
         if shift == 0 { break }
         shift = shift - 4
     }
@@ -219,36 +199,6 @@ pub fn go_quoted(text: str) -> str {
     let out = std.bytes.Bytes.new()
     go_quote(mut out, text)
     out.to_str() ?? ""
-}
-
-/// ESC string conversion, used by interpolation and `fn::toString`.
-pub fn value_string(value: std.json.Value) -> str {
-    match value {
-        .Str(text) => text.clone(),
-        .Null => "",
-        .List(items) => {
-            let out = std.bytes.Bytes.new()
-            for i in 0..items.len() {
-                if i != 0 { out.push_byte(44) }
-                go_quote(mut out, value_string(items[i]))
-            }
-            out.to_str() ?? ""
-        },
-        .Object { keys, values } => {
-            let out = std.bytes.Bytes.new()
-            let order = Vec.with_capacity<u64>(keys.len())
-            for i in 0..keys.len() { order.push(i) }
-            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
-            for i in 0..order.len() {
-                if i != 0 { out.push_byte(44) }
-                go_quote(mut out, keys[order[i]])
-                out.push_byte(61)
-                go_quote(mut out, value_string(values[order[i]]))
-            }
-            out.to_str() ?? ""
-        },
-        _ => value.encode(),
-    }
 }
 
 // encoding/json escapes HTML characters and the JS line separators in strings.
@@ -309,8 +259,7 @@ test "access parsing reports the upstream errors and recovers" {
     assert parsed.spans.len() == 2
 }
 
-test "string conversion quotes nested values with sorted keys" {
+test "JSON is written with sorted keys" {
     let value = std.json.Value.parse(r#"{"b":[1,"x"],"a":null}"#)?
-    assert value_string(value) == r#""a"="","b"="\"1\",\"x\"""#
     assert canonical_json(value) == r#"{"a":null,"b":[1,"x"]}"#
 }
