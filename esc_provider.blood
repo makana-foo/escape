@@ -26,6 +26,7 @@ pub service Providers default NoProviders {
     fn schema(name: str) -> ProviderSchema fails { ProviderError }
     fn open(name: str, inputs: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
     fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
+    fn encrypt(environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
     fn rotator(name: str) -> RotatorSchema fails { ProviderError }
     // `state` is null when the definition has none. Returns the outputs.
     fn rotator_open(name: str, inputs: std.json.Value, state: std.json.Value) -> ProviderValue fails { ProviderError }
@@ -44,6 +45,10 @@ pub layer NoProviders: Providers {
 
     fn decrypt(_environment: str, _ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError } {
         fail SecretHostError { message: "no decrypter configured" }
+    }
+
+    fn encrypt(_environment: str, _plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError } {
+        fail SecretHostError { message: "no encrypter configured" }
     }
 
     fn rotator(name: str) -> RotatorSchema fails { ProviderError } {

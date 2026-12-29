@@ -142,7 +142,34 @@ def positive(value):
     return parsed
 
 
+def crypt(blood_bin):
+    """Compare secret rewriting byte for byte with upstream's crypt corpus."""
+    with tempfile.TemporaryDirectory(prefix="esc-crypt-") as directory:
+        temp = Path(directory)
+        _, package, _ = prepare_go(temp)
+        blood = prepare_blood(temp, blood_bin)
+        passed = failed = 0
+        for plaintext in sorted((package / "testdata/crypt").glob("*.plaintext.yaml")):
+            name = plaintext.name.removesuffix(".plaintext.yaml")
+            ciphertext = plaintext.with_name(f"{name}.ciphertext.yaml")
+            for direction, source, expected in (("encrypt", plaintext, ciphertext), ("decrypt", ciphertext, plaintext)):
+                result = subprocess.run([str(blood)], input=source.read_bytes(), capture_output=True,
+                                        env={**os.environ, "ESC_NAME": name, "ESC_REWRITE": direction})
+                if result.returncode == 0 and result.stdout == expected.read_bytes():
+                    print(f"PASS {name} {direction}")
+                    passed += 1
+                else:
+                    print(f"FAIL {name} {direction}: {result.stderr.decode(errors='replace').strip() or 'different bytes'}")
+                    failed += 1
+        print(f"{passed} passed, {failed} failed")
+        return int(bool(failed or not passed))
+
+
 def main(mode):
+    if mode == "crypt":
+        parser = argparse.ArgumentParser(prog="esc-crypt")
+        parser.add_argument("--blood-bin", type=Path)
+        return crypt(parser.parse_args(sys.argv[2:]).blood_bin)
     bench = mode == "bench"
     parser = argparse.ArgumentParser(prog=f"esc-{mode}")
     parser.add_argument("fixtures", nargs="*", metavar="FIXTURE", help=(

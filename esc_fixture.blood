@@ -12,6 +12,12 @@ layer FixtureProviders: esc.Providers {
         move plaintext
     }
 
+    fn encrypt(_environment: str, plaintext: [u8]) -> std.bytes.Bytes {
+        let ciphertext = std.bytes.Bytes.with_capacity(plaintext.len())
+        for b in plaintext { ciphertext.push_byte(b ^ 128) }
+        move ciphertext
+    }
+
     // The swap and echo rotators of the upstream eval_test.go.
     fn rotator(name: str) -> esc.RotatorSchema fails { esc.ProviderError } {
         let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#) ?? std.json.Value.Bool(true)
@@ -85,8 +91,17 @@ layer FixtureProviders: esc.Providers {
     }
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, esc.RewriteError } {
     provide { std.sys.Host, FixtureProviders } { escape.run()? }
+}
+
+test "rewriting keeps comments and flow layout, and reverses" {
+    let plain = "values:\n  a: {'fn::secret': first}\n  b:\n    # header\n    fn::secret: second # line\n"
+    provide { FixtureProviders } {
+        let sealed = esc.encrypt_secrets(plain, "test")?
+        assert !sealed.contains("second") && sealed.contains("# header") && sealed.contains("# line")
+        assert esc.decrypt_secrets(sealed, "test")? == plain
+    }
 }
 
 test "checking an open never calls the provider" {

@@ -16,3 +16,5 @@ for mode in open check rotate; do
     [ "$mode" = open ] || flag="--$mode"
     scripts/esc-conformance --blood-bin "$temp/esc" $flag
 done
+echo "== crypt"
+python3 tools/esc-reference/esc-harness.py crypt --blood-bin "$temp/esc"

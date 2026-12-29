@@ -1,9 +1,18 @@
 namespace escape
 
-pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, esc.RewriteError } {
     let source = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
     let repetitions = if std.sys.Env.arg(0) is .Some(n) { std.num.max(std.num.parse_u64(n)?, 1u64) } else { 1u64 }
     let name = std.sys.Env.var("ESC_NAME") ?? ""
+    if std.sys.Env.var("ESC_REWRITE") is .Some(direction) {
+        let rewritten = if direction == "encrypt" {
+            esc.encrypt_secrets(source, name)?
+        } else {
+            esc.decrypt_secrets(source, name)?
+        }
+        std.sys.Stdio.write_out(rewritten)?
+        return
+    }
     let environments = std.json.Value.parse(std.sys.Env.var("ESC_ENVIRONMENTS") ?? "{}")?
     let context = std.json.Value.parse(std.sys.Env.var("ESC_CONTEXT") ?? "{}")?
     let rotate_paths: Vec<str> = std.json.decode(std.sys.Env.var("ESC_ROTATE_PATHS") ?? "[]")?
@@ -30,6 +39,6 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     std.sys.Stdio.write_out("\n")?
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, esc.RewriteError } {
     provide { std.sys.Host, esc.NoProviders } { run()? }
 }
