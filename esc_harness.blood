@@ -102,6 +102,8 @@ priv fn run(program: str, args: Vec<str>, source: str, settings: Vec<(str, str)>
     command.timeout_ns = seconds * SECOND
     let environment = Vec.new<str>()
     for (key, value) in std.sys.Env.vars() {
+        // Set once `blood` has switched to the pinned toolchain, it would keep another one from switching.
+        if key == "BLOOD_TOOLCHAIN_ACTIVE" { continue }
         let replaced = for (name, _) in settings { if name == key { break true } } else { false }
         if !replaced { environment.push("$key=$value") }
     }
