@@ -163,7 +163,7 @@ priv fn go_float(value: f64) -> str {
 }
 
 /// The JSON spelling of a plain scalar go-yaml resolves to a number, as
-/// upstream's `syntax.AsNumber` formats it.
+/// upstream's `syntax.AsNumber` formats it. Infinities and NaN are numbers that JSON cannot spell.
 pub fn resolve_number(text: str) -> Option<str> {
     if text.is_empty() || !(is_digit(text.byte(0)) || text.byte(0) is '+' | '-' | '.') { return .None }
     let plain = if text.contains("_") { text.replace("_", "") } else { text.clone() }
@@ -182,8 +182,17 @@ pub fn resolve_number(text: str) -> Option<str> {
             return .Some(if negative && magnitude != 0 { "-$magnitude" } else { "$magnitude" })
         }
     }
+    match plain {
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => return .Some("+Inf"),
+        "-.inf" | "-.Inf" | "-.INF" => return .Some("-Inf"),
+        ".nan" | ".NaN" | ".NAN" => return .Some("NaN"),
+        _ => (),
+    }
     if !float_syntax(bytes, start) { return .None }
-    .Some(go_float(std.num.parse_f64(plain) ?? { return .None }))
+    let value = std.num.parse_f64(plain) ?? { return .None }
+    // What is too large for a float stays a string.
+    if value > std.f64.MAX || value < -std.f64.MAX { return .None }
+    .Some(go_float(value))
 }
 
 // What a plain scalar with no tag stands for.
@@ -634,4 +643,13 @@ test "compact nested sequences stay sequences" {
 test "block scalars retain content, folding and chomping" {
     let json = parse_yaml("literal: |2-\r\n    # data  \r\n\r\n      deeper\r\nfolded: >\r\n  one\r\n  two\r\n\r\n  three\r\n\r\nkept: |+\r\n  last\r\n\r\n")?.json()
     assert json == "{\"literal\":\"  # data  \\n\\n    deeper\",\"folded\":\"one two\\nthree\\n\",\"kept\":\"last\\n\\n\"}"
+}
+
+test "numbers are spelled as Go formats them" {
+    for (text, number) in [
+        ("0777", "511"), ("0x1F", "31"), ("0o17", "15"), ("0b11", "3"), ("1_000", "1000"), ("-0", "0"), ("+3", "3"), ("1.50", "1.5"), ("1e3", "1000"),
+        ("1e6", "1e+06"), ("1e-5", "1e-05"), (".5", "0.5"), ("-0.0", "-0"), ("1e-400", "0"), ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "1.8446744073709552e+19"), (".inf", "+Inf"), ("-.INF", "-Inf"), (".NaN", "NaN"),
+        ("1e400", ""), ("-1e400", ""), ("1.2.3", ""), ("0x", ""), ("+", ""), (".", ""), ("1e", ""), (".infinity", ""),
+    ] { assert (resolve_number(text) ?? "") == number }
 }

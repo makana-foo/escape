@@ -16,8 +16,9 @@ priv const TEXTS: [str; 37] = [
     "世界", "<&>", "$$$${literal}", "{\"k\":[1,null]}", "aGVsbG8=",
 ]
 
-priv const NUMBERS: [str; 14] = [
+priv const NUMBERS: [str; 18] = [
     "0", "1", "-7", "+3", "0777", "0x1F", "0o17", "0b11", "1_000", "1.50", "1e3", "-0.0", "9007199254740993", "123456789012345678901234567890",
+    "1e400", ".inf", "-.INF", ".nan",
 ]
 
 priv const LITERALS: [str; 9] = ["null", "~", "", "true", "True", "FALSE", "no", ".inf", "2001-01-01"]
@@ -363,7 +364,7 @@ priv fn object(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u6
 priv fn expression(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
     match t.pick(if depth >= DEPTH { 5 } else { 10 }) {
         0 => string(mut t, mut w, TEXTS[t.pick(37)], width, flow),
-        1 => w.out.push(NUMBERS[t.pick(14)]),
+        1 => w.out.push(NUMBERS[t.pick(18)]),
         2 => {
             let literal = LITERALS[t.pick(9)]
             // An absent value inside a flow sequence would not be an element.

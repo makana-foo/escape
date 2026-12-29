@@ -1359,6 +1359,23 @@ priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs {
     out
 }
 
+// An infinity or NaN in a value, which JSON has no number for.
+priv fn unspeakable(g: Graph, value: u64) -> Option<str> {
+    match g.values[value].data {
+        .Number(text) => if text is "+Inf" | "-Inf" | "NaN" { return .Some(text.clone()) },
+        .List(items) => {
+            for i in 0..items.len() { if unspeakable(g, items[i]) is .Some(found) { return .Some(found.clone()) } }
+        },
+        .Object { .. } => {
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) && unspeakable(g, child) is .Some(found) { return .Some(found.clone()) }
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
 priv fn encode_value(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers } {
     let out = result(mut r, x)
     let operand = r.g.exprs[x].items[0]
@@ -1366,6 +1383,10 @@ priv fn encode_value(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs 
     combine(mut r, out, arg)
     if !r.g.values[out].unknown {
         export_marks(mut r.g, arg, "")
+        if kind == .ToJson && unspeakable(r.g, arg) is .Some(number) {
+            expr_error(mut r, x, "failed to encode JSON: json: invalid number literal ${go_quoted(number)}")
+            return unknown_result(mut r, out)
+        }
         let json = plain_json(r.g, arg, false)
         let text = if kind == .ToJson { canonical_json(json) } else { encode_yaml(json) }
         if !charge(mut r, text.len()) { return unknown_result(mut r, out) }

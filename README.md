@@ -82,6 +82,7 @@ with `blood test -k 'a patch' --fuzz 60s`.
   `--exact` can report these.
 - Strings are UTF-8. Bytes from `fn::fromBase64` that are not become replacement characters, where upstream keeps
   them for `fn::toBase64` and writes them as `!!binary` in `fn::toYAML`. Pass binary data through still encoded.
+- `.inf` and `.nan` are exported as strings; upstream fails to export an environment that holds one.
 - Imports are given as a map. There is no environment loader service, so no import authorization, name
   resolution or per-environment decrypter.
 - Providers are tested only with upstream's test doubles. No real provider is implemented.

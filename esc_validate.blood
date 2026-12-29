@@ -308,8 +308,7 @@ priv fn check_kind(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: 
         .Number(text) => {
             if !check_type(g, mut diags, "number", accept, loc) { return false }
             let errors = Vec.new<str>()
-            let number = std.json.Value.parse(text) ?? std.json.Value.Null
-            schema_numeric(mut errors, number, accept, "")
+            if (try std.json.Value.parse(text)) is .Ok(number) { schema_numeric(mut errors, number, accept, "") }
             complain_all(g, mut diags, loc, errors)
         },
         .Str(text) => {
