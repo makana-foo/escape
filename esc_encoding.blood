@@ -83,10 +83,7 @@ priv fn yaml_ambiguous(text: str) -> bool {
     if start == text.len() { return false }
     let first = text.byte(start)
     if !is_digit(first) && first != 46 { return false }
-    if text.contains("_") {
-        let number = text.replace("_", "")
-        if yaml_number(number, start) { return true }
-    } else if yaml_number(text, start) { return true }
+    if resolve_number(text).is_some() { return true }
     if is_timestamp(text) { return true }
     // Legacy sexagesimal numbers.
     if !is_digit(first) || !text.contains(":") { return false }
@@ -95,32 +92,6 @@ priv fn yaml_ambiguous(text: str) -> bool {
         if !is_digit(b) && b != 58 && b != 46 && b != 95 { return false }
     }
     true
-}
-
-priv fn yaml_number(text: str, start: u64) -> bool {
-    let parsed = try { let _ = std.num.parse_f64(text)?; true } catch {
-        std.Malformed { .. } => false
-    }
-    if parsed { return true }
-    let body = text[start..text.len()]
-    if body.len() > 2 && body.byte(0) == 48 {
-        let base = match body.byte(1) {
-            98 | 66 => 2u8,
-            111 | 79 => 8u8,
-            120 | 88 => 16u8,
-            _ => 0u8,
-        }
-        if base != 0 {
-            for i in 2..body.len() {
-                let b = body.byte(i)
-                if is_digit(b) && b - 48 < base { continue }
-                if base == 16 && ((b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { continue }
-                return false
-            }
-            return true
-        }
-    }
-    false
 }
 
 priv fn yaml_indent(mut out: str, width: u64) {

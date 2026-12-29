@@ -456,20 +456,22 @@ priv fn flow_entry(mut p: YamlParser, src: [u8], first: bool, close: TokenKind, 
     next_token(mut p, src)?.kind != close
 }
 
-// A key or value in a flow collection, which may be left out.
-priv fn flow_operand(mut p: YamlParser, src: [u8], close: TokenKind, depth: u64) -> u64 fails { YamlFault } {
+// A key after `?` in a flow mapping, which may be left out.
+priv fn flow_key(mut p: YamlParser, src: [u8], depth: u64) -> u64 fails { YamlFault } {
     let token = next_token(mut p, src)?
-    if token.kind == close || token.kind is .Value | .FlowEntry { return missing_node(mut p, token.start) }
+    if token.kind is .Value | .FlowEntry | .FlowMappingEnd { return missing_node(mut p, token.start) }
     parse_node(mut p, src, false, false, depth + 1)?
 }
 
-// The value of a flow mapping's entry, if there is one.
+// The value of an entry in a flow collection ended by `close`, if there is one.
 priv fn flow_value(mut p: YamlParser, src: [u8], close: TokenKind, depth: u64) -> u64 fails { YamlFault } {
     let token = next_token(mut p, src)?
     if token.kind != .Value { return missing_node(mut p, token.start) }
     skip_token(mut p)
     let after = next_token(mut p, src)?
-    if after.kind == close || after.kind == .FlowEntry { return missing_node(mut p, after.start) }
+    if after.kind == close || after.kind == .FlowEntry {
+        return missing_node(mut p, if close == .FlowSequenceEnd { token.start } else { after.start })
+    }
     parse_node(mut p, src, false, false, depth + 1)?
 }
 
@@ -501,7 +503,11 @@ priv fn flow_pair(mut p: YamlParser, src: [u8], start: Mark, depth: u64) -> u64 
     })
     let base = p.pending.len()
     skip_token(mut p)
-    let key = flow_operand(mut p, src, .FlowSequenceEnd, depth)?
+    let next = next_token(mut p, src)?
+    let absent = next.kind is .Value | .FlowEntry | .FlowSequenceEnd
+    // go-yaml takes the token after an absent key for part of it.
+    if absent { skip_token(mut p) }
+    let key = if absent { missing_node(mut p, next.end) } else { parse_node(mut p, src, false, false, depth + 1)? }
     p.pending.push(key.to_u32())
     let value = flow_value(mut p, src, .FlowSequenceEnd, depth)?
     p.pending.push(value.to_u32())
@@ -517,7 +523,7 @@ priv fn flow_mapping(mut p: YamlParser, src: [u8], node: YamlNode, depth: u64) -
     while flow_entry(mut p, src, p.pending.len() == base, .FlowMappingEnd, open, "did not find expected ',' or '}'")? {
         let keyed = next_token(mut p, src)?.kind == .Key
         if keyed { skip_token(mut p) }
-        let key = if keyed { flow_operand(mut p, src, .FlowMappingEnd, depth)? } else { parse_node(mut p, src, false, false, depth + 1)? }
+        let key = if keyed { flow_key(mut p, src, depth)? } else { parse_node(mut p, src, false, false, depth + 1)? }
         p.pending.push(key.to_u32())
         let value = if keyed { flow_value(mut p, src, .FlowMappingEnd, depth)? } else { missing_node(mut p, next_token(mut p, src)?.start) }
         p.pending.push(value.to_u32())
