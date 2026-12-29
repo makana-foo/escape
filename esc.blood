@@ -1,1131 +1,1542 @@
 namespace esc
 
+// The evaluator, after eval/eval.go and eval/value.go in the pinned SDK. An
+// expression graph and a value graph are kept in two arenas and linked by index,
+// so that values can share their bases and definitions as upstream's pointers do.
+
+@derive(Copy, Eq)
+pub enum ExprKind { Missing, Literal, Node, Access }
+
+@derive(Copy, Eq)
+pub enum ExprState { Declared, Evaluating, Done }
+
+pub struct Expr {
+    kind: ExprKind,
+    // The syntax it came from; none for a missing expression.
+    node: Option<u64>,
+    path: str,
+    base: Option<u64>,
+    schema: std.json.Value,
+    state: ExprState = .Declared,
+    secret: bool = false,
+    value: Option<u64> = .None,
+    // Array elements, a builtin's operands, or object properties in key order.
+    items: Vec<u64> = [],
+    keys: Vec<str> = [],
+    input_schema: std.json.Value = .Bool(true),
+    state_schema: std.json.Value = .Bool(true),
+    // For each part of the syntax, the value each accessor resolved to.
+    access: Vec<Vec<u64>> = [],
+    // For a late-bound access of an unknown value.
+    receiver: u64 = 0,
+}
+
+pub enum Data {
+    Null,
+    Bool(bool),
+    Number(str),
+    Str(str),
+    List(Vec<u64>),
+    // Keys are sorted.
+    Object { keys: Vec<str>, ids: Vec<u64> },
+}
+
+pub struct Value {
+    def: u64,
+    base: Option<u64> = .None,
+    schema: std.json.Value,
+    unknown: bool = false,
+    rotate_only: bool = false,
+    secret: bool = false,
+    final: bool = false,
+    data: Data = .Null,
+    // Upstream caches a value's first export, which fixes the environment named
+    // by ranges that have no source.
+    exported_as: Option<str> = .None,
+}
+
+pub struct Graph {
+    ast: Ast,
+    exprs: Vec<Expr>,
+    values: Vec<Value>,
+}
+
+struct Context {
+    name: str,
+    decl_keys: Vec<u64>,
+    decl_values: Vec<u64>,
+    imports: Vec<Import>,
+    base: Option<u64> = .None,
+    root: u64 = 0,
+    my_context: u64 = 0,
+    my_imports: u64 = 0,
+    is_root: bool,
+    rotating: bool,
+    // The `${context.rootEnvironment.name}` this environment sees.
+    exec_root: str,
+    context_json: std.json.Value,
+}
+
+struct Imported {
+    evaluating: bool,
+    value: Option<u64>,
+}
+
 /// New rotator state, to be written back into the definition at `path`.
-@derive(std.Json)
 pub struct Patch {
     path: str,
-    value: std.json.Value,
+    state: ProviderValue,
 }
 
-@derive(std.Json)
-pub struct Evaluation {
-    values: std.json.Value,
-    secrets: Vec<str>,
-    unknowns: Vec<str>,
-    diagnostics: Vec<str>,
-    @std.Json(omit_empty) patches: Vec<Patch>,
-}
-
-struct State {
-    definitions: std.json.Value,
-    base: std.json.Value,
-    special: std.json.Value,
-    cache: Map<str, std.json.Value>,
-    active: Set<str>,
-    secret: Set<str>,
-    unknown: Set<str>,
-    final_paths: Set<str>,
-    // Objects as defined, before imports were merged into them: ESC's string
-    // conversion leaves inherited properties out.
-    own: Map<str, std.json.Value>,
-    // What is known about the type of an unknown value, for symbolic checking.
-    schemas: Map<str, std.json.Value>,
-    // Paths where an object was defined over an unknown import, which hides
-    // whatever that import had beneath it.
-    barriers: Set<str>,
-    checking: bool,
+struct Run {
+    g: Graph,
+    contexts: Vec<Context>,
+    diags: Vec<Diag>,
+    imports: Map<str, Imported>,
+    environments: std.json.Value,
+    context: std.json.Value,
+    validating: bool,
     show_secrets: bool,
-    environment: str,
+    rotate_paths: Set<str>,
+    patches: Vec<Patch>,
+    // Bytes left for values, so that repeated references cannot grow without bound.
     budget: u64,
-    diagnostics: Vec<str>,
-    host: Host,
-    // Whether this is the environment being opened, not one it imports.
-    root_document: bool,
+    exhausted: bool = false,
+    depth: u64,
 }
 
-priv fn diagnostic_path(path: str) -> str {
-    if path.starts_with("[") { "values$path" }
-    else if !path.is_empty() { "values.$path" }
-    else { "values" }
+// Takes `size` bytes from the budget, reporting once when it runs out.
+priv fn charge(mut r: Run, size: u64) -> bool {
+    if !r.exhausted && size <= r.budget {
+        r.budget = r.budget - size
+        return true
+    }
+    if !r.exhausted { r.diags.push(Diag { summary: "evaluation output exceeds its size limit" }) }
+    r.exhausted = true
+    false
 }
 
-priv fn diagnose(mut s: State, path: str, message: str) {
-    s.diagnostics.push("${diagnostic_path(path)}: $message")
+priv fn new_value(mut r: Run, move value: Value) -> u64 {
+    let size = 64u64 + match value.data {
+        .Str(text) => text.len(),
+        _ => 0u64,
+    }
+    if !charge(mut r, size) {
+        value.data = .Null
+        value.unknown = true
+        value.base = .None
+    }
+    r.g.values.push(move value)
+    r.g.values.len() - 1
 }
 
-priv fn problem(mut s: State, path: str, message: str) -> std.json.Value {
-    diagnose(mut s, path, message)
-    if !path.is_empty() { s.unknown.insert(path.clone()); }
-    std.json.Value.Null
+priv fn new_expr(mut r: Run, move expr: Expr) -> u64 {
+    r.g.exprs.push(move expr)
+    r.g.exprs.len() - 1
 }
 
-priv fn identifier_char(c: u8, digit: bool) -> bool {
-    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (digit && c >= 48 && c <= 57)
+pub fn expr_span(g: Graph, expr: u64) -> Option<Span> {
+    let node = g.exprs[expr].node ?? { return .None }
+    g.ast.nodes[node].span
 }
 
+priv fn node_path(g: Graph, expr: u64) -> str {
+    let node = g.exprs[expr].node ?? { return "" }
+    g.ast.nodes[node].path.clone()
+}
+
+priv fn node_error(mut r: Run, node: Option<u64>, move summary: str) {
+    let span: Option<Span> = .None
+    let path = ""
+    if node is .Some(id) {
+        span = r.g.ast.nodes[id].span
+        path = r.g.ast.nodes[id].path.clone()
+    }
+    r.diags.push(Diag { summary: move summary, span, path: move path })
+}
+
+priv fn expr_error(mut r: Run, expr: u64, move summary: str) {
+    node_error(mut r, r.g.exprs[expr].node, move summary)
+}
+
+priv fn accessor_error(mut r: Run, node: Option<u64>, span: Option<Span>, move summary: str) {
+    let at = span
+    let path = ""
+    if node is .Some(id) {
+        if at.is_none() { at = r.g.ast.nodes[id].span }
+        path = r.g.ast.nodes[id].path.clone()
+    }
+    r.diags.push(Diag { summary: move summary, span: at, path: move path })
+}
+
+/// The member `key` of an object value's own data.
+pub fn own_member(g: Graph, value: u64, key: str) -> Option<u64> {
+    if g.values[value].data is .Object { keys, ids } {
+        let low = 0u64
+        let high = keys.len()
+        while low < high {
+            let middle = (low + high) / 2
+            match std.text.cmp(keys[middle], key) {
+                .Less => { low = middle + 1 },
+                .Greater => { high = middle },
+                .Equal => { return .Some(ids[middle]) },
+            }
+        }
+    }
+    .None
+}
+
+/// An object value's keys, with those of its bases, per JSON merge patch.
+pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if g.values[value].data is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    } else {
+        return out
+    }
+    if g.values[value].base is .Some(base) {
+        let below = merged_keys(g, base)
+        let added = false
+        let own = out.len()
+        for key in move below {
+            if own_member(g, value, key).is_none() { out.push(key.clone()); added = true }
+        }
+        if added { out.sort() }
+    }
+    out
+}
+
+/// The member `key` of an object value or of its bases. Unknown values have no
+/// members of their own, so this never synthesizes one.
+pub fn member(g: Graph, value: u64, key: str) -> Option<u64> {
+    let at = value
+    loop {
+        if g.values[at].data is .Object { .. } {
+            if own_member(g, at, key) is .Some(found) { return .Some(found) }
+            at = g.values[at].base ?? { return .None }
+            continue
+        }
+        return .None
+    }
+}
+
+// value.property: a member, or a late-bound access of an unknown value.
+priv fn property(mut r: Run, value: u64, node: Option<u64>, key: str, depth: u64) -> Option<u64> {
+    if r.g.values[value].data is .Object { .. } {
+        if own_member(r.g, value, key) is .Some(found) { return .Some(found) }
+        let base = r.g.values[value].base ?? { return .None }
+        return property(mut r, base, node, key, depth + 1)
+    }
+    if !r.g.values[value].unknown || depth >= 64 { return .None }
+    let schema = s_property(r.g.values[value].schema, key)
+    let base: Option<u64> = .None
+    if r.g.values[value].base is .Some(below) { base = property(mut r, below, node, key, depth + 1) }
+    let def = new_expr(mut r, Expr {
+        kind: .Access, node, path: key.clone(), base, schema: schema.clone(), state: .Done, receiver: value,
+    })
+    .Some(new_value(mut r, Value { def, base, schema: move schema, unknown: true }))
+}
+
+priv fn contains_unknowns(g: Graph, value: u64) -> bool {
+    if g.values[value].unknown { return true }
+    match g.values[value].data {
+        .List(items) => {
+            for i in 0..items.len() { if contains_unknowns(g, items[i]) { return true } }
+        },
+        .Object { .. } => {
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) && contains_unknowns(g, child) { return true }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+// Unknown rotate-only values are not observed unless rotating.
+priv fn observable_unknowns(g: Graph, value: u64, rotating: bool) -> bool {
+    if g.values[value].unknown {
+        return !(g.values[value].rotate_only && !rotating)
+    }
+    match g.values[value].data {
+        .List(items) => {
+            for i in 0..items.len() { if observable_unknowns(g, items[i], rotating) { return true } }
+        },
+        .Object { .. } => {
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) && observable_unknowns(g, child, rotating) { return true }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn contains_secrets(g: Graph, value: u64) -> bool {
+    if g.values[value].secret { return true }
+    match g.values[value].data {
+        .List(items) => {
+            for i in 0..items.len() { if contains_secrets(g, items[i]) { return true } }
+        },
+        .Object { .. } => {
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) && contains_secrets(g, child) { return true }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn combine(mut r: Run, value: u64, other: u64) {
+    r.g.values[value].unknown = contains_unknowns(r.g, value) || contains_unknowns(r.g, other)
+    r.g.values[value].secret = contains_secrets(r.g, value) || contains_secrets(r.g, other)
+}
+
+struct Text {
+    text: str,
+    unknown: bool,
+    secret: bool,
+}
+
+// value.toString. An object's inherited members are left out, as upstream does.
+priv fn text_of(g: Graph, value: u64) -> Text {
+    let secret = g.values[value].secret
+    if g.values[value].unknown { return Text { text: "[unknown]", unknown: true, secret } }
+    match g.values[value].data {
+        .Null => Text { text: "", unknown: false, secret },
+        .Bool(truth) => Text { text: if truth { "true" } else { "false" }, unknown: false, secret },
+        .Number(text) => Text { text: text.clone(), unknown: false, secret },
+        .Str(text) => Text { text: text.clone(), unknown: false, secret },
+        .List(items) => {
+            let out = std.bytes.Bytes.new()
+            let unknown = false
+            for i in 0..items.len() {
+                let part = text_of(g, items[i])
+                if i != 0 { out.push_byte(44) }
+                go_quote(mut out, part.text)
+                unknown = unknown || part.unknown
+                secret = secret || part.secret
+            }
+            Text { text: out.to_str() ?? "", unknown, secret }
+        },
+        .Object { keys, ids } => {
+            let out = std.bytes.Bytes.new()
+            let unknown = false
+            for i in 0..keys.len() {
+                let part = text_of(g, ids[i])
+                if i != 0 { out.push_byte(44) }
+                go_quote(mut out, keys[i])
+                out.push_byte(61)
+                go_quote(mut out, part.text)
+                unknown = unknown || part.unknown
+                secret = secret || part.secret
+            }
+            Text { text: out.to_str() ?? "", unknown, secret }
+        },
+    }
+}
+
+/// `esc.Value.ToJSON`: the plain JSON a value stands for.
+pub fn plain_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
+    if g.values[value].secret && redact { return std.json.Value.Str("[secret]") }
+    if g.values[value].unknown { return std.json.Value.Str("[unknown]") }
+    match g.values[value].data {
+        .Null => std.json.Value.Null,
+        .Bool(truth) => std.json.Value.Bool(truth),
+        .Number(text) => std.json.Value.parse(text) ?? std.json.Value.Str(text.clone()),
+        .Str(text) => std.json.Value.Str(text.clone()),
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(plain_json(g, items[i], redact)) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { .. } => {
+            let out = std.json.object()
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) { out.push(key, plain_json(g, child, redact)) }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+    }
+}
+
+// Turns what a provider or decoder returned into values. `source` says where it
+// is secret or unknown, and `all` makes everything below secret.
+priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: ProviderValue, all: bool) -> u64 {
+    let secret = all || r.g.exprs[def].secret || (!source.secret_paths.is_empty() && source.secret_paths.contains(path))
+    let unknown = !source.unknown_paths.is_empty() && source.unknown_paths.contains(path)
+    match json {
+        .Null => new_value(mut r, Value { def, schema: if unknown { s_always() } else { s_type("null") }, secret, unknown }),
+        .Bool(truth) => new_value(mut r, Value {
+            def, schema: s_const("boolean", json), secret, data: .Bool(truth),
+        }),
+        .Number(_) => new_value(mut r, Value {
+            def, schema: s_const("number", json), secret, data: .Number(json.encode()),
+        }),
+        .Str(text) => new_value(mut r, Value {
+            def, schema: s_const("string", json), secret, data: .Str(text.clone()),
+        }),
+        .List(items) => {
+            let ids = Vec.with_capacity<u64>(items.len())
+            let schemas = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                let child = unexport(mut r, items[i], def, "$path[$i]", source, all)
+                schemas.push(r.g.values[child].schema.clone())
+                ids.push(child)
+            }
+            new_value(mut r, Value { def, schema: s_tuple(move schemas), secret, data: .List(move ids) })
+        },
+        .Object { keys, values } => {
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            let names = Vec.with_capacity<str>(keys.len())
+            let ids = Vec.with_capacity<u64>(keys.len())
+            let schemas = Vec.with_capacity<std.json.Value>(keys.len())
+            for i in order {
+                // A repeated member keeps its last value.
+                if !names.is_empty() && names[names.len() - 1] == keys[i] {
+                    let _ = names.pop() ?? ""
+                    let _ = ids.pop() ?? 0u64
+                    let _ = schemas.pop() ?? s_never()
+                }
+                let child = unexport(mut r, values[i], def, property_path(path, keys[i]), source, all)
+                schemas.push(r.g.values[child].schema.clone())
+                ids.push(child)
+                names.push(keys[i].clone())
+            }
+            let schema = s_record(names, schemas, .None)
+            new_value(mut r, Value { def, schema: move schema, secret, data: .Object { keys: move names, ids: move ids } })
+        },
+    }
+}
+
+priv fn nothing_marked() -> ProviderValue { ProviderValue { value: std.json.Value.Null } }
+
+// The path syntax of `ProviderValue.secret_paths`.
 priv fn property_path(parent: str, key: str) -> str {
     let identifier = !key.is_empty()
     for i in 0..key.len() {
-        if !identifier_char(key.byte(i), i != 0) { identifier = false; break }
+        let c = key.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (i != 0 && c >= 48 && c <= 57)) {
+            identifier = false
+            break
+        }
     }
     if !identifier { return "$parent[${std.json.encode(key)}]" }
     if parent.is_empty() { return key.clone() }
     "$parent.$key"
 }
 
-priv fn charge(value: std.json.Value, mut available: u64) -> bool {
-    if available < 64 { return false }
-    available = available - 64
-    match value {
-        .Str(text) => {
-            if available < text.len() { return false }
-            available = available - text.len()
-        },
+priv fn gather(g: Graph, value: u64, path: str, mut out: ProviderValue) -> std.json.Value {
+    if g.values[value].secret && !path.is_empty() { out.secret_paths.push(path.clone()) }
+    if g.values[value].unknown {
+        out.unknown_paths.push(path.clone())
+        return std.json.Value.Null
+    }
+    match g.values[value].data {
         .List(items) => {
-            for i in 0..items.len() { if !charge(items[i], mut available) { return false } }
-        },
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                let size = keys[i].len()
-                if available < size { return false }
-                available = available - size
-                if !charge(values[i], mut available) { return false }
-            }
-        },
-        _ => (),
-    }
-    true
-}
-
-priv fn memo(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    if s.cache.get_view(path) is .Some(v) {
-        let cached = v.to_owned()
-        if charge(cached, mut s.budget) { return cached }
-        return problem(mut s, path, "evaluation output exceeds its size limit")
-    }
-    if s.active.contains(path) { return problem(mut s, path, "cyclic reference to $path") }
-    let base = lookup_path(s.base, path)
-    if base is .Some(previous) && s.final_paths.contains(path) {
-        diagnose(mut s, path, "cannot override final value")
-        let v = previous.clone()
-        s.cache.insert(path.clone(), v.clone())
-        return v
-    }
-    // A local definition replaces what an import said about this path.
-    let base_unknown = base.is_some() && s.unknown.contains(path)
-    if base.is_some() {
-        s.unknown.remove(path);
-        s.secret.remove(path);
-    }
-    s.active.insert(path.clone());
-    let v = expression(mut s, expr, path, depth + 1)
-    s.active.remove(path);
-    if base_unknown && v.is_object() { s.barriers.insert(path.clone()); }
-    if base is .Some(previous) {
-        if !s.unknown.contains(path) && !base_unknown {
-            if previous.is_object() && v.is_object() { s.own.insert(path.clone(), v.clone()) }
-            v = merge(previous, v)
-        }
-    }
-    if !charge(v, mut s.budget) { return problem(mut s, path, "evaluation output exceeds its size limit") }
-    s.cache.insert(path.clone(), v.clone())
-    v
-}
-
-enum Access { Key(str), Index(u64) }
-
-priv fn accessor(name: str, mut at: u64) -> Option<Access> {
-    if name.byte(at) == 91 {
-        at = at + 1
-        if at == name.len() { return .None }
-        let start = at
-        if name.byte(at) == 34 {
-            at = at + 1
-            while at < name.len() && name.byte(at) != 34 {
-                if name.byte(at) == 92 { at = at + 1 }
-                at = at + 1
-            }
-            if at >= name.len() { return .None }
-            at = at + 1
-            let token = name[start..at].clone()
-            let key: str = std.json.decode(token) ?? { return .None }
-            if at == name.len() || name.byte(at) != 93 { return .None }
-            at = at + 1
-            return .Some(Access.Key(move key))
-        }
-        let end = name.find_from("]", at) ?? { return .None }
-        let token = name[start..end].clone()
-        let index = std.num.parse_u64(token) ?? { return .None }
-        at = end + 1
-        return .Some(Access.Index(index))
-    }
-    if at != 0 {
-        if name.byte(at) != 46 { return .None }
-        at = at + 1
-    }
-    let start = at
-    while at < name.len() && name.byte(at) != 46 && name.byte(at) != 91 { at = at + 1 }
-    if at == start { return .None }
-    .Some(Access.Key(name[start..at].clone()))
-}
-
-priv fn child(receiver: std.json.Value, access: Access) -> Option<std.json.Value> {
-    match access {
-        .Key(key) => .Some(receiver.get(key) ?? { return .None }),
-        .Index(index) => .Some(receiver.at(index) ?? { return .None }),
-    }
-}
-
-priv fn lookup_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
-    if path.is_empty() { return .None }
-    let at = 0u64
-    let step = accessor(path, mut at) ?? { return .None }
-    let current = child(root, step) ?? { return .None }
-    while at < path.len() {
-        let part = accessor(path, mut at) ?? { return .None }
-        current = child(current, part) ?? { return .None }
-    }
-    .Some(move current)
-}
-
-priv fn builtin_object(expr: std.json.Value) -> bool {
-    if expr is .Object { keys, .. } {
-        return keys.len() == 1 && keys[0].starts_with("fn::")
-    }
-    false
-}
-
-priv fn access_error(mut s: State, path: str, message: str) -> std.json.Value {
-    diagnose(mut s, path, message)
-    mark_unknown(mut s, path)
-}
-
-// The value selected by one accessor, or the upstream diagnostic for why there is none.
-priv fn step(receiver: std.json.Value, part: Accessor) -> Result<std.json.Value, str> {
-    match receiver {
-        .List(items) => {
-            match part {
-                .Key(_) => .Err("cannot access an array element using a property name"),
-                .Index(index) => {
-                    if index < 0 { return .Err("array indices must not be negative") }
-                    let at = index.to_u64()
-                    if at >= items.len() {
-                        return .Err("array index $index out-of-bounds for array of length ${items.len()}")
-                    }
-                    .Ok(items[at].clone())
-                },
-            }
+            let elements = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { elements.push(gather(g, items[i], "$path[$i]", mut out)) }
+            std.json.Value.List(move elements.items)
         },
         .Object { .. } => {
-            match part {
-                .Index(_) => .Err("cannot access an object property using an integer index"),
-                .Key(key) => {
-                    let next = receiver.get(key) ?? {
-                        return .Err("unknown property ${std.json.encode(key)}${did_you_mean(key, receiver)}")
-                    }
-                    .Ok(move next)
-                },
+            let object = std.json.object()
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) {
+                    object.push(key, gather(g, child, property_path(path, key), mut out))
+                }
+            }
+            std.json.ObjectBuilder.finish(move object)
+        },
+        _ => plain_json(g, value, false),
+    }
+}
+
+/// What a provider is given: the plain JSON, where it is secret and unknown.
+pub fn provider_value(g: Graph, value: u64) -> ProviderValue {
+    let out = ProviderValue { value: std.json.Value.Null, secret: g.values[value].secret }
+    let json = gather(g, value, "", mut out)
+    out.value = move json
+    out
+}
+
+priv fn is_same(g: Graph, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if !g.values[a].unknown || !g.values[b].unknown { return false }
+    let x = g.values[a].def
+    let y = g.values[b].def
+    if g.exprs[x].kind != .Access || g.exprs[y].kind != .Access { return false }
+    g.exprs[x].path == g.exprs[y].path && is_same(g, g.exprs[x].receiver, g.exprs[y].receiver)
+}
+
+priv fn merge(mut r: Run, value: u64, base: Option<u64>, depth: u64) {
+    let below = base ?? { return }
+    if depth >= 128 || is_same(r.g, value, below) { return }
+    if r.g.values[value].base is .Some(existing) {
+        merge(mut r, existing, base, depth + 1)
+    } else {
+        r.g.values[value].base = base
+    }
+    let under = r.g.values[value].base ?? { return }
+    if r.g.values[value].data is .Object { keys, ids } {
+        let names = keys.clone()
+        let members = ids.clone()
+        for i in 0..names.len() {
+            let node = r.g.exprs[r.g.values[members[i]].def].node
+            let inherited = property(mut r, under, node, names[i], 0)
+            merge(mut r, members[i], inherited, depth + 1)
+        }
+    }
+    let schema = merged_schema(r.g.values[under].schema, r.g.values[value].schema)
+    r.g.values[value].schema = move schema
+}
+
+priv fn copy_value(mut r: Run, value: u64, mut memo: Map<u64, u64>, depth: u64) -> u64 {
+    if memo.lookup(value) is .Some(done) { return done }
+    let data = if depth >= 128 || r.exhausted {
+        Data.Null
+    } else {
+        match r.g.values[value].data {
+            .List(items) => {
+                let source = items.clone()
+                let out = Vec.with_capacity<u64>(source.len())
+                for i in 0..source.len() { out.push(copy_value(mut r, source[i], mut memo, depth + 1)) }
+                Data.List(move out)
+            },
+            .Object { keys, ids } => {
+                let names = keys.clone()
+                let source = ids.clone()
+                let out = Vec.with_capacity<u64>(source.len())
+                for i in 0..source.len() { out.push(copy_value(mut r, source[i], mut memo, depth + 1)) }
+                Data.Object { keys: move names, ids: move out }
+            },
+            .Null => Data.Null,
+            .Bool(truth) => Data.Bool(truth),
+            .Number(text) => Data.Number(text.clone()),
+            .Str(text) => Data.Str(text.clone()),
+        }
+    }
+    let base: Option<u64> = .None
+    if r.g.values[value].base is .Some(below) && depth < 128 {
+        base = .Some(copy_value(mut r, below, mut memo, depth + 1))
+    }
+    let out = new_value(mut r, Value {
+        def: r.g.values[value].def, base, schema: r.g.values[value].schema.clone(),
+        unknown: r.g.values[value].unknown, secret: r.g.values[value].secret,
+        final: r.g.values[value].final, data: move data,
+    })
+    memo.insert(value, out)
+    out
+}
+
+priv fn copy(mut r: Run, value: u64) -> u64 {
+    let memo = Map.new<u64, u64>()
+    copy_value(mut r, value, mut memo, 0)
+}
+
+priv fn literal_schema(kind: NodeKind, text: str) -> std.json.Value {
+    match kind {
+        .Null => s_type("null"),
+        .Bool => s_const("boolean", std.json.Value.Bool(text == "true")),
+        .Number => s_const("number", std.json.Value.parse(text) ?? std.json.Value.Str(text.clone())),
+        _ => s_const("string", std.json.Value.Str(text.clone())),
+    }
+}
+
+priv fn missing_expr(mut r: Run, path: str, base: Option<u64>) -> u64 {
+    new_expr(mut r, Expr { kind: .Missing, node: .None, path: path.clone(), base, schema: s_always() })
+}
+
+priv fn declare_operand(mut r: Run, operand: Option<u64>, depth: u64) -> u64 {
+    declare(mut r, "", operand, .None, depth + 1)
+}
+
+// Creates the expression for a syntax node and its children.
+priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, depth: u64) -> u64 {
+    let node = syntax ?? { return missing_expr(mut r, path, base) }
+    if depth >= 128 {
+        node_error(mut r, syntax, "evaluation depth exceeded")
+        return missing_expr(mut r, path, base)
+    }
+    let kind = r.g.ast.nodes[node].kind
+    let items = Vec.new<u64>()
+    let names = Vec.new<str>()
+    let secret_child = false
+    let schema = match kind {
+        .Null | .Bool | .Number | .Str => {
+            let schema = literal_schema(kind, r.g.ast.nodes[node].text)
+            return new_expr(mut r, Expr { kind: .Literal, node: syntax, path: path.clone(), base, schema })
+        },
+        .Interpolate => s_type("string"),
+        .Symbol => s_always(),
+        .Array => {
+            let elements = r.g.ast.nodes[node].items.clone()
+            for i in 0..elements.len() {
+                items.push(declare(mut r, "$path[$i]", .Some(elements[i]), .None, depth + 1))
+            }
+            s_array(s_always())
+        },
+        .Object => {
+            let keys = r.g.ast.nodes[node].keys.clone()
+            let values = r.g.ast.nodes[node].items.clone()
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { if keys[i].is_some() { order.push(i) } }
+            // A stable sort, so that the first of two equal keys is the one declared.
+            order.sort_by { (a: u64, b: u64) -> Ordering =>
+                let left = keys[a] ?? 0u64
+                let right = keys[b] ?? 0u64
+                match std.text.cmp(r.g.ast.nodes[left].text, r.g.ast.nodes[right].text) {
+                    .Equal => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal },
+                    other => other,
+                }
+            }
+            for i in order {
+                let key_node = keys[i] ?? continue
+                let key = r.g.ast.nodes[key_node].text.clone()
+                if !names.is_empty() && names[names.len() - 1] == key {
+                    node_error(mut r, keys[i], "duplicate key ${std.json.encode(key)}")
+                    continue
+                }
+                let inherited: Option<u64> = .None
+                if base is .Some(below) { inherited = property(mut r, below, keys[i], key, 0) }
+                items.push(declare(mut r, join_key(path, key), .Some(values[i]), inherited, depth + 1))
+                names.push(move key)
+            }
+            s_open_object()
+        },
+        .Secret => {
+            let ops = r.g.ast.nodes[node].ops.clone()
+            let operand = if ops[0].is_some() { ops[0] } else { ops[1] }
+            items.push(declare_operand(mut r, operand, depth))
+            secret_child = true
+            s_type("string")
+        },
+        _ => {
+            let ops = r.g.ast.nodes[node].ops.clone()
+            for i in 0..ops.len() { items.push(declare_operand(mut r, ops[i], depth)) }
+            match kind {
+                .Concat => s_array(s_always()),
+                .Split => s_array(s_type("string")),
+                .FromBase64 | .Join | .ToBase64 | .ToJson | .ToYaml | .ToString => s_type("string"),
+                _ => s_always(),
             }
         },
-        _ => .Err("receiver must be an array or an object"),
     }
+    if secret_child { r.g.exprs[items[0]].secret = true }
+    new_expr(mut r, Expr { kind: .Node, node: syntax, path: path.clone(), base, schema, items: move items, keys: move names })
 }
 
-priv fn extend_path(parent: str, part: Accessor) -> str {
-    match part {
-        .Key(key) => property_path(parent, key),
-        .Index(index) => "$parent[$index]",
+// The accept schema of a member, and whether it is rotate-only.
+priv fn member_accept(accept: std.json.Value, rotate_only: bool, key: str) -> (std.json.Value, bool) {
+    let only = rotate_only
+    if !only && accept.get_view("rotateOnly") is .Some(.List(names)) {
+        for i in 0..names.len() {
+            if names[i] is .Str(name) && name == key { only = true }
+        }
     }
-}
-
-priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    let first = match accessors[0] {
-        .Key(key) => key.clone(),
-        .Index(_) => { return access_error(mut s, path, "cannot access an object property using an integer index") },
-    }
-    let from = property_path("", first)
-    // `raw` walks the definition so that siblings are not evaluated eagerly.
-    let raw = false
-    let v = std.json.Value.Null
-    let fallback = s.base.get(first) ?? std.json.Value.Null
-    let at = 1u64
-    if first == "environments" {
-        // `${environments.project.name…}` imports `project/name` where it is used.
-        if accessors.len() < 3 { return mark_unknown(mut s, path) }
-        let project = match accessors[1] { .Key(key) => key.clone(), .Index(_) => { return mark_unknown(mut s, path) } }
-        let environment = match accessors[2] { .Key(key) => key.clone(), .Index(_) => { return mark_unknown(mut s, path) } }
-        let ref = "$project/$environment"
-        let imported = import_environment(mut s, ref, path, depth) ?? { return mark_unknown(mut s, path) }
-        from = property_path(property_path(property_path("", first), project), environment)
-        prefix_metadata(mut s, imported, from)
-        v = imported.evaluation.values.clone()
-        at = 3
-    } else if s.special.get_view(first).is_some() {
-        v = s.special.get(first) ?? std.json.Value.Null
-    } else if s.definitions.get_view(first).is_some() {
-        v = s.definitions.get(first) ?? std.json.Value.Null
-        raw = true
-    } else if s.base.get_view(first).is_some() {
-        v = fallback.clone()
+    let properties = accept.get_view("properties")
+    let schema = if properties is .Some(fields) && fields.get_view(key) is .Some(field) {
+        field.to_owned()
+    } else if accept.get_view("additionalProperties") is .Some(extra) {
+        extra.to_owned()
     } else {
-        return access_error(mut s, path, "unknown property ${std.json.encode(first)}${did_you_mean(first, s.definitions)}")
+        s_always()
     }
-    let inherited_secret = false
-    while at < accessors.len() {
-        if raw && (builtin_object(v) || (!v.is_object() && !v.is_array())) {
-            v = memo(mut s, v, from, depth)
-            raw = false
+    (move schema, only)
+}
+
+priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+    match r.g.exprs[x].state {
+        .Done => { return r.g.exprs[x].value ?? unknown_value(mut r, x) },
+        .Evaluating => {
+            expr_error(mut r, x, "cyclic reference to ${r.g.exprs[x].path}")
+            return unknown_value(mut r, x)
+        },
+        .Declared => (),
+    }
+    if r.depth >= 256 {
+        expr_error(mut r, x, "evaluation depth exceeded")
+        return unknown_value(mut r, x)
+    }
+    r.g.exprs[x].state = .Evaluating
+    r.depth = r.depth + 1
+    let out = evaluate_new(mut r, ctx, x, accept, rotate_only)
+    r.depth = r.depth - 1
+    r.g.exprs[x].state = .Done
+    r.g.exprs[x].value = .Some(out)
+    out
+}
+
+priv fn unknown_value(mut r: Run, def: u64) -> u64 {
+    new_value(mut r, Value { def, schema: s_always(), unknown: true })
+}
+
+priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+    // Outside rotation and checking of the root, rotate-only inputs are not evaluated.
+    let rotating = r.contexts[ctx].rotating
+    if rotate_only && ((!rotating && !r.validating) || !r.contexts[ctx].is_root) {
+        let path = r.g.exprs[x].path.clone()
+        let base = r.g.exprs[x].base
+        let def = missing_expr(mut r, path, base)
+        return new_value(mut r, Value { def, schema: s_always(), unknown: true, rotate_only: true })
+    }
+    let base = r.g.exprs[x].base
+    if base is .Some(below) && r.g.values[below].final {
+        let span = expr_span(r.g, x)
+        let path = node_path(r.g, x)
+        r.diags.push(Diag { severity: 2, summary: "cannot override final value", span, path: move path })
+        r.g.exprs[x].schema = r.g.values[below].schema.clone()
+        return below
+    }
+    let out = match r.g.exprs[x].kind {
+        .Missing => new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone(), unknown: true }),
+        .Literal => literal(mut r, x),
+        .Access => unknown_value(mut r, x),
+        .Node => builtin(mut r, ctx, x, accept, rotate_only),
+    }
+    if rotate_only { r.g.values[out].rotate_only = true }
+    if r.g.exprs[x].secret { r.g.values[out].secret = true }
+    merge(mut r, out, r.g.exprs[x].base, 0)
+    r.g.exprs[x].schema = r.g.values[out].schema.clone()
+    out
+}
+
+priv fn literal(mut r: Run, x: u64) -> u64 {
+    let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
+    let data = match r.g.ast.nodes[node].kind {
+        .Bool => Data.Bool(r.g.ast.nodes[node].text == "true"),
+        .Number => Data.Number(r.g.ast.nodes[node].text.clone()),
+        .Str => Data.Str(r.g.ast.nodes[node].text.clone()),
+        _ => Data.Null,
+    }
+    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone(), data: move data })
+}
+
+priv fn node_kind(g: Graph, x: u64) -> NodeKind {
+    let node = g.exprs[x].node ?? { return .Null }
+    g.ast.nodes[node].kind
+}
+
+// Evaluates an expression and checks it against `accept`.
+priv fn typed(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> (u64, bool) needs { Providers } {
+    let out = evaluate(mut r, ctx, x, accept, rotate_only)
+    let ok = validate(r.g, out, accept, mut r.diags)
+    (out, ok)
+}
+
+priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+    let kind = node_kind(r.g, x)
+    match kind {
+        .Interpolate => interpolate(mut r, ctx, x),
+        .Symbol => access_value(mut r, ctx, x, 0, accept),
+        .Array => {
+            let elements = r.g.exprs[x].items.clone()
+            let ids = Vec.with_capacity<u64>(elements.len())
+            let schemas = Vec.with_capacity<std.json.Value>(elements.len())
+            for i in 0..elements.len() {
+                let child = evaluate(mut r, ctx, elements[i], s_item(accept, i), rotate_only)
+                schemas.push(r.g.values[child].schema.clone())
+                ids.push(child)
+            }
+            new_value(mut r, Value { def: x, schema: s_tuple(move schemas), data: .List(move ids) })
+        },
+        .Object => {
+            let names = r.g.exprs[x].keys.clone()
+            let members = r.g.exprs[x].items.clone()
+            let ids = Vec.with_capacity<u64>(members.len())
+            let schemas = Vec.with_capacity<std.json.Value>(members.len())
+            for i in 0..members.len() {
+                let (inner, only) = member_accept(accept, rotate_only, names[i])
+                let child = evaluate(mut r, ctx, members[i], inner, only)
+                schemas.push(r.g.values[child].schema.clone())
+                ids.push(child)
+            }
+            let schema = s_record(names, schemas, .None)
+            new_value(mut r, Value { def: x, schema: move schema, data: .Object { keys: move names, ids: move ids } })
+        },
+        .Secret => secret(mut r, ctx, x),
+        .Open => open(mut r, ctx, x),
+        .Rotate => rotate(mut r, ctx, x),
+        .Concat => concat(mut r, ctx, x),
+        .Join => join(mut r, ctx, x),
+        .Split => split(mut r, ctx, x),
+        .Final => final_value(mut r, ctx, x),
+        .Validate => validate_builtin(mut r, ctx, x),
+        .FromBase64 | .FromJson | .ToBase64 => from_string(mut r, ctx, x, kind),
+        .ToJson | .ToYaml => encode_value(mut r, ctx, x, kind),
+        .ToString => {
+            let out = result(mut r, x)
+            let operand = r.g.exprs[x].items[0]
+            let arg = evaluate(mut r, ctx, operand, s_always(), false)
+            let text = text_of(r.g, arg)
+            r.g.values[out].unknown = text.unknown
+            r.g.values[out].secret = text.secret
+            if !text.unknown { r.g.values[out].data = .Str(text.text.clone()) }
+            out
+        },
+        _ => literal(mut r, x),
+    }
+}
+
+// A builtin's value before its operands are known, typed by the expression.
+priv fn result(mut r: Run, x: u64) -> u64 {
+    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone() })
+}
+
+priv fn unknown_result(mut r: Run, value: u64) -> u64 {
+    r.g.values[value].unknown = true
+    value
+}
+
+priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let node = r.g.exprs[x].node ?? { return unknown_result(mut r, out) }
+    let count = r.g.ast.nodes[node].parts.len()
+    let text = ""
+    for i in 0..count {
+        text.push(r.g.ast.nodes[node].parts[i].text)
+        if r.g.ast.nodes[node].parts[i].access.is_empty() { continue }
+        let found = access_value(mut r, ctx, x, i, s_always())
+        let part = text_of(r.g, found)
+        r.g.values[out].unknown = contains_unknowns(r.g, out) || part.unknown
+        r.g.values[out].secret = contains_secrets(r.g, out) || part.secret
+        if !part.unknown {
+            // Repeated interpolation can double a string at every step.
+            if !charge(mut r, part.text.len()) { return unknown_result(mut r, out) }
+            text.push(part.text)
         }
-        if !raw {
-            if s.unknown.contains(from) { return unknown_access(mut s, accessors, at, from, path) }
-            inherited_secret = inherited_secret || s.secret.contains(from)
+    }
+    r.g.values[out].data = .Str(if r.g.values[out].unknown { "[unknown]" } else { move text })
+    out
+}
+
+// Resolves one property access of `x` to a private copy of the value.
+priv fn access_value(mut r: Run, ctx: u64, x: u64, part: u64, accept: std.json.Value) -> u64 needs { Providers } {
+    let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
+    let accessors = r.g.ast.nodes[node].parts[part].access.clone()
+    let spans = r.g.ast.nodes[node].parts[part].spans.clone()
+    while r.g.exprs[x].access.len() <= part { r.g.exprs[x].access.push(Vec.new<u64>()) }
+    r.g.exprs[x].access[part] = Vec.filled<u64>(accessors.len(), std.u64.MAX)
+    let walk = Walk { ctx, x, part, node: .Some(node), accessors: move accessors, spans: move spans }
+    let found = expr_access(mut r, walk, accept)
+    let out = copy(mut r, found)
+    r.g.values[out].def = x
+    out
+}
+
+struct Walk {
+    ctx: u64,
+    x: u64,
+    part: u64,
+    node: Option<u64>,
+    accessors: Vec<Accessor>,
+    spans: Vec<Option<Span>>,
+}
+
+priv fn resolve(mut r: Run, walk: Walk, at: u64, value: u64) {
+    r.g.exprs[walk.x].access[walk.part][at] = value
+}
+
+priv fn error_at(mut r: Run, walk: Walk, at: u64, move summary: str) {
+    accessor_error(mut r, walk.node, walk.spans[at], move summary)
+}
+
+priv fn literal_def(mut r: Run, node: Option<u64>) -> u64 {
+    new_expr(mut r, Expr { kind: .Literal, node, path: "", base: .None, schema: s_always(), state: .Done })
+}
+
+// Resolves the remaining accessors to unknown values.
+priv fn invalid(mut r: Run, walk: Walk, start: u64) -> u64 {
+    let last = 0u64
+    for i in start..walk.accessors.len() {
+        let def = literal_def(mut r, walk.node)
+        last = new_value(mut r, Value { def, schema: s_always(), unknown: true })
+        resolve(mut r, walk, i, last)
+    }
+    last
+}
+
+priv fn array_index(mut r: Run, walk: Walk, at: u64, length: Option<u64>) -> Option<u64> {
+    match walk.accessors[at] {
+        .Key(_) => {
+            error_at(mut r, walk, at, "cannot access an array element using a property name")
+            .None
+        },
+        .Index(index) => {
+            if index < 0 {
+                error_at(mut r, walk, at, "array indices must not be negative")
+                return .None
+            }
+            if length is .Some(count) && index.to_u64() >= count {
+                error_at(mut r, walk, at, "array index $index out-of-bounds for array of length $count")
+                return .None
+            }
+            .Some(index.to_u64())
+        },
+    }
+}
+
+priv fn object_key(mut r: Run, walk: Walk, at: u64) -> Option<str> {
+    match walk.accessors[at] {
+        .Key(key) => .Some(key.clone()),
+        .Index(_) => {
+            error_at(mut r, walk, at, "cannot access an object property using an integer index")
+            .None
+        },
+    }
+}
+
+priv fn nearest(key: str, candidates: Vec<str>) -> str {
+    let target = fold(key)
+    let best = ""
+    let distance = (target.len() + 1) / 2
+    for candidate in candidates {
+        let d = edit_distance(target, fold(candidate))
+        if d < distance {
+            distance = d
+            best = candidate.clone()
         }
-        let next = match step(v, accessors[at]) {
-            .Ok(found) => {
-                fallback = step(fallback, accessors[at]).ok() ?? std.json.Value.Null
-                found.clone()
-            },
-            .Err(message) => {
-                if !raw || !fallback.is_object() { return access_error(mut s, path, message) }
-                // JSON merge patch: a property the definition lacks comes from the imports.
-                raw = false
-                match step(fallback, accessors[at]) {
-                    .Ok(found) => found.clone(),
-                    .Err(missing) => { return access_error(mut s, path, missing) },
+    }
+    if best.is_empty() { return "" }
+    "; did you mean ${std.json.encode(best)}?"
+}
+
+priv fn unknown_property(mut r: Run, walk: Walk, at: u64, key: str, candidates: Vec<str>) -> u64 {
+    error_at(mut r, walk, at, "unknown property ${std.json.encode(key)}${nearest(key, candidates)}")
+    invalid(mut r, walk, at)
+}
+
+priv fn is_object_value(g: Graph, value: u64) -> bool {
+    if g.values[value].unknown {
+        return is_always(g.values[value].schema) || schema_kind(g.values[value].schema) == "object"
+    }
+    g.values[value].data is .Object { .. }
+}
+
+// Walks the definition while it is literal structure, so that siblings are not
+// evaluated, and the value once it is not.
+priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs { Providers } {
+    if walk.accessors[0] is .Key(first) {
+        if first == "imports" {
+            let imports = r.contexts[walk.ctx].my_imports
+            resolve(mut r, walk, 0, imports)
+            return walk_value(mut r, walk, imports, 1)
+        }
+        if first == "context" {
+            let context = r.contexts[walk.ctx].my_context
+            resolve(mut r, walk, 0, context)
+            return walk_value(mut r, walk, context, 1)
+        }
+        if first == "environments" { return environment_access(mut r, walk) }
+    }
+    let receiver = r.contexts[walk.ctx].root
+    let at = 0u64
+    let steps = 0u64
+    while at < walk.accessors.len() {
+        steps = steps + 1
+        if steps > 256 {
+            error_at(mut r, walk, at, "evaluation depth exceeded")
+            return invalid(mut r, walk, at)
+        }
+        let kind = r.g.exprs[receiver].kind
+        let syntax = node_kind(r.g, receiver)
+        if kind == .Node && syntax == .Array {
+            let index = array_index(mut r, walk, at, .Some(r.g.exprs[receiver].items.len()))
+                ?? { return invalid(mut r, walk, at) }
+            receiver = r.g.exprs[receiver].items[index]
+        } else if kind == .Node && syntax == .Object {
+            let key = object_key(mut r, walk, at) ?? { return invalid(mut r, walk, at) }
+            let found: Option<u64> = .None
+            for i in 0..r.g.exprs[receiver].keys.len() {
+                if r.g.exprs[receiver].keys[i] == key { found = .Some(r.g.exprs[receiver].items[i]); break }
+            }
+            receiver = found ?? {
+                if r.g.exprs[receiver].base is .Some(below) && is_object_value(r.g, below) {
+                    return walk_value(mut r, walk, below, at)
                 }
-            },
+                let candidates = r.g.exprs[receiver].keys.clone()
+                return unknown_property(mut r, walk, at, key, candidates)
+            }
+        } else if kind == .Node && syntax == .Secret {
+            // Secrets are transparent to accessors.
+            let node = r.g.exprs[receiver].node ?? { return invalid(mut r, walk, at) }
+            if r.g.ast.nodes[node].ops[0].is_none() {
+                expr_error(mut r, walk.x, "internal error: no receiver")
+                return invalid(mut r, walk, at)
+            }
+            receiver = r.g.exprs[receiver].items[0]
+            continue
+        } else {
+            let found = evaluate(mut r, walk.ctx, receiver, accept, false)
+            return walk_value(mut r, walk, found, at)
         }
-        from = extend_path(from, accessors[at])
-        v = move next
+        let step = new_value(mut r, Value {
+            def: receiver, base: r.g.exprs[receiver].base, schema: r.g.exprs[receiver].schema.clone(),
+        })
+        resolve(mut r, walk, at, step)
         at = at + 1
     }
-    if raw { v = memo(mut s, v, from, depth) }
-    if inherited_secret { s.secret.insert(path.clone()); }
-    if path != from {
-        rebase_metadata(mut s.secret, from, path)
-        rebase_metadata(mut s.unknown, from, path)
-        rebase_metadata(mut s.final_paths, from, path)
-        rebase_map(mut s.own, from, path)
-        rebase_map(mut s.schemas, from, path)
+    evaluate(mut r, walk.ctx, receiver, s_always(), false)
+}
+
+// `${environments.project.name…}` imports `project/name` where it is used.
+priv fn environment_access(mut r: Run, walk: Walk) -> u64 needs { Providers } {
+    if walk.accessors.len() < 3 { return invalid(mut r, walk, 0) }
+    let project = object_key(mut r, walk, 1)
+    let environment = object_key(mut r, walk, 2)
+    let owner = project ?? { return invalid(mut r, walk, 0) }
+    let name = environment ?? { return invalid(mut r, walk, 0) }
+    let imported = evaluate_import(mut r, walk.ctx, walk.node, "$owner/$name") ?? {
+        let def = missing_expr(mut r, "", .None)
+        new_value(mut r, Value { def, schema: s_always(), unknown: true })
     }
-    v
+    let inner = wrap(mut r, walk.x, name, imported)
+    let projects = wrap(mut r, walk.x, owner, inner)
+    let reference = wrap(mut r, walk.x, "environments", projects)
+    r.g.values[reference].rotate_only = true
+    walk_value(mut r, walk, reference, 0)
+}
+
+// An object holding one member, standing for part of an environment reference.
+priv fn wrap(mut r: Run, def: u64, key: str, child: u64) -> u64 {
+    let keys = Vec.new<str>()
+    keys.push(key.clone())
+    let ids = Vec.new<u64>()
+    ids.push(child)
+    let schemas = Vec.new<std.json.Value>()
+    schemas.push(r.g.values[child].schema.clone())
+    let schema = s_record(keys, schemas, .None)
+    new_value(mut r, Value { def, schema: move schema, data: .Object { keys: move keys, ids: move ids } })
+}
+
+priv fn walk_value(mut r: Run, walk: Walk, start: u64, from: u64) -> u64 {
+    let receiver = start
+    let at = from
+    while at < walk.accessors.len() {
+        if r.g.values[receiver].unknown {
+            return walk_unknown(mut r, walk, r.g.values[receiver].schema.clone(), at)
+        }
+        if r.g.values[receiver].data is .List(items) {
+            let count = items.len()
+            let index = array_index(mut r, walk, at, .Some(count)) ?? { return invalid(mut r, walk, at) }
+            if r.g.values[receiver].data is .List(elements) { receiver = elements[index] }
+        } else if r.g.values[receiver].data is .Object { .. } {
+            let key = object_key(mut r, walk, at) ?? { return invalid(mut r, walk, at) }
+            receiver = own_member(r.g, receiver, key) ?? {
+                if r.g.values[receiver].base is .Some(below) && is_object_value(r.g, below) {
+                    return walk_value(mut r, walk, below, at)
+                }
+                let candidates = Vec.new<str>()
+                if r.g.values[receiver].data is .Object { keys, .. } { candidates = keys.clone() }
+                return unknown_property(mut r, walk, at, key, candidates)
+            }
+        } else {
+            error_at(mut r, walk, at, "receiver must be an array or an object")
+            return invalid(mut r, walk, at)
+        }
+        resolve(mut r, walk, at, receiver)
+        at = at + 1
+    }
+    receiver
 }
 
 // Follows the rest of an access through the schema of an unknown value.
-priv fn unknown_access(mut s: State, accessors: Vec<Accessor>, start: u64, from: str, path: str) -> std.json.Value {
-    let schema = s.schemas.lookup(from) ?? std.json.Value.Bool(true)
-    for at in start..accessors.len() {
-        if schema is .Bool(_) { break }
-        let kind = schema.get("type") ?? std.json.Value.Null
-        match kind.as_str() ?? "" {
-            "array" => {
-                let prefix = schema.get("prefixItems") ?? std.json.Value.Null
-                let count = if prefix.is_array() { prefix.len() } else { 0u64 }
-                let index = match accessors[at] {
-                    .Key(_) => { return access_error(mut s, path, "cannot access an array element using a property name") },
-                    .Index(i) => i,
+priv fn walk_unknown(mut r: Run, walk: Walk, move schema: std.json.Value, from: u64) -> u64 {
+    let out = 0u64
+    for at in from..walk.accessors.len() {
+        if !is_always(schema) {
+            let kind = schema_kind(schema)
+            if kind == "array" {
+                let count: Option<u64> = .None
+                if schema.get_view("items") is .Some(rest) && rest is .Bool(open) && !open {
+                    let prefix = schema.get_view("prefixItems")
+                    count = .Some(if prefix is .Some(tuple) { tuple.len() } else { 0u64 })
                 }
-                if index < 0 { return access_error(mut s, path, "array indices must not be negative") }
-                let closed = (schema.get("items") ?? std.json.Value.Bool(true)) == std.json.Value.Bool(false)
-                if closed && index.to_u64() >= count {
-                    return access_error(mut s, path, "array index $index out-of-bounds for array of length $count")
-                }
-                schema = prefix.at(index.to_u64()) ?? (schema.get("items") ?? std.json.Value.Bool(true))
-            },
-            "object" => {
-                let key = match accessors[at] {
-                    .Key(key) => key.clone(),
-                    .Index(_) => { return access_error(mut s, path, "cannot access an object property using an integer index") },
-                }
-                let properties = schema.get("properties") ?? std.json.Value.Null
-                schema = properties.get(key) ?? (schema.get("additionalProperties") ?? std.json.Value.Bool(true))
-            },
-            _ => { return access_error(mut s, path, "receiver must be an array or an object") },
+                let index = array_index(mut r, walk, at, count) ?? { return invalid(mut r, walk, at) }
+                schema = s_item(schema, index)
+            } else if kind == "object" {
+                let key = object_key(mut r, walk, at) ?? { return invalid(mut r, walk, at) }
+                schema = s_property(schema, key)
+            } else {
+                error_at(mut r, walk, at, "receiver must be an array or an object")
+                return invalid(mut r, walk, at)
+            }
         }
+        let def = literal_def(mut r, walk.node)
+        out = new_value(mut r, Value { def, schema: schema.clone(), unknown: true })
+        resolve(mut r, walk, at, out)
     }
-    s.schemas.insert(path.clone(), move schema)
-    mark_unknown(mut s, path)
+    out
 }
 
-priv fn prefixed(prefix: str, path: str) -> str {
-    if path.starts_with("[") { "$prefix$path" } else { "$prefix.$path" }
-}
-
-priv fn prefix_metadata(mut s: State, imported: DocumentResult, prefix: str) {
-    for path in imported.evaluation.secrets { s.secret.insert(prefixed(prefix, path)); }
-    for path in imported.evaluation.unknowns { s.unknown.insert(prefixed(prefix, path)); }
-}
-
-// Loads and evaluates an imported environment once, reporting failures at `location`.
-priv fn import_environment(mut s: State, ref: str, location: str, depth: u64) -> Option<DocumentResult> needs { Providers } {
-    if s.host.active.contains(ref) || depth >= 64 {
-        diagnose_at(mut s, location, "cyclic import of $ref")
-        return .None
+priv fn secret(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
+    if r.g.ast.nodes[node].ops[0].is_some() {
+        let inner = r.g.exprs[x].items[0]
+        return evaluate(mut r, ctx, inner, s_type("string"), false)
     }
-    if s.host.cache.lookup(ref) is .Some(cached) { return .Some(cached.clone()) }
-    let input = s.host.environments.get(ref) ?? {
-        diagnose_at(mut s, location, "environment ${std.json.encode(ref)} not found")
-        return .None
-    }
-    let parsed = if input.as_str() is .Some(source) {
-        let json = yaml_json(source) ?? {
-            diagnose_at(mut s, location, "invalid environment YAML")
-            return .None
-        }
-        std.json.Value.parse(json) ?? {
-            diagnose_at(mut s, location, "invalid environment YAML")
-            return .None
-        }
-    } else { input.clone() }
-    s.host.active.insert(ref.clone());
-    let parent_root = s.host.root.clone()
-    if parent_root == "<yaml>" || parent_root.is_empty() { s.host.root = ref.clone() }
-    let result = evaluate_document(mut s.host, parsed, ref, depth + 1)
-    s.host.root = move parent_root
-    s.host.active.remove(ref);
-    s.host.cache.insert(ref.clone(), result.clone())
-    for d in result.evaluation.diagnostics { s.diagnostics.push(d.clone()) }
-    .Some(move result)
-}
-
-// `location` is a value path, or already an `imports[i]` location.
-priv fn diagnose_at(mut s: State, location: str, message: str) {
-    if location.starts_with("imports[") {
-        s.diagnostics.push("$location: $message")
-    } else {
-        diagnose(mut s, location, message)
-    }
-}
-
-priv fn rebase_map(mut map: Map<str, std.json.Value>, from: str, to: str) {
-    if map.len() == 0 { return }
-    let additions = Vec.new<(str, std.json.Value)>()
-    for (key, value) in map.entries() {
-        if is_within(key, from) {
-            let suffix = key[from.len()..key.len()]
-            additions.push(("$to$suffix", value.clone()))
-        }
-    }
-    for (key, value) in move additions { map.insert(key.clone(), value.clone()) }
-}
-
-priv fn own_view(s: State, value: std.json.Value, path: str) -> std.json.Value {
-    if s.own.len() == 0 || !value.is_object() { return value.clone() }
-    let shape = if s.own.get_view(path) is .Some(defined) { defined.to_owned() } else { value.clone() }
-    let out = std.json.object()
-    if shape is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let child = value.get(keys[i]) ?? std.json.Value.Null
-            out.push(keys[i], own_view(s, child, property_path(path, keys[i])))
-        }
-    }
-    std.json.ObjectBuilder.finish(move out)
-}
-
-priv fn is_within(path: str, parent: str) -> bool {
-    if path == parent { return true }
-    if path.len() <= parent.len() || !path.starts_with(parent) { return false }
-    let boundary = path.byte(parent.len())
-    boundary == 46 || boundary == 91
-}
-
-priv fn rebase_metadata(mut set: Set<str>, from: str, to: str) {
-    let additions = Vec.new<str>()
-    for path in set.items_view() {
-        if is_within(path, from) {
-            let suffix = path[from.len()..path.len()]
-            additions.push("$to$suffix")
-        }
-    }
-    for path in move additions { set.insert(move path); }
-}
-
-priv fn mark_secret(mut s: State, value: std.json.Value, path: str) {
-    s.secret.insert(path.clone());
-    match value {
-        .List(items) => {
-            for i in 0..items.len() { mark_secret(mut s, items[i], "$path[$i]") }
+    let out = result(mut r, x)
+    r.g.values[out].secret = true
+    let cipher_node = r.g.ast.nodes[node].ops[1] ?? { return unknown_result(mut r, out) }
+    let payload = try { decode_ciphertext(r.g.ast.nodes[cipher_node].text)? } catch {
+        e => {
+            expr_error(mut r, x, "invalid ciphertext: ${e.detail()}")
+            return unknown_result(mut r, out)
         },
-        .Object { keys, values } => {
-            for i in 0..keys.len() { mark_secret(mut s, values[i], property_path(path, keys[i])) }
+    }
+    if r.validating && !r.show_secrets { return unknown_result(mut r, out) }
+    let plaintext = try { Providers.decrypt(r.contexts[ctx].name, payload.view_of())? } catch {
+        SecretHostError { message } => {
+            expr_error(mut r, x, "decrypting: $message")
+            return unknown_result(mut r, out)
         },
-        _ => (),
     }
+    let text = plaintext.to_str() ?? {
+        expr_error(mut r, x, "decrypting: plaintext is not UTF-8")
+        return unknown_result(mut r, out)
+    }
+    r.g.values[out].data = .Str(move text)
+    out
 }
 
-priv fn type_name(value: std.json.Value) -> str {
-    match value {
-        .Null => "null",
-        .Bool(_) => "boolean",
-        .Number(_) => "number",
-        .Str(_) => "string",
-        .List(_) => "array",
-        .Object { .. } => "object",
-    }
+priv fn operand_text(g: Graph, x: u64, at: u64) -> Option<str> {
+    let node = g.exprs[x].node ?? { return .None }
+    let id = g.ast.nodes[node].ops[at] ?? { return .None }
+    .Some(g.ast.nodes[id].text.clone())
 }
 
-priv fn interpolate(mut s: State, text: str, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    let at = 0u64
-    let literal = 0u64
-    let out = ""
-    while at < text.len() {
-        if text.byte(at) != 36 || at + 1 == text.len() {
-            at = at + 1
-            continue
-        }
-        let next = text.byte(at + 1)
-        if next == 36 {
-            out.push(text[literal..at])
-            out.push(r#"$"#)
-            at = at + 2
-            literal = at
-            continue
-        }
-        if next != 123 {
-            at = at + 1
-            continue
-        }
-        let parsed = parse_access(text, at + 2)
-        for message in parsed.errors { diagnose(mut s, path, message) }
-        let v = reference(mut s, parsed.accessors, path, depth)
-        if at == 0 && parsed.end == text.len() { return v }
-        let secrets = Vec.new<str>()
-        let unknowns = Vec.new<str>()
-        collect_metadata(s, v, path, mut secrets, mut unknowns)
-        if !secrets.is_empty() { s.secret.insert(path.clone()); }
-        if !unknowns.is_empty() { s.unknown.insert(path.clone()); }
-        out.push(text[literal..at])
-        out.push(value_string(own_view(s, v, path)))
-        at = parsed.end
-        literal = at
+priv fn open(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = new_value(mut r, Value { def: x, schema: s_always() })
+    let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
+    let loaded = true
+    let loading = try { Providers.schema(provider)? }
+    match loading {
+        .Ok(schema) => {
+            r.g.exprs[x].input_schema = schema.inputs.clone()
+            r.g.exprs[x].schema = schema.outputs.clone()
+        },
+        .Err(e) => {
+            expr_error(mut r, x, e.message.clone())
+            loaded = false
+        },
     }
-    if s.unknown.contains(path) { return std.json.Value.Null }
-    out.push(text[literal..text.len()])
-    std.json.Value.Str(move out)
-}
-
-priv fn expected_type(mut s: State, path: str, call: str, expected: str, got: std.json.Value) -> std.json.Value {
-    diagnose(mut s, call, "expected $expected, got ${type_name(got)}")
-    mark_unknown(mut s, path)
-}
-
-// An empty entry is a rejection upstream reports without a message (a `false` schema).
-priv fn report(mut s: State, errors: Vec<str>) {
-    for error in errors {
-        if !error.is_empty() { s.diagnostics.push(error.clone()) }
-    }
-}
-
-priv fn mark_unknown(mut s: State, path: str) -> std.json.Value {
-    s.unknown.insert(path.clone());
-    std.json.Value.Null
-}
-
-priv fn rotator_call(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    let call = property_path(path, name)
-    let short = name != "fn::rotate"
-    if !arg.is_object() {
-        let fields = if short { "'inputs' and 'state'" } else { "'provider', 'inputs' and 'state'" }
-        diagnose(mut s, call, "the argument to fn::rotate must be an object containing $fields")
-        return mark_unknown(mut s, path)
-    }
-    let provider = if short { name[12..name.len()].clone() } else {
-        let field = arg.get("provider") ?? {
-            diagnose(mut s, call, "missing provider name ('provider')")
-            return mark_unknown(mut s, path)
-        }
-        field.as_str() ?? {
-            diagnose(mut s, property_path(call, "provider"), "provider name must be a string literal")
-            return mark_unknown(mut s, path)
-        }
-    }
-    let expr = arg.get("inputs") ?? {
-        diagnose(mut s, call, "missing provider inputs ('inputs')")
-        return mark_unknown(mut s, path)
-    }
-    let state_expr = arg.get("state") ?? std.json.Value.Null
-    if !state_expr.is_null() && !state_expr.is_object() {
-        diagnose(mut s, property_path(call, "state"), "rotation state must be an object literal")
-    }
-    let schema = try { Providers.rotator(provider)? } catch {
+    r.g.values[out].schema = r.g.exprs[x].schema.clone()
+    let operand = r.g.exprs[x].items[1]
+    let accept = r.g.exprs[x].input_schema.clone()
+    let (inputs, ok) = typed(mut r, ctx, operand, accept, false)
+    if !ok || contains_unknowns(r.g, inputs) || r.validating || !loaded { return unknown_result(mut r, out) }
+    if !(r.g.values[inputs].data is .Object { .. }) { return unknown_result(mut r, out) }
+    export_marks(mut r.g, inputs, "")
+    let input = provider_value(r.g, inputs)
+    let output = try { Providers.open(provider, input, r.contexts[ctx].context_json)? } catch {
         ProviderError { message } => {
-            diagnose(mut s, path, message)
-            return mark_unknown(mut s, path)
+            expr_error(mut r, x, message.clone())
+            return unknown_result(mut r, out)
         },
     }
-    let rotating = s.host.rotate && s.root_document
-    let target = diagnostic_path(path)
-    let selected = rotating && (s.host.rotate_paths.is_empty() || s.host.rotate_paths.contains(target))
-    // Rotation-only inputs are evaluated when rotating, and when checking the
-    // root so that its author must have access to what they reference.
-    let skip = !s.root_document || (!s.host.rotate && !s.checking)
-    let inputs_path = property_path(call, "inputs")
-    let inputs = if expr is .Object { keys, values } && !builtin_object(expr) {
-        let out = std.json.object()
-        for i in 0..keys.len() {
-            if skip && schema.rotate_only.contains(keys[i]) { continue }
-            out.push(keys[i], memo(mut s, values[i], property_path(inputs_path, keys[i]), depth))
-        }
-        std.json.ObjectBuilder.finish(move out)
-    } else {
-        expression(mut s, expr, inputs_path, depth + 1)
+    unexport(mut r, output.value, x, "", output, output.secret)
+}
+
+priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
+    r.contexts[ctx].rotating && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
+}
+
+priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = new_value(mut r, Value { def: x, schema: s_always() })
+    let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
+    let loaded = true
+    let loading = try { Providers.rotator(provider)? }
+    match loading {
+        .Ok(schema) => {
+            r.g.exprs[x].input_schema = schema.inputs.clone()
+            let branches = Vec.new<std.json.Value>()
+            branches.push(schema.state.clone())
+            branches.push(s_type("null"))
+            r.g.exprs[x].state_schema = s_one_of(move branches)
+            r.g.exprs[x].schema = schema.outputs.clone()
+        },
+        .Err(e) => {
+            expr_error(mut r, x, e.message.clone())
+            loaded = false
+        },
     }
-    let state_path = property_path(call, "state")
-    let state = expression(mut s, state_expr, state_path, depth + 1)
-    let secrets = Vec.new<str>()
-    let input_unknowns = Vec.new<str>()
-    collect_metadata(s, inputs, inputs_path, mut secrets, mut input_unknowns)
-    let state_unknowns = Vec.new<str>()
-    collect_metadata(s, state, state_path, mut secrets, mut state_unknowns)
-    let valid = true
-    if input_unknowns.is_empty() {
-        let required = schema.inputs.clone()
-        if skip && !schema.rotate_only.is_empty() {
-            required = without_required(required, schema.rotate_only)
-        }
-        let errors = schema_errors(inputs, required, diagnostic_path(inputs_path))
-        valid = errors.is_empty()
-        report(mut s, errors)
+    r.g.values[out].schema = r.g.exprs[x].schema.clone()
+    let doc_path = node_path(r.g, x)
+    let inputs_expr = r.g.exprs[x].items[1]
+    let state_expr = r.g.exprs[x].items[2]
+    let input_accept = r.g.exprs[x].input_schema.clone()
+    let state_accept = r.g.exprs[x].state_schema.clone()
+    let (inputs, inputs_ok) = typed(mut r, ctx, inputs_expr, input_accept, false)
+    let (state, state_ok) = typed(mut r, ctx, state_expr, state_accept, false)
+    if !inputs_ok || observable_unknowns(r.g, inputs, r.contexts[ctx].rotating) || !state_ok
+        || contains_unknowns(r.g, state) || r.validating || !loaded {
+        return unknown_result(mut r, out)
     }
-    if state_unknowns.is_empty() {
-        let errors = schema_errors(state, nullable(schema.state), diagnostic_path(state_path))
-        if !errors.is_empty() { valid = false }
-        report(mut s, errors)
-    }
-    if !valid || !input_unknowns.is_empty() || !state_unknowns.is_empty() || s.checking {
-        s.schemas.insert(path.clone(), schema.outputs.clone())
-        return mark_unknown(mut s, path)
-    }
-    if selected {
-        let next = try { Providers.rotate(provider, inputs, state)? } catch {
+    let input = traced_value(mut r.g, inputs, "")
+    let current = traced_value(mut r.g, state, "")
+    if !current.value.is_object() { current = nothing_marked() }
+    if should_rotate(r, ctx, doc_path) {
+        let next = try { Providers.rotate(provider, input, current)? } catch {
             ProviderError { message } => {
-                diagnose(mut s, path, "rotate: $message")
-                return mark_unknown(mut s, path)
+                expr_error(mut r, x, "rotate: $message")
+                return unknown_result(mut r, out)
             },
         }
-        state = next.value.clone()
-        s.host.patches.push(Patch { path: "${property_path(target, name)}.state", value: move next.value })
+        let node = r.g.exprs[x].node ?? { return unknown_result(mut r, out) }
+        let name = r.g.ast.nodes[node].name ?? return unknown_result(mut r, out)
+        let path = join_key(doc_path, r.g.ast.nodes[name].text)
+        r.patches.push(Patch { path: "$path.state", state: next.clone() })
+        // The new state is opened as if it had already been written back.
+        current = next.clone()
+        if !current.value.is_object() { current = nothing_marked() }
     }
-    let output = try { Providers.rotator_open(provider, inputs, state)? } catch {
+    let output = try { Providers.rotator_open(provider, input, current)? } catch {
         ProviderError { message } => {
-            diagnose(mut s, path, message)
-            return mark_unknown(mut s, path)
+            expr_error(mut r, x, message.clone())
+            return unknown_result(mut r, out)
         },
     }
-    if output.secret { mark_secret(mut s, output.value, path) }
-    move output.value
+    unexport(mut r, output.value, x, "", output, output.secret)
 }
 
-priv fn without_required(schema: std.json.Value, skipped: Vec<str>) -> std.json.Value {
-    let required = schema.get("required") ?? { return schema.clone() }
-    let kept = Vec.new<std.json.Value>()
-    for i in 0..required.len() {
-        let name = required.at(i) ?? std.json.Value.Null
-        if !skipped.contains(name.as_str() ?? "") { kept.push(move name) }
+priv fn concat(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let operand = r.g.exprs[x].items[0]
+    let (arrays, ok) = typed(mut r, ctx, operand, s_array(s_array(s_always())), false)
+    if !ok { return unknown_result(mut r, out) }
+    combine(mut r, out, arrays)
+    if !r.g.values[out].unknown {
+        let ids = Vec.new<u64>()
+        if r.g.values[arrays].data is .List(outer) {
+            for i in 0..outer.len() {
+                if r.g.values[outer[i]].data is .List(inner) {
+                    // Elements are shared, so the list itself has to be charged.
+                    if !charge(mut r, 8 * inner.len()) { return unknown_result(mut r, out) }
+                    for j in 0..inner.len() { ids.push(inner[j]) }
+                }
+            }
+        }
+        r.g.values[out].data = .List(move ids)
     }
-    let out = std.json.object()
-    if schema is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] != "required" { out.push(keys[i], values[i]) }
+    out
+}
+
+priv fn string_of(g: Graph, value: u64) -> str {
+    if g.values[value].data is .Str(text) { return text.clone() }
+    ""
+}
+
+priv fn join(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let first = r.g.exprs[x].items[0]
+    let second = r.g.exprs[x].items[1]
+    let (delimiter, delimiter_ok) = typed(mut r, ctx, first, s_type("string"), false)
+    let (values, values_ok) = typed(mut r, ctx, second, s_array(s_type("string")), false)
+    if !delimiter_ok || !values_ok { return unknown_result(mut r, out) }
+    combine(mut r, out, delimiter)
+    combine(mut r, out, values)
+    if !r.g.values[out].unknown {
+        let parts = Vec.new<str>()
+        if r.g.values[values].data is .List(items) {
+            for i in 0..items.len() { parts.push(string_of(r.g, items[i])) }
+        }
+        r.g.values[out].data = .Str(std.text.join(parts, string_of(r.g, delimiter)))
+    }
+    out
+}
+
+priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let first = r.g.exprs[x].items[0]
+    let second = r.g.exprs[x].items[1]
+    let (delimiter, delimiter_ok) = typed(mut r, ctx, first, s_type("string"), false)
+    let (whole, whole_ok) = typed(mut r, ctx, second, s_type("string"), false)
+    if !delimiter_ok || !whole_ok { return unknown_result(mut r, out) }
+    combine(mut r, out, delimiter)
+    combine(mut r, out, whole)
+    if !r.g.values[out].unknown {
+        let separator = string_of(r.g, delimiter)
+        let text = string_of(r.g, whole)
+        let parts = Vec.new<str>()
+        if separator.is_empty() {
+            for c in text.chars() {
+                let part = ""
+                std.text.push_scalar(mut part, c)
+                parts.push(move part)
+            }
+        } else {
+            parts = text.split(separator)
+        }
+        let ids = Vec.with_capacity<u64>(parts.len())
+        for part in move parts {
+            ids.push(new_value(mut r, Value { def: x, schema: s_type("string"), data: .Str(part.clone()) }))
+        }
+        r.g.values[out].data = .List(move ids)
+    }
+    out
+}
+
+priv fn final_value(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let operand = r.g.exprs[x].items[0]
+    let inner = evaluate(mut r, ctx, operand, s_always(), false)
+    let out = adopt(mut r, x, inner)
+    r.g.values[out].final = true
+    combine(mut r, out, inner)
+    out
+}
+
+// A new value of `x` with the schema and contents of `inner`.
+priv fn adopt(mut r: Run, x: u64, inner: u64) -> u64 {
+    let data = match r.g.values[inner].data {
+        .Null => Data.Null,
+        .Bool(truth) => Data.Bool(truth),
+        .Number(text) => Data.Number(text.clone()),
+        .Str(text) => Data.Str(text.clone()),
+        .List(items) => Data.List(items.clone()),
+        .Object { keys, ids } => Data.Object { keys: keys.clone(), ids: ids.clone() },
+    }
+    new_value(mut r, Value { def: x, schema: r.g.values[inner].schema.clone(), data: move data })
+}
+
+priv fn validate_builtin(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+    let schema_expr = r.g.exprs[x].items[0]
+    let value_expr = r.g.exprs[x].items[1]
+    let (schema_value, schema_ok) = typed(mut r, ctx, schema_expr, json_schema_schema(), false)
+    let accept: Option<std.json.Value> = .None
+    if !contains_unknowns(r.g, schema_value) && schema_ok {
+        export_marks(mut r.g, schema_value, "")
+        let schema = plain_json(r.g, schema_value, false)
+        if compile_error(schema) is .Some(why) {
+            expr_error(mut r, schema_expr, "invalid schema: $why")
+        } else {
+            accept = .Some(move schema)
         }
     }
-    out.push("required", std.json.Value.List(move kept.items))
-    std.json.ObjectBuilder.finish(move out)
-}
-
-priv fn nullable(schema: std.json.Value) -> std.json.Value {
-    let none = std.json.object()
-    none.push("type", std.json.Value.Str("null"))
-    let branches = Vec.new<std.json.Value>()
-    branches.push(schema.clone())
-    branches.push(std.json.ObjectBuilder.finish(move none))
-    let out = std.json.object()
-    out.push("oneOf", std.json.Value.List(move branches.items))
-    std.json.ObjectBuilder.finish(move out)
-}
-
-priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    let call_path = property_path(path, name)
-    let provider = ""
-    let expr = std.json.Value.Null
-    let inputs_path = call_path.clone()
-    if name == "fn::open" {
-        if !arg.is_object() {
-            diagnose(mut s, call_path, "the argument to fn::open must be an object containing 'provider' and 'inputs'")
-            return mark_unknown(mut s, path)
-        }
-        let field = arg.get("provider") ?? {
-            diagnose(mut s, call_path, "missing provider name ('provider')")
-            return mark_unknown(mut s, path)
-        }
-        provider = field.as_str() ?? {
-            diagnose(mut s, property_path(call_path, "provider"), "provider name must be a string literal")
-            return mark_unknown(mut s, path)
-        }
-        if provider.contains(r#"${"#) {
-            diagnose(mut s, property_path(call_path, "provider"), "provider name must be a string literal")
-            return mark_unknown(mut s, path)
-        }
-        expr = arg.get("inputs") ?? {
-            diagnose(mut s, call_path, "missing provider inputs ('inputs')")
-            return mark_unknown(mut s, path)
-        }
-        inputs_path = property_path(call_path, "inputs")
+    let inner = 0u64
+    if accept is .Some(schema) {
+        let (checked, _) = typed(mut r, ctx, value_expr, schema, false)
+        inner = checked
     } else {
-        provider = name[10..name.len()].clone()
-        expr = arg.clone()
+        inner = evaluate(mut r, ctx, value_expr, s_always(), false)
     }
-    let schema = try { Providers.schema(provider)? } catch {
-        ProviderError { message } => {
-            diagnose(mut s, path, message)
-            return mark_unknown(mut s, path)
-        },
-    }
-    let inputs = expression(mut s, expr, inputs_path, depth + 1)
-    let secret_paths = Vec.new<str>()
-    let unknowns = Vec.new<str>()
-    collect_metadata(s, inputs, inputs_path, mut secret_paths, mut unknowns)
-    s.schemas.insert(path.clone(), schema.outputs.clone())
-    if unknowns.contains(inputs_path) { return mark_unknown(mut s, path) }
-    if !inputs.is_object() {
-        diagnose(mut s, inputs_path, "provider inputs must be an object")
-        return mark_unknown(mut s, path)
-    }
-    // Unknown inputs are checked by what is known of their types.
-    let typed = Map.new<str, std.json.Value>()
-    for unknown in unknowns {
-        typed.insert(diagnostic_path(unknown), s.schemas.lookup(unknown) ?? std.json.Value.Bool(true))
-    }
-    let errors = schema_errors_typed(inputs, schema.inputs, diagnostic_path(inputs_path), typed)
-    if !errors.is_empty() {
-        report(mut s, errors)
-        return mark_unknown(mut s, path)
-    }
-    if s.checking || !unknowns.is_empty() { return mark_unknown(mut s, path) }
-    let relative = Vec.new<str>()
-    for p in secret_paths {
-        if p != inputs_path {
-            let start = inputs_path.len() + (if p.byte(inputs_path.len()) == 46 { 1u64 } else { 0u64 })
-            relative.push(p[start..p.len()].clone())
-        }
-    }
-    let input = ProviderValue { value: move inputs, secret: s.secret.contains(inputs_path), secret_paths: move relative }
-    let context = s.special.get("context") ?? empty_object()
-    let output = try { Providers.open(provider, input, context)? } catch {
-        ProviderError { message } => {
-            diagnose(mut s, path, message)
-            return mark_unknown(mut s, path)
-        },
-    }
-    if output.secret { mark_secret(mut s, output.value, path) }
-    for p in output.secret_paths {
-        let full = if p.starts_with("[") { "$path$p" } else { "$path.$p" }
-        s.secret.insert(move full);
-    }
-    move output.value
+    let out = adopt(mut r, x, inner)
+    combine(mut r, out, inner)
+    out
 }
 
-priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    if name == "fn::open" || name.starts_with("fn::open::") { return open_provider(mut s, name, arg, path, depth) }
-    if name == "fn::rotate" || name.starts_with("fn::rotate::") { return rotator_call(mut s, name, arg, path, depth) }
-    if name == "fn::validate" {
-        let call_path = property_path(path, name)
-        let value_expr = arg.get("value") ?? {
-            diagnose(mut s, call_path, "the argument to fn::validate must be an object containing 'schema' and 'value'")
-            return mark_unknown(mut s, path)
+priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let operand = r.g.exprs[x].items[0]
+    let (arg, ok) = typed(mut r, ctx, operand, s_type("string"), false)
+    if !ok { return unknown_result(mut r, out) }
+    combine(mut r, out, arg)
+    if r.g.values[out].unknown { return out }
+    let text = string_of(r.g, arg)
+    if kind == .ToBase64 {
+        r.g.values[out].data = .Str(encode_base64(text))
+    } else if kind == .FromBase64 {
+        let decoded = try { decode_base64(text)? } catch {
+            std.Malformed { at } => {
+                expr_error(mut r, x, "decoding base64 string: illegal base64 data at input byte $at")
+                return unknown_result(mut r, out)
+            },
         }
-        let schema_expr = arg.get("schema") ?? {
-            diagnose(mut s, call_path, "the argument to fn::validate must be an object containing 'schema' and 'value'")
-            return mark_unknown(mut s, path)
+        r.g.values[out].data = .Str(move decoded)
+    } else {
+        let decoded = match decode_json_value(text) {
+            .Ok(decoded) => decoded.clone(),
+            .Err(message) => {
+                expr_error(mut r, x, "decoding JSON string: $message")
+                return unknown_result(mut r, out)
+            },
         }
-        let schema = expression(mut s, schema_expr, property_path(call_path, "schema"), depth + 1)
-        let value = expression(mut s, value_expr, path, depth + 1)
-        let location = diagnostic_path(property_path(call_path, "value"))
-        report(mut s, schema_errors(value, schema, location))
-        return value
+        let all = r.g.values[out].secret
+        return unexport(mut r, decoded, x, "", nothing_marked(), all)
     }
-    // Arguments are evaluated at the call's own path, as upstream reports them.
-    let call = property_path(path, name)
-    let v = expression(mut s, arg, call, depth + 1)
-    if name == "fn::final" {
-        rebase_metadata(mut s.secret, call, path)
-        rebase_metadata(mut s.unknown, call, path)
-        rebase_metadata(mut s.final_paths, call, path)
-        s.final_paths.insert(path.clone());
-        return v
-    }
-    let secrets = Vec.new<str>()
-    let unknowns = Vec.new<str>()
-    collect_metadata(s, v, call, mut secrets, mut unknowns)
-    if !secrets.is_empty() { s.secret.insert(path.clone()); }
-    if !unknowns.is_empty() {
-        let declared = match name {
-            "fn::fromJSON" => "",
-            "fn::split" | "fn::concat" => "array",
-            _ => "string",
-        }
-        if !declared.is_empty() {
-            let out = std.json.object()
-            out.push("type", std.json.Value.Str(declared.clone()))
-            s.schemas.insert(path.clone(), std.json.ObjectBuilder.finish(move out))
-        }
-        return mark_unknown(mut s, path)
-    }
-    match name {
-        "fn::secret" => {
-            s.secret.insert(path.clone());
-            if !arg.is_str() {
-                if arg.get_view("ciphertext") is .Some(ciphertext) {
-                    let repr = ciphertext.as_str() ?? {
-                        return problem(mut s, path, "invalid ciphertext: expected string")
-                    }
-                    let payload = try { decode_ciphertext(repr)? } catch {
-                        e => { return problem(mut s, path, "invalid ciphertext: ${e.detail()}") },
-                    }
-                    if s.checking && !s.show_secrets { return mark_unknown(mut s, path) }
-                    let plaintext = try { Providers.decrypt(s.environment, payload.view_of())? } catch {
-                        SecretHostError { message } => { return problem(mut s, path, "decrypting: $message") },
-                    }
-                    let text = plaintext.to_str() ?? { return problem(mut s, path, "decrypted secret is not UTF-8") }
-                    return std.json.Value.Str(move text)
-                }
-                diagnose(mut s, property_path(path, name), "secret values must be string literals")
-                return std.json.Value.Str("")
-            }
-            v
-        },
-        "fn::toJSON" => std.json.Value.Str(canonical_json(v)),
-        "fn::toYAML" => std.json.Value.Str(encode_yaml(v)),
-        "fn::toString" => std.json.Value.Str(value_string(own_view(s, v, call))),
-        "fn::toBase64" => {
-            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
-            std.json.Value.Str(encode_base64(text))
-        },
-        "fn::fromBase64" => {
-            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
-            let decoded = decode_base64(text) ?? { return problem(mut s, path, "invalid base64 string") }
-            std.json.Value.Str(move decoded)
-        },
-        "fn::fromJSON" => {
-            let text = v.as_str() ?? { return expected_type(mut s, path, call, "string", v) }
-            let decoded = std.json.Value.parse(text) ?? { return problem(mut s, path, "invalid JSON") }
-            if s.secret.contains(path) { mark_secret(mut s, decoded, path) }
-            decoded
-        },
-        "fn::join" => {
-            if !v.is_array() || v.len() != 2 {
-                diagnose(mut s, call, "the argument to fn::join must be a two-valued list")
-                return mark_unknown(mut s, path)
-            }
-            let delim = v.at(0) ?? std.json.Value.Null
-            let values = v.at(1) ?? std.json.Value.Null
-            let valid = delim.is_str()
-            if !valid { diagnose(mut s, "$call[0]", "expected string, got ${type_name(delim)}") }
-            let chunks = Vec.new<str>()
-            if !values.is_array() {
-                diagnose(mut s, "$call[1]", "expected array, got ${type_name(values)}")
-                valid = false
-            } else {
-                // A literal list blames the element; a computed one blames the whole argument.
-                let spec = arg.at(1) ?? std.json.Value.Null
-                for i in 0..values.len() {
-                    let item = values.at(i) ?? std.json.Value.Null
-                    if item.as_str() is .Some(text) {
-                        chunks.push(text.clone())
-                    } else {
-                        valid = false
-                        if spec.is_array() {
-                            diagnose(mut s, "$call[1][$i]", "expected string, got ${type_name(item)}")
-                        } else {
-                            diagnose(mut s, "$call[1]", "[$i]: expected string, got ${type_name(item)}")
-                        }
-                    }
-                }
-            }
-            if !valid { return mark_unknown(mut s, path) }
-            std.json.Value.Str(std.text.join(chunks, delim.as_str() ?? ""))
-        },
-        "fn::split" => {
-            if !v.is_array() || v.len() != 2 {
-                diagnose(mut s, call, "the argument to fn::split must be a two-valued list")
-                return mark_unknown(mut s, path)
-            }
-            let a = v.at(0) ?? { return problem(mut s, path, "expected delimiter") }
-            let b = v.at(1) ?? { return problem(mut s, path, "expected string") }
-            let at = property_path(path, name)
-            if !a.is_str() { diagnose(mut s, "$at[0]", "expected string, got ${type_name(a)}") }
-            if !b.is_str() { diagnose(mut s, "$at[1]", "expected string, got ${type_name(b)}") }
-            if !a.is_str() || !b.is_str() { return mark_unknown(mut s, path) }
-            let delim = a.as_str() ?? ""
-            let text = b.as_str() ?? ""
-            let items = Vec.new<std.json.Value>()
-            if delim.is_empty() {
-                let lo = 0u64
-                while lo < text.len() {
-                    let hi = lo + 1
-                    while !text.is_char_boundary(hi) { hi = hi + 1 }
-                    items.push(std.json.Value.Str(text[lo..hi].clone()))
-                    lo = hi
-                }
-            } else {
-                for part in text.split(delim) { items.push(std.json.Value.Str(part.clone())) }
-            }
-            std.json.Value.List(move items.items)
-        },
-        "fn::concat" => {
-            let at = property_path(path, name)
-            if !v.is_array() {
-                diagnose(mut s, at, "expected array, got ${type_name(v)}")
-                diagnose(mut s, at, "the argument to fn::concat must be an array of arrays")
-                return mark_unknown(mut s, path)
-            }
-            let combined = Vec.new<std.json.Value>()
-            let invalid = false
-            for i in 0..v.len() {
-                let arr = v.at(i) ?? { return problem(mut s, path, "expected array") }
-                if !arr.is_array() {
-                    diagnose(mut s, "$at[$i]", "expected array, got ${type_name(arr)}")
-                    invalid = true
-                    continue
-                }
-                for j in 0..arr.len() {
-                    let item = arr.at(j) ?? { return problem(mut s, path, "expected array element") }
-                    combined.push(move item)
-                }
-            }
-            if invalid { return mark_unknown(mut s, path) }
-            std.json.Value.List(move combined.items)
-        },
-        _ => problem(mut s, path, "unsupported builtin $name"),
-    }
+    out
 }
 
-priv fn interpolated_key(key: str) -> bool {
-    let i = 0u64
-    while i + 1 < key.len() {
-        if key.byte(i) == 36 {
-            if key.byte(i + 1) == 123 { return true }
-            if key.byte(i + 1) == 36 { i = i + 1 }
-        }
-        i = i + 1
+priv fn encode_value(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers } {
+    let out = result(mut r, x)
+    let operand = r.g.exprs[x].items[0]
+    let arg = evaluate(mut r, ctx, operand, s_always(), false)
+    combine(mut r, out, arg)
+    if !r.g.values[out].unknown {
+        export_marks(mut r.g, arg, "")
+        let json = plain_json(r.g, arg, false)
+        let text = if kind == .ToJson { canonical_json(json) } else { encode_yaml(json) }
+        if !charge(mut r, text.len()) { return unknown_result(mut r, out) }
+        r.g.values[out].data = .Str(move text)
     }
-    false
+    out
 }
 
-priv fn expression(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.json.Value needs { Providers } {
-    if depth >= 128 { return problem(mut s, path, "evaluation depth exceeded") }
-    match expr {
-        .Str(text) => interpolate(mut s, text, path, depth),
-        .List(items) => {
-            let result = Vec.with_capacity<std.json.Value>(items.len())
-            for i in 0..items.len() {
-                result.push(memo(mut s, items[i], "$path[$i]", depth))
-            }
-            std.json.Value.List(move result.items)
-        },
-        .Object { keys, values } => {
-            let result = std.json.object()
-            let seen = Set.new<str>()
-            for i in 0..keys.len() {
-                let key = keys[i]
-                let value = values[i]
-                if !seen.insert(key.clone()) {
-                    diagnose(mut s, property_path(path, key), "duplicate key ${std.json.encode(key)}")
-                    continue
-                }
-                if interpolated_key(key) {
-                    diagnose(mut s, property_path(path, key), "object keys must be strings")
-                    continue
-                }
-                if keys.len() == 1 && key.starts_with("fn::") {
-                    return builtin(mut s, key, value, path, depth)
-                }
-                result.push(key, memo(mut s, value, property_path(path, key), depth))
-            }
-            std.json.ObjectBuilder.finish(move result)
-        },
-        _ => expr.clone(),
-    }
-}
-
-priv fn empty_object() -> std.json.Value {
-    let object = std.json.object()
-    std.json.ObjectBuilder.finish(move object)
-}
-
-// Merges a later import over an earlier one, honoring its barriers.
-priv fn merge_import(base: std.json.Value, overlay: std.json.Value, barriers: Vec<str>, path: str) -> std.json.Value {
-    if barriers.is_empty() { return merge(base, overlay) }
-    if barriers.contains(path) || !base.is_object() || !overlay.is_object() { return overlay.clone() }
-    let merged = std.json.object()
-    if base is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if overlay.get_view(keys[i]).is_none() { merged.push(keys[i], values[i]) }
+// Records, as upstream's export cache does, the environment a value was first
+// exported under.
+pub fn export_marks(mut g: Graph, value: u64, environment: str) {
+    if g.values[value].exported_as.is_some() { return }
+    g.values[value].exported_as = .Some(environment.clone())
+    if g.values[value].data is .List(items) {
+        let children = items.clone()
+        for i in 0..children.len() { export_marks(mut g, children[i], environment) }
+    } else if g.values[value].data is .Object { .. } {
+        for key in merged_keys(g, value) {
+            if member(g, value, key) is .Some(child) { export_marks(mut g, child, environment) }
         }
     }
-    if overlay is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if base.get_view(keys[i]) is .Some(previous) {
-                merged.push(keys[i], merge_import(previous, values[i], barriers, property_path(path, keys[i])))
-            } else { merged.push(keys[i], values[i]) }
+    if g.values[value].base is .Some(below) { export_marks(mut g, below, "<import>") }
+}
+
+// Loads and evaluates an imported environment once.
+priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Option<u64> needs { Providers } {
+    if r.imports.get_view(name) is .Some(existing) {
+        if existing.evaluating {
+            node_error(mut r, at, "cyclic import of $name")
+            return .None
         }
+        return existing.value
     }
-    std.json.ObjectBuilder.finish(move merged)
-}
-
-priv fn merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
-    if base is .Object { keys, values } && overlay is .Object { keys: new_keys, values: new_values } {
-        let merged = std.json.object()
-        for i in 0..keys.len() {
-            if overlay.get_view(keys[i]).is_none() { merged.push(keys[i], values[i]) }
-        }
-        for i in 0..new_keys.len() {
-            let key = new_keys[i]
-            let value = new_values[i]
-            if base.get_view(key) is .Some(previous) {
-                merged.push(key, merge(previous, value))
-            } else { merged.push(key, value) }
-        }
-        return std.json.ObjectBuilder.finish(move merged)
+    if r.contexts.len() >= 256 || r.depth >= 192 {
+        node_error(mut r, at, "evaluation depth exceeded")
+        return .None
     }
-    overlay.clone()
-}
-
-struct DocumentResult {
-    evaluation: Evaluation,
-    final_paths: Vec<str>,
-    barriers: Vec<str>,
-}
-
-struct Host {
-    environments: std.json.Value,
-    context: std.json.Value,
-    root: str,
-    active: Set<str>,
-    cache: Map<str, DocumentResult>,
-    checking: bool,
-    show_secrets: bool,
-    rotate: bool,
-    rotate_paths: Set<str>,
-    patches: Vec<Patch>,
-}
-
-// Stands in for the host while a document's state owns it.
-priv fn detached_host() -> Host {
-    Host {
-        environments: std.json.Value.Null, context: std.json.Value.Null, root: "",
-        active: Set.new<str>(), cache: Map.new<str, DocumentResult>(), checking: false,
-        show_secrets: false, rotate: false, rotate_paths: Set.new<str>(), patches: Vec.new<Patch>(),
+    let found = r.environments.get(name) ?? {
+        node_error(mut r, at, "environment ${std.json.encode(name)} not found")
+        return .None
     }
+    let source = if found.as_str() is .Some(text) { text.clone() } else { found.encode() }
+    let before = r.diags.len()
+    let decl = load(source, name, mut r.g.ast, mut r.diags) ?? { return .None }
+    for i in before..r.diags.len() {
+        if r.diags[i].severity == 1 { return .None }
+    }
+    let parent_root = r.contexts[ctx].exec_root.clone()
+    let child = new_context(mut r, move decl, name, parent_root, false, false)
+    r.depth = r.depth + 8
+    let value = evaluate_context(mut r, child)
+    r.depth = r.depth - 8
+    r.imports.insert(name.clone(), Imported { evaluating: false, value: .Some(value) })
+    .Some(value)
 }
 
-priv fn named_environment(name: str) -> std.json.Value {
+priv fn named(name: str) -> std.json.Value {
     let object = std.json.object()
     object.push("name", std.json.Value.Str(name.clone()))
     std.json.ObjectBuilder.finish(move object)
 }
 
-priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth: u64) -> DocumentResult needs { Providers } {
-    let definitions = doc.get("values") ?? empty_object()
-    let state = State {
-        definitions: definitions.clone(), base: empty_object(), special: empty_object(),
-        cache: Map.new<str, std.json.Value>(), active: Set.new<str>(), secret: Set.new<str>(),
-        unknown: Set.new<str>(), final_paths: Set.new<str>(), own: Map.new<str, std.json.Value>(),
-        schemas: Map.new<str, std.json.Value>(), barriers: Set.new<str>(), checking: host.checking,
-        show_secrets: host.show_secrets, environment: name.clone(), budget: 32 * 1024 * 1024,
-        diagnostics: Vec.new<str>(), root_document: depth == 0,
-        host: std.mem.replace(mut host, detached_host()),
-    }
-    if !doc.is_object() { state.diagnostics.push("expected environment object") }
-    let namespaces = std.json.object()
-    let imports = std.json.object()
-    let entries = doc.get("imports") ?? std.json.Value.Null
-    if entries.is_array() {
-        for i in 0..entries.len() {
-            let entry = entries.at(i) ?? std.json.Value.Null
-            let ref = ""
-            let do_merge = true
-            if entry.as_str() is .Some(value) {
-                ref = value.clone()
-            } else if entry is .Object { keys, values } && keys.len() == 1 {
-                ref = keys[0].clone()
-                let option = values[0].get("merge") ?? std.json.Value.Null
-                do_merge = option.as_bool() ?? true
-            } else {
-                state.diagnostics.push("imports[$i]: import must be a string or an object")
-                continue
-            }
-            let imported = import_environment(mut state, ref, "imports[$i]", depth) ?? { continue }
-            imports.push(ref, imported.evaluation.values)
-            prefix_metadata(mut state, imported, property_path("imports", ref))
-            if do_merge {
-                for path in imported.final_paths { state.final_paths.insert(path.clone()); }
-                for path in imported.evaluation.secrets { state.secret.insert(path.clone()); }
-                for path in imported.evaluation.unknowns { state.unknown.insert(path.clone()); }
-                state.base = merge_import(state.base, imported.evaluation.values, imported.barriers, "")
-            }
-        }
-    } else if !entries.is_null() { state.diagnostics.push("imports: expected a list") }
-    namespaces.push("imports", std.json.ObjectBuilder.finish(move imports))
-    let context = std.json.object()
-    context.push("rootEnvironment", named_environment(state.host.root))
-    context.push("currentEnvironment", named_environment(name))
-    namespaces.push("context", merge(state.host.context, std.json.ObjectBuilder.finish(move context)))
-    state.special = std.json.ObjectBuilder.finish(move namespaces)
-    let values = std.json.object()
-    if definitions is .Object { keys, values: items } {
-        let seen = Set.new<str>()
+priv fn new_context(mut r: Run, move decl: Decl, name: str, parent_root: str, is_root: bool, rotating: bool) -> u64 {
+    let exec_root = if parent_root.is_empty() || parent_root == "<yaml>" { name.clone() } else { parent_root.clone() }
+    let out = std.json.object()
+    if r.context is .Object { keys, values } {
         for i in 0..keys.len() {
-            let key = keys[i]
-            if !seen.insert(key.clone()) {
-                diagnose(mut state, property_path("", key), "duplicate key ${std.json.encode(key)}")
-                continue
-            }
-            if key.starts_with("fn::") && keys.len() == 1 {
-                diagnose(mut state, property_path("", key), "builtin function call ${std.json.encode(key)} not allowed at the top level")
-            } else if key == "imports" || key == "context" || key == "environments" {
-                state.diagnostics.push("values.$key: ${std.json.encode(key)} is a reserved key")
-            } else {
-                values.push(key, memo(mut state, items[i], property_path("", key), 0))
-            }
+            if keys[i] != "currentEnvironment" && keys[i] != "rootEnvironment" { out.push(keys[i], values[i]) }
         }
-    } else {
-        state.diagnostics.push("values must be an object")
     }
-    let merged = merge(state.base, std.json.ObjectBuilder.finish(move values))
-    let secrets = Vec.new<str>()
-    let unknowns = Vec.new<str>()
-    collect_metadata(state, merged, "", mut secrets, mut unknowns)
-    secrets.sort()
-    unknowns.sort()
-    let final_paths = Vec.new<str>()
-    for path in state.final_paths.items_view() { final_paths.push(path.clone()) }
-    host = std.mem.replace(mut state.host, detached_host())
-    let evaluation = Evaluation {
-        values: move merged, secrets: move secrets, unknowns: move unknowns,
-        diagnostics: std.mem.take(mut state.diagnostics), patches: Vec.new<Patch>(),
-    }
-    let barriers = Vec.new<str>()
-    for path in state.barriers.items_view() { barriers.push(path.clone()) }
-    DocumentResult { evaluation: move evaluation, final_paths: move final_paths, barriers: move barriers }
+    out.push("currentEnvironment", named(name))
+    out.push("rootEnvironment", named(exec_root))
+    let context_json = std.json.ObjectBuilder.finish(move out)
+    r.contexts.push(Context {
+        name: name.clone(), decl_keys: decl.keys.clone(), decl_values: decl.values.clone(),
+        imports: decl.imports.clone(), is_root, rotating, exec_root: move exec_root, context_json: move context_json,
+    })
+    r.contexts.len() - 1
 }
 
-priv fn collect_metadata(state: State, value: std.json.Value, path: str, mut secrets: Vec<str>, mut unknowns: Vec<str>) {
-    if state.secret.contains(path) { secrets.push(path.clone()) }
-    if state.unknown.contains(path) { unknowns.push(path.clone()); return }
-    match value {
-        .List(items) => {
-            for i in 0..items.len() {
-                collect_metadata(state, items[i], "$path[$i]", mut secrets, mut unknowns)
-            }
-        },
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                collect_metadata(state, values[i], property_path(path, keys[i]), mut secrets, mut unknowns)
-            }
-        },
-        _ => (),
+// A synthetic `${name}` expression, defining the context and imports values.
+priv fn named_def(mut r: Run, name: str) -> u64 {
+    let parts = Vec.new<Part>()
+    let access = Vec.new<Accessor>()
+    access.push(Accessor.Key(name.clone()))
+    let spans = Vec.new<Option<Span>>()
+    spans.push(.None)
+    parts.push(Part { text: "", access: move access, spans: move spans })
+    r.g.ast.nodes.push(Node { kind: .Symbol, span: .None, path: "", parts: move parts })
+    new_expr(mut r, Expr {
+        kind: .Node, node: .Some(r.g.ast.nodes.len() - 1), path: "", base: .None, schema: s_always(),
+    })
+}
+
+priv fn evaluate_imports(mut r: Run, ctx: u64) needs { Providers } {
+    let imports = r.contexts[ctx].imports.clone()
+    let mine = Map.new<str, u64>()
+    let names = Vec.new<str>()
+    for entry in imports {
+        let name = r.g.ast.nodes[entry.name].text.clone()
+        let found = evaluate_import(mut r, ctx, .Some(entry.name), name) ?? continue
+        if !mine.contains(name) { names.push(name.clone()) }
+        mine.insert(name.clone(), found)
+        if entry.merge {
+            let merged = copy(mut r, found)
+            let below = r.contexts[ctx].base
+            merge(mut r, merged, below, 0)
+            r.contexts[ctx].base = .Some(merged)
+        }
     }
+    names.sort()
+    let ids = Vec.with_capacity<u64>(names.len())
+    let schemas = Vec.with_capacity<std.json.Value>(names.len())
+    for name in names {
+        let id = mine.lookup(name.clone()) ?? 0u64
+        schemas.push(r.g.values[id].schema.clone())
+        ids.push(id)
+    }
+    let schema = s_record(names, schemas, .None)
+    let def = named_def(mut r, "imports")
+    r.g.exprs[def].schema = schema.clone()
+    r.g.exprs[def].state = .Done
+    let value = new_value(mut r, Value { def, schema: move schema, data: .Object { keys: move names, ids: move ids } })
+    r.g.exprs[def].value = .Some(value)
+    r.contexts[ctx].my_imports = value
+}
+
+priv fn reserved_key(key: str) -> bool {
+    key == "imports" || key == "context" || key == "environments"
+}
+
+priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
+    let name = r.contexts[ctx].name.clone()
+    r.imports.insert(name.clone(), Imported { evaluating: true, value: .None })
+    let context_def = named_def(mut r, "context")
+    let context_json = r.contexts[ctx].context_json.clone()
+    let context_value = unexport(mut r, context_json, context_def, "", nothing_marked(), false)
+    r.contexts[ctx].my_context = context_value
+    evaluate_imports(mut r, ctx)
+    let base = r.contexts[ctx].base
+    let keys = r.contexts[ctx].decl_keys.clone()
+    let values = r.contexts[ctx].decl_values.clone()
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        match std.text.cmp(r.g.ast.nodes[keys[a]].text, r.g.ast.nodes[keys[b]].text) {
+            .Equal => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal },
+            other => other,
+        }
+    }
+    let names = Vec.new<str>()
+    let items = Vec.new<u64>()
+    for i in order {
+        let key = r.g.ast.nodes[keys[i]].text.clone()
+        if reserved_key(key) {
+            node_error(mut r, .Some(keys[i]), "${std.json.encode(key)} is a reserved key")
+        } else if !names.is_empty() && names[names.len() - 1] == key {
+            node_error(mut r, .Some(keys[i]), "duplicate key ${std.json.encode(key)}")
+        } else {
+            let inherited: Option<u64> = .None
+            if base is .Some(below) { inherited = property(mut r, below, .Some(keys[i]), key, 0) }
+            items.push(declare(mut r, key, .Some(values[i]), inherited, 0))
+            names.push(move key)
+        }
+    }
+    r.g.ast.nodes.push(Node { kind: .Object, span: .None, path: "" })
+    let root = new_expr(mut r, Expr {
+        kind: .Node, node: .Some(r.g.ast.nodes.len() - 1), path: "<$name>", base, schema: s_open_object(),
+        items: move items, keys: move names,
+    })
+    r.contexts[ctx].root = root
+    evaluate(mut r, ctx, root, s_always(), false)
 }
 
 pub struct EvalMode {
@@ -1136,69 +1547,63 @@ pub struct EvalMode {
     rotate_paths: Vec<str> = [],
 }
 
-pub fn evaluate_with_host(document: str, name: str, environments: std.json.Value, context: std.json.Value, options: EvalMode) -> Evaluation needs { Providers } fails { std.json.Bad } {
-    let doc = std.json.Value.parse(document)?
-    let host = Host {
-        environments: environments.clone(), context: context.clone(), root: name.clone(),
-        active: Set.new<str>(), cache: Map.new<str, DocumentResult>(),
-        checking: options.checking, show_secrets: options.show_secrets, rotate: options.rotate,
-        rotate_paths: Set.new<str>(), patches: Vec.new<Patch>(),
+/// One evaluation of an environment: its graph, diagnostics and patches. `root`
+/// is absent when there was nothing to evaluate.
+pub struct Outcome {
+    graph: Graph,
+    name: str,
+    value: Option<u64>,
+    context: u64,
+    root: u64,
+    diags: Vec<Diag>,
+    load_diags: Vec<Diag>,
+    patches: Vec<Patch>,
+}
+
+priv fn canonical_path(requested: str) -> str {
+    let parsed = parse_access("$requested}", 0)
+    let out = "values"
+    for part in parsed.accessors {
+        match part {
+            .Key(key) => { out = join_key(out, key) },
+            .Index(index) => { out = "$out[$index]" },
+        }
     }
-    for requested in options.rotate_paths {
-        let parsed = parse_access("$requested}", 0)
-        let canonical = ""
-        for part in parsed.accessors { canonical = extend_path(canonical, part) }
-        host.rotate_paths.insert(diagnostic_path(canonical));
+    out
+}
+
+/// Evaluates, checks or rotates the environment `source` defines. Imports are
+/// looked up in `environments`, a map of name to definition.
+pub fn evaluate_environment(source: str, name: str, environments: std.json.Value, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers } {
+    let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>() }
+    let r = Run {
+        g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
+        environments: environments.clone(), context: context.clone(), validating: mode.checking,
+        show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
+        patches: Vec.new<Patch>(), budget: 64 * 1024 * 1024, depth: 0,
     }
-    host.active.insert(name.clone());
-    let result = evaluate_document(mut host, doc, name, 0)
-    let evaluation = result.evaluation.clone()
-    evaluation.patches = std.mem.take(mut host.patches)
-    move evaluation
-}
-
-/// The result for a definition that could not be read.
-pub fn syntax_failure(source: str, at: u64) -> Evaluation {
-    let diagnostics = Vec.new<str>()
-    diagnostics.push(yaml_error(source, at))
-    Evaluation {
-        values: empty_object(), secrets: Vec.new<str>(), unknowns: Vec.new<str>(),
-        diagnostics: move diagnostics, patches: Vec.new<Patch>(),
+    for requested in mode.rotate_paths { r.rotate_paths.insert(canonical_path(requested)); }
+    let load_diags = Vec.new<Diag>()
+    let value: Option<u64> = .None
+    let ctx = 0u64
+    let loaded = load(source, name, mut r.g.ast, mut load_diags)
+    if loaded is .Some(decl) && (!decl.values.is_empty() || !decl.imports.is_empty()) {
+        ctx = new_context(mut r, decl.clone(), name, "", true, mode.rotate)
+        value = .Some(evaluate_context(mut r, ctx))
     }
-}
-
-pub fn evaluate_json(document: str) -> Evaluation needs { Providers } fails { std.json.Bad } {
-    evaluate_with_host(document, "", empty_object(), empty_object(), EvalMode {})?
-}
-
-test "forward reference and secret interpolation" {
-    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"text":"say ${token}","token":{"fn::secret":"hello"}}}"#)? }
-    assert result.values.get("text")?.as_str() == .Some("say hello")
-    assert result.secrets.contains("text")
-    assert result.secrets.contains("token")
-    assert result.diagnostics.is_empty()
-}
-
-test "nested references do not evaluate their containing object eagerly" {
-    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"a":{"p":"${a.q[0].x}","q":[{"x":7}]}}}"#)? }
-    assert result.values.get("a")?.get("p")?.as_u64() == .Some(7)
-    assert result.diagnostics.is_empty()
-}
-
-test "imports merge in order and unmerged imports remain addressable" {
-    let doc = r#"{"imports":["first","second",{"third":{"merge":false}}],"values":{"copy":"${object.keep}","other":"${imports.third.a}"}}"#
-    let host = std.json.Value.parse(r#"{"first":{"values":{"object":{"keep":"yes","replace":1}}},"second":{"values":{"object":{"replace":2}}},"third":{"values":{"a":"no merge"}}}"#)?
-    let result = provide { NoProviders } { evaluate_with_host(doc, "root", host, empty_object(), EvalMode {})? }
-    assert result.diagnostics.is_empty()
-    assert result.values.get("object")?.get("replace")?.as_u64() == .Some(2)
-    assert result.values.get("copy")?.as_str() == .Some("yes")
-    assert result.values.get("other")?.as_str() == .Some("no merge")
-    assert result.values.get_view("a").is_none()
-}
-
-test "references detect cycles" {
-    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"a":"${b}","b":"${a}"}}"#)? }
-    assert !result.diagnostics.is_empty()
-    assert result.unknowns.contains("a")
-    assert result.unknowns.contains("b")
+    let root = 0u64
+    let my_context = 0u64
+    if value.is_some() {
+        root = r.contexts[ctx].root
+        my_context = r.contexts[ctx].my_context
+    }
+    Outcome {
+        graph: Graph {
+            ast: Ast { nodes: std.mem.take(mut r.g.ast.nodes), files: std.mem.take(mut r.g.ast.files) },
+            exprs: std.mem.take(mut r.g.exprs),
+            values: std.mem.take(mut r.g.values),
+        },
+        name: name.clone(), value, context: my_context, root,
+        diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),
+    }
 }

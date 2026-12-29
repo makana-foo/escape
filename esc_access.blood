@@ -5,27 +5,42 @@ namespace esc
 
 pub enum Accessor { Key(str), Index(i64) }
 
+pub struct AccessIssue { message: str, start: u64, end: u64 }
+
 pub struct ParsedAccess {
     accessors: Vec<Accessor>,
+    // Where each accessor is, as offsets into the parsed text.
+    spans: Vec<(u64, u64)>,
     end: u64,
-    errors: Vec<str>,
+    errors: Vec<AccessIssue>,
 }
 
-priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+priv fn issue(mut out: ParsedAccess, message: str, start: u64, end: u64) {
+    out.errors.push(AccessIssue { message: message.clone(), start, end })
+}
+
+// Go's unicode.IsSpace applied to a single byte.
+priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 }
 
 priv fn ends_name(c: u8) -> bool { c == 46 || c == 91 || c == 125 || is_space(c) }
 
 /// Parses the body of `${`, starting just after the brace.
 pub fn parse_access(text: str, start: u64) -> ParsedAccess {
-    let out = ParsedAccess { accessors: Vec.new<Accessor>(), end: start, errors: Vec.new<str>() }
+    let out = ParsedAccess {
+        accessors: Vec.new<Accessor>(), spans: Vec.new<(u64, u64)>(), end: start, errors: Vec.new<AccessIssue>(),
+    }
     let at = start
+    // Where an access with no accessors is reported from.
+    let finished = start
     while true {
         if at == text.len() {
-            out.errors.push("missing closing brace '}' in interpolation")
+            issue(mut out, "missing closing brace '}' in interpolation", at, at)
+            finished = at
             break
         }
         let c = text.byte(at)
         if c == 125 {
+            finished = at
             at = at + 1
             break
         }
@@ -34,25 +49,36 @@ pub fn parse_access(text: str, start: u64) -> ParsedAccess {
             continue
         }
         if is_space(c) {
-            out.errors.push("missing closing brace '}' in interpolation")
+            issue(mut out, "missing closing brace '}' in interpolation", at, at)
+            finished = at
             break
         }
+        let begin = at
         if c == 46 { at = at + 1 }
         let first = at
         while at < text.len() && !ends_name(text.byte(at)) { at = at + 1 }
-        if at == first { out.errors.push("property name must not be empty") }
-        out.accessors.push(Accessor.Key(text[first..at].clone()))
+        if at == first { issue(mut out, "property name must not be empty", begin, at) }
+        // Cut only at ASCII delimiters, or at a space byte inside a character.
+        let name = std.bytes.Bytes.new()
+        for i in first..at { name.push_byte(text.byte(i)) }
+        out.accessors.push(Accessor.Key(name.to_str() ?? ""))
+        out.spans.push((begin, at))
     }
-    if out.accessors.is_empty() { out.accessors.push(Accessor.Key("")) }
+    if out.accessors.is_empty() {
+        out.accessors.push(Accessor.Key(""))
+        out.spans.push((finished, at))
+    }
     out.end = at
     out
 }
 
 priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
+    let begin = at
     at = at + 1
     if at == text.len() {
-        out.errors.push("subscript is missing closing bracket ']'")
+        issue(mut out, "subscript is missing closing bracket ']'", begin, at)
         out.accessors.push(Accessor.Key(""))
+        out.spans.push((begin, at))
         return
     }
     let parsed = Accessor.Key("")
@@ -61,13 +87,13 @@ priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
         let key = std.bytes.Bytes.new()
         while true {
             if at == text.len() {
-                out.errors.push("key subscript is missing closing quote '\"'")
+                issue(mut out, "key subscript is missing closing quote '\"'", begin + 1, at)
                 break
             }
             let c = text.byte(at)
             at = at + 1
             if c == 34 {
-                if key.is_empty() { out.errors.push("key subscript must not be empty") }
+                if key.is_empty() { issue(mut out, "key subscript must not be empty", begin + 1, at) }
                 break
             }
             if c == 92 && at < text.len() && text.byte(at) == 34 {
@@ -82,25 +108,28 @@ priv fn parse_subscript(text: str, mut at: u64, mut out: ParsedAccess) {
     } else {
         let first = at
         while at < text.len() && text.byte(at) != 93 && !ends_name(text.byte(at)) { at = at + 1 }
-        let digits = text[first..at].clone()
+        let raw = std.bytes.Bytes.new()
+        for i in first..at { raw.push_byte(text.byte(i)) }
+        let digits = raw.to_str() ?? ""
         let numeric = true
         let index = std.num.parse_i64(digits) ?? { numeric = false; 0i64 }
         if numeric {
             if out.accessors.is_empty() {
-                out.errors.push("the first accessor must be a property name or key subscript, not a numeric subscript")
+                issue(mut out, "the first accessor must be a property name or key subscript, not a numeric subscript", begin, at)
             }
             parsed = Accessor.Index(index)
         } else {
-            out.errors.push("numeric subscript must be a positive base-10 integer")
+            issue(mut out, "numeric subscript must be a positive base-10 integer", begin + 1, at)
             parsed = Accessor.Key(move digits)
         }
     }
     if at < text.len() && text.byte(at) == 93 {
         at = at + 1
     } else {
-        out.errors.push("subscript is missing closing bracket ']'")
+        issue(mut out, "subscript is missing closing bracket ']'", begin, at)
     }
     out.accessors.push(move parsed)
+    out.spans.push((begin, at))
 }
 
 priv fn fold(text: str) -> Vec<u8> {
@@ -260,6 +289,7 @@ test "access parsing reports the upstream errors and recovers" {
     assert parsed.accessors.len() == 2
     assert parsed.errors.len() == 3
     assert parsed.end == 10
+    assert parsed.spans.len() == 2
 }
 
 test "string conversion quotes nested values with sorted keys" {

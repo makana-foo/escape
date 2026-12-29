@@ -196,278 +196,224 @@ priv fn schema_ref(root: std.json.Value, reference: str) -> Option<std.json.Valu
     }
 }
 
-// Schema-against-schema validation of a value not yet known, after upstream's
-// validateSchemaType. `inner` is the path inside that value, prefixed to messages.
-priv fn schema_type(mut errors: Vec<str>, x: std.json.Value, accept: std.json.Value, path: str, inner: str, depth: u64) {
-    if depth >= 64 { return }
-    if accept is .Bool(accepted) {
-        if !accepted { errors.push("") }
-        return
+// Constructors matching the builders of the upstream `schema` package. Fields Go
+// omits when empty are left out; `true` is Always and `false` is Never.
+
+priv fn object_of(move o: std.json.ObjectBuilder) -> std.json.Value { std.json.ObjectBuilder.finish(move o) }
+
+pub fn s_always() -> std.json.Value { std.json.Value.Bool(true) }
+
+pub fn s_never() -> std.json.Value { std.json.Value.Bool(false) }
+
+pub fn s_type(kind: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str(kind.clone()))
+    object_of(move o)
+}
+
+pub fn s_const(kind: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str(kind.clone()))
+    o.push("const", value)
+    object_of(move o)
+}
+
+pub fn s_array(items: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str("array"))
+    o.push("items", items)
+    object_of(move o)
+}
+
+pub fn s_tuple(move prefix: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str("array"))
+    if !prefix.is_empty() { o.push("prefixItems", std.json.Value.List(move prefix.items)) }
+    o.push("items", s_never())
+    object_of(move o)
+}
+
+// `schema.Record`: every property is required. `names` must be sorted.
+pub fn s_record(names: Vec<str>, schemas: Vec<std.json.Value>, additional: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str("object"))
+    if !names.is_empty() {
+        let properties = std.json.object()
+        let required = Vec.with_capacity<std.json.Value>(names.len())
+        for i in 0..names.len() {
+            properties.push(names[i], schemas[i].clone())
+            required.push(std.json.Value.Str(names[i].clone()))
+        }
+        o.push("properties", std.json.ObjectBuilder.finish(move properties))
+        o.push("required", std.json.Value.List(move required.items))
     }
-    if x is .Bool(possible) {
-        if !possible { errors.push("") }
-        return
+    if additional is .Some(extra) { o.push("additionalProperties", extra.clone()) }
+    object_of(move o)
+}
+
+pub fn s_open_object() -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str("object"))
+    o.push("additionalProperties", s_always())
+    object_of(move o)
+}
+
+pub fn s_one_of(move branches: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("oneOf", std.json.Value.List(move branches.items))
+    object_of(move o)
+}
+
+pub fn is_always(schema: std.json.Value) -> bool {
+    if schema is .Bool(value) { return value }
+    false
+}
+
+pub fn is_never(schema: std.json.Value) -> bool {
+    if schema is .Bool(value) { return !value }
+    false
+}
+
+pub fn schema_kind(schema: std.json.Value) -> str {
+    if schema.get_view("type") is .Some(.Str(kind)) { return kind.clone() }
+    ""
+}
+
+priv fn union(move candidates: Vec<std.json.Value>) -> std.json.Value {
+    let kept = Vec.new<std.json.Value>()
+    for candidate in move candidates {
+        if !is_never(candidate) { kept.push(candidate.clone()) }
     }
-    if !accept.is_object() || !x.is_object() { return }
+    if kept.is_empty() { return s_never() }
+    if kept.len() == 1 { return kept[0].clone() }
+    s_one_of(move kept)
+}
+
+priv fn union_branches(schema: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
     for key in ["anyOf", "oneOf"] {
-        if x.get_view(key) is .Some(.List(branches)) && branches.len() != 0 {
-            let failures = Vec.new<str>()
-            let matched = false
-            for i in 0..branches.len() {
-                let trial = Vec.new<str>()
-                schema_type(mut trial, branches[i], accept, path, inner, depth + 1)
-                if trial.is_empty() { matched = true }
-                for error in move trial { failures.push(move error) }
-            }
-            if !matched {
-                for error in move failures { errors.push(move error) }
-                type_issue(mut errors, path, inner, "at least one subschema must match")
-            }
+        if schema.get_view(key) is .Some(.List(branches)) {
+            for i in 0..branches.len() { out.push(branches[i].clone()) }
         }
     }
-    let actual = x.get("type") ?? std.json.Value.Null
-    let wanted = accept.get("type") ?? std.json.Value.Null
-    if actual.is_str() && wanted.is_str() && actual != wanted {
-        type_issue(mut errors, path, inner, "expected ${wanted.as_str() ?? ""}, got ${actual.as_str() ?? ""}")
-    }
-    for key in ["anyOf", "oneOf"] {
-        if accept.get_view(key) is .Some(.List(branches)) && branches.len() != 0 {
-            let failures = Vec.new<str>()
-            let matched = false
-            for i in 0..branches.len() {
-                let trial = Vec.new<str>()
-                schema_type(mut trial, x, branches[i], path, inner, depth + 1)
-                if trial.is_empty() { matched = true }
-                for error in move trial { failures.push(move error) }
-            }
-            if !matched {
-                for error in move failures { errors.push(move error) }
-                type_issue(mut errors, path, inner, "at least one subschema must match")
-            }
-        }
-    }
-    let kind = actual.as_str() ?? ""
-    if kind == "array" {
-        let mine = x.get("prefixItems") ?? std.json.Value.Null
-        let theirs = accept.get("prefixItems") ?? std.json.Value.Null
-        let count = std.num.max(if mine.is_array() { mine.len() } else { 0u64 }, if theirs.is_array() { theirs.len() } else { 0u64 })
-        for i in 0..count {
-            let from = mine.at(i) ?? (x.get("items") ?? std.json.Value.Bool(true))
-            let into = theirs.at(i) ?? (accept.get("items") ?? std.json.Value.Bool(true))
-            schema_type(mut errors, from, into, path, "$inner[$i]", depth + 1)
-        }
-        if x.get_view("items") is .Some(items) && items != std.json.Value.Bool(false) {
-            schema_type(mut errors, items.to_owned(), accept.get("items") ?? std.json.Value.Bool(true), path, inner, depth + 1)
-        }
-    } else if kind == "object" {
-        let other = accept.get("additionalProperties") ?? std.json.Value.Bool(true)
-        let properties = accept.get("properties") ?? std.json.Value.Null
-        if x.get_view("properties") is .Some(.Object { keys, values }) {
-            for i in 0..keys.len() {
-                schema_type(mut errors, values[i], properties.get(keys[i]) ?? other.clone(), path, property_path(inner, keys[i]), depth + 1)
-            }
-        }
-        if x.get_view("additionalProperties") is .Some(extra) {
-            if extra != std.json.Value.Bool(false) { schema_type(mut errors, extra.to_owned(), other, path, inner, depth + 1) }
-            return
-        }
-        let present = x.get("required") ?? std.json.Value.Null
-        let required = Set.new<str>()
-        for i in 0..(if present.is_array() { present.len() } else { 0u64 }) {
-            let name = present.at(i) ?? std.json.Value.Null
-            required.insert(name.as_str() ?? "");
-        }
-        if accept.get_view("required") is .Some(names) {
-            require_all(mut errors, names.to_owned(), required, path, inner)
-        }
-        if accept.get_view("dependentRequired") is .Some(.Object { keys, values }) {
-            for i in 0..keys.len() {
-                if required.contains(keys[i]) { require_all(mut errors, values[i], required, path, inner) }
-            }
-        }
-    }
+    out
 }
 
-priv fn require_all(mut errors: Vec<str>, names: std.json.Value, present: Set<str>, path: str, inner: str) {
-    if names is .List(items) {
-        for i in 0..items.len() {
-            let name = items[i].as_str() ?? ""
-            if !present.contains(name) { type_issue(mut errors, path, property_path(inner, name), "missing required property") }
+/// The schema of element `index`, as `Schema.Item`.
+pub fn s_item(schema: std.json.Value, index: u64) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for branch in union_branches(schema) { out.push(s_item(branch, index)) }
+    if schema_kind(schema) == "array" {
+        let prefix = schema.get_view("prefixItems")
+        if prefix is .Some(tuple) && tuple.at_view(index) is .Some(rule) {
+            out.push(rule.to_owned())
+        } else if schema.get_view("items") is .Some(rest) {
+            out.push(rest.to_owned())
         }
     }
+    union(move out)
 }
 
-priv fn type_issue(mut errors: Vec<str>, path: str, inner: str, message: str) {
-    if inner.is_empty() { schema_issue(mut errors, path, message) }
-    else { schema_issue(mut errors, path, "$inner: $message") }
+/// The schema of property `name`, as `Schema.Property`.
+pub fn s_property(schema: std.json.Value, name: str) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for branch in union_branches(schema) { out.push(s_property(branch, name)) }
+    if schema_kind(schema) == "object" {
+        let properties = schema.get_view("properties")
+        if properties is .Some(fields) && fields.get_view(name) is .Some(field) {
+            out.push(field.to_owned())
+        } else if schema.get_view("additionalProperties") is .Some(extra) {
+            out.push(extra.to_owned())
+        }
+    }
+    union(move out)
 }
 
-priv fn schema_check(mut errors: Vec<str>, value: std.json.Value, schema: std.json.Value,
-                     root: std.json.Value, path: str, ref_depth: u64, unknown: Map<str, std.json.Value>) {
-    if unknown.len() != 0 && unknown.get_view(path) is .Some(typed) {
-        schema_type(mut errors, typed.to_owned(), schema, path, "", 0)
-        return
+priv fn property_entry(schema: std.json.Value, name: str) -> Option<std.json.Value> {
+    let properties = schema.get_view("properties") ?? { return .None }
+    .Some(properties.get(name) ?? { return .None })
+}
+
+/// The schema of merging `top` over `base` as a JSON merge patch.
+pub fn merged_schema(base: std.json.Value, top: std.json.Value) -> std.json.Value {
+    if schema_kind(top) != "object" || schema_kind(base) != "object" { return top.clone() }
+    let names = Vec.new<str>()
+    if base.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
     }
-    if schema is .Bool(accepted) {
-        if !accepted { errors.push("") }
-        return
+    if top.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() {
+            if !names.contains(keys[i]) { names.push(keys[i].clone()) }
+        }
     }
-    if !schema.is_object() { return }
+    names.sort()
+    let schemas = Vec.with_capacity<std.json.Value>(names.len())
+    for i in 0..names.len() {
+        let below = property_entry(base, names[i])
+        let above = property_entry(top, names[i])
+        let chosen = match (below, above) {
+            (.Some(b), .Some(t)) => merged_schema(b, t),
+            (.Some(b), .None) => b.clone(),
+            (.None, .Some(t)) => t.clone(),
+            _ => s_always(),
+        }
+        schemas.push(move chosen)
+    }
+    let additional: Option<std.json.Value> = .None
+    if top.get_view("additionalProperties") is .Some(extra) { additional = .Some(extra.to_owned()) }
+    if base.get_view("additionalProperties") is .Some(extra) {
+        additional = if additional.is_none() { .Some(extra.to_owned()) } else { .Some(s_always()) }
+    }
+    s_record(names, schemas, additional)
+}
+
+/// Why a schema cannot be compiled, as `Schema.Compile` reports it.
+pub fn compile_error(root: std.json.Value) -> Option<str> {
+    compile_node(root, root, 0)
+}
+
+priv fn compile_node(schema: std.json.Value, root: std.json.Value, depth: u64) -> Option<str> {
+    if depth >= 64 || !schema.is_object() { return .None }
     if schema.get_view("$$ref") is .Some(.Str(reference)) {
-        if ref_depth >= 128 {
-            schema_issue(mut errors, path, "internal error: cyclic schema reference")
-        } else if schema_ref(root, reference) is .Some(target) {
-            schema_check(mut errors, value, target, root, path, ref_depth + 1, unknown)
-        } else {
-            schema_issue(mut errors, path, "internal error: invalid schema reference $reference")
+        if !reference.starts_with("#/$$defs/") || reference[8..reference.len()].contains("/") {
+            return .Some("only fragment references of the form #/$$defs/ref are supported")
+        }
+        if schema_ref(root, reference).is_none() { return .Some("unknown subschema $reference") }
+    }
+    if schema.get_view("pattern") is .Some(.Str(pattern)) {
+        let compiled = try { let _ = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?; true } catch {
+            _ => false,
+        }
+        if !compiled {
+            return .Some("error parsing regexp: invalid pattern ${std.json.encode(pattern)}")
         }
     }
-    for key in ["anyOf", "oneOf"] {
-        if schema.get_view(key) is .Some(.List(branches)) && branches.len() != 0 {
-            let one = key == "oneOf"
-            let matched = false
-            let failures = Vec.new<str>()
-            for i in 0..branches.len() {
-                let trial = Vec.new<str>()
-                schema_check(mut trial, value, branches[i], root, path, ref_depth, unknown)
-                if trial.is_empty() {
-                    if one && matched {
-                        schema_issue(mut errors, path, "exactly one subschema may match")
-                        break
-                    }
-                    matched = true
-                    if !one { break }
-                } else if !matched {
-                    for j in 0..trial.len() { failures.push(trial[j].clone()) }
-                }
-            }
-            if !matched {
-                for i in 0..failures.len() { errors.push(failures[i].clone()) }
-                let message = if one { "exactly one subschema must match" } else { "at least one subschema must match" }
-                schema_issue(mut errors, path, message)
+    for key in ["anyOf", "oneOf", "prefixItems"] {
+        if schema.get_view(key) is .Some(.List(items)) {
+            for i in 0..items.len() {
+                if compile_node(items[i], root, depth + 1) is .Some(why) { return .Some(why.clone()) }
             }
         }
     }
-    if schema.get_view("const") is .Some(expected) && !expected.is_null() && !schema_equal(value, expected) {
-        schema_issue(mut errors, path, "expected ${expected.encode()}")
-    }
-    if schema.get_view("enum") is .Some(options) && options is .List(choices) && choices.len() != 0 {
-        let matched = false
-        for i in 0..choices.len() {
-            if schema_equal(value, choices[i]) { matched = true; break }
-        }
-        if !matched {
-            let message = if choices.len() == 1 { "expected ${choices[0].encode()}" } else { "expected one of ${options.encode()}" }
-            schema_issue(mut errors, path, message)
+    for key in ["items", "additionalProperties"] {
+        if schema.get_view(key) is .Some(inner) {
+            if compile_node(inner.to_owned(), root, depth + 1) is .Some(why) { return .Some(why.clone()) }
         }
     }
-    let actual = type_name(value)
-    if schema.get_view("type") is .Some(.Str(expected)) && !expected.is_empty() && expected != actual {
-        schema_issue(mut errors, path, "expected $expected, got $actual")
-        return
+    for key in ["properties", "$$defs"] {
+        if schema.get_view(key) is .Some(.Object { values, .. }) {
+            for i in 0..values.len() {
+                if compile_node(values[i], root, depth + 1) is .Some(why) { return .Some(why.clone()) }
+            }
+        }
     }
-    match value {
-        .Number(_) => schema_numeric(mut errors, value, schema, path),
-        .Str(text) => schema_string(mut errors, text, schema, path),
-        .List(items) => {
-            schema_size(mut errors, schema, path, items.len(), "array")
-            let prefix = schema.get_view("prefixItems")
-            let rest = schema.get_view("items")
-            if prefix.is_some() || rest.is_some() {
-                for i in 0..items.len() {
-                    if prefix is .Some(tuple) && tuple.at_view(i) is .Some(rule) {
-                        schema_check(mut errors, items[i], rule, root, "$path[$i]", ref_depth, unknown)
-                    } else if rest is .Some(rule) {
-                        schema_check(mut errors, items[i], rule, root, "$path[$i]", ref_depth, unknown)
-                    }
-                }
-            }
-        },
-        .Object { keys, values } => {
-            schema_size(mut errors, schema, path, keys.len(), "object")
-            let properties = schema.get_view("properties")
-            let extra = schema.get_view("additionalProperties")
-            if properties.is_some() || extra.is_some() {
-                let order = Vec.with_capacity<u64>(keys.len())
-                for i in 0..keys.len() { order.push(i) }
-                order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
-                for i in 0..order.len() {
-                    let index = order[i]
-                    let key = keys[index]
-                    if properties is .Some(fields) && fields.get_view(key) is .Some(field) {
-                        schema_check(mut errors, values[index], field, root, property_path(path, key), ref_depth, unknown)
-                    } else if extra is .Some(field) {
-                        schema_check(mut errors, values[index], field, root, property_path(path, key), ref_depth, unknown)
-                    }
-                }
-            }
-            let missing = ""
-            if schema.get_view("required") is .Some(required) { schema_missing(value, required, mut missing) }
-            if schema.get_view("dependentRequired") is .Some(.Object { keys: triggers, values: requirements }) {
-                for i in 0..triggers.len() {
-                    if value.get_view(triggers[i]).is_some() { schema_missing(value, requirements[i], mut missing) }
-                }
-            }
-            if !missing.is_empty() { schema_issue(mut errors, path, "missing required properties: $missing") }
-        },
-        _ => (),
-    }
+    .None
 }
 
-pub fn schema_errors(value: std.json.Value, schema: std.json.Value, path: str) -> Vec<str> {
-    schema_errors_typed(value, schema, path, Map.new<str, std.json.Value>())
-}
-
-/// Like `schema_errors`, checking the values at the paths in `unknown` by the
-/// schema known for them instead of their content.
-pub fn schema_errors_typed(value: std.json.Value, schema: std.json.Value, path: str, unknown: Map<str, std.json.Value>) -> Vec<str> {
+test "exact decimal comparison and multiples beyond f64" {
+    let value = std.json.Value.parse(r#"9007199254740993"#)?
     let errors = Vec.new<str>()
-    schema_check(mut errors, value, schema, schema, path, 0, unknown)
-    errors
-}
-
-test "schema reports nested tuple and required errors at their own paths" {
-    let value = std.json.Value.parse(r#"{"an.item":[{"x":false},7,8]}"#)?
-    let schema = std.json.Value.parse(r#"{"properties":{"an.item":{"prefixItems":[{"required":["y"],"properties":{"x":{"type":"string"}}},{"const":9}],"items":false}}}"#)?
-    let errors = schema_errors(value, schema, "input")
-    assert errors.len() == 4
-    assert errors[0] == r#"input["an.item"][0].x: expected string, got boolean"#
-    assert errors[1] == r#"input["an.item"][0]: missing required properties: y"#
-    assert errors[2] == r#"input["an.item"][1]: expected 9"#
-    // A `false` schema rejects without a message.
-    assert errors[3] == ""
-}
-
-test "schema discards failed branches on success and rejects ambiguous oneOf" {
-    let value = std.json.Value.parse(r#"{"b":1,"a":null}"#)?
-    let schema = std.json.Value.parse(r#"{"anyOf":[false,{"const":{"a":null,"b":1}}],"oneOf":[true,{"type":"object"}]}"#)?
-    let errors = schema_errors(value, schema, "")
+    schema_numeric(mut errors, value, std.json.Value.parse(r#"{"maximum":9007199254740992}"#)?, "")
     assert errors.len() == 1
-    assert errors[0] == "exactly one subschema may match"
-}
-
-test "schema bounds retain exact decimal precision and count string bytes" {
-    let value = std.json.Value.parse(r#"[9007199254740993,0.3,"é"]"#)?
-    let schema = std.json.Value.parse(r#"{"prefixItems":[{"maximum":9007199254740992},{"multipleOf":0.1},{"maxLength":1}]}"#)?
-    let errors = schema_errors(value, schema, "")
-    assert errors.len() == 2
-    assert errors[0] == "[0]: expected a number less than or equal to9007199254740992"
-    assert errors[1] == "[2]: expected a string of at most length 1"
-}
-
-test "schema patterns search within strings and honor anchors" {
-    let value = std.json.Value.parse(r#"["before foo42 after","fooX","xfoo42"]"#)?
-    let schema = std.json.Value.parse(r#"{"prefixItems":[{"pattern":"foo[0-9]+"},{"pattern":"^foo[0-9]+$"},{"pattern":"^foo[0-9]+$"}]}"#)?
-    let errors = schema_errors(value, schema, "input")
-    assert errors.len() == 2
-    assert errors[0] == r#"input[1]: string must match the pattern "^foo[0-9]+$""#
-    assert errors[1] == r#"input[2]: string must match the pattern "^foo[0-9]+$""#
-}
-
-test "schema references resolve escaped definition names" {
-    let value = std.json.Value.parse(r#"{"a":true}"#)?
-    let schema = std.json.Value.parse(r#"{"$defs":{"a/b~":{"type":"number"}},"properties":{"a":{"$ref":"\u0023/$defs/a~1b~0"}}}"#)?
-    let errors = schema_errors(value, schema, "root")
-    assert errors.len() == 1
-    assert errors[0] == "root.a: expected number, got boolean"
+    assert errors[0] == "expected a number less than or equal to9007199254740992"
 }

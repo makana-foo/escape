@@ -1,0 +1,699 @@
+namespace esc
+
+// Source positions, diagnostics and the typed syntax tree of an environment,
+// after syntax/encoding/yaml.go and ast/*.go in the pinned SDK.
+
+@derive(Copy)
+pub struct Pos { line: u64 = 0, column: u64 = 0, byte: u64 = 0 }
+
+@derive(Copy)
+pub struct Span {
+    // Index into `Ast.files`.
+    file: u64,
+    begin: Pos,
+    end: Pos,
+}
+
+pub struct Diag {
+    // 1 for an error, 2 for a warning, as hcl numbers them.
+    severity: u64 = 1,
+    summary: str,
+    span: Option<Span> = .None,
+    path: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Null, Bool, Number, Str, Interpolate, Symbol, Array, Object,
+    Open, Rotate, ToJson, ToYaml, FromJson, ToString, Join, Split, Concat,
+    Secret, ToBase64, FromBase64, Final, Validate,
+}
+
+pub struct Part {
+    text: str,
+    // Empty when the part is only text.
+    access: Vec<Accessor>,
+    spans: Vec<Option<Span>>,
+}
+
+pub struct Node {
+    kind: NodeKind,
+    span: Option<Span>,
+    path: str,
+    // A string's value, a number's spelling, or "true"/"false".
+    text: str = "",
+    // Elements of an array, or values of an object.
+    items: Vec<u64> = [],
+    // Keys of an object; absent when a key is not a string.
+    keys: Vec<Option<u64>> = [],
+    parts: Vec<Part> = [],
+    // A builtin's operands by position.
+    ops: Vec<Option<u64>> = [],
+    // The key naming a builtin.
+    name: Option<u64> = .None,
+}
+
+pub struct Ast {
+    nodes: Vec<Node>,
+    files: Vec<str>,
+}
+
+pub fn Ast.new() -> Ast { Ast { nodes: Vec.new<Node>(), files: Vec.new<str>() } }
+
+pub struct Import { name: u64, merge: bool }
+
+pub struct Decl {
+    imports: Vec<Import>,
+    keys: Vec<u64>,
+    values: Vec<u64>,
+}
+
+priv fn add(mut ast: Ast, move node: Node) -> u64 {
+    ast.nodes.push(move node)
+    ast.nodes.len() - 1
+}
+
+priv fn synthetic(mut ast: Ast, kind: NodeKind, text: str) -> u64 {
+    add(mut ast, Node { kind, span: .None, path: "", text: text.clone() })
+}
+
+/// The path syntax upstream's `util.JoinKey` builds.
+pub fn join_key(root: str, key: str) -> str {
+    if key.is_empty() { return root.clone() }
+    let plain = true
+    for i in 0..key.len() {
+        if !identifier_char(key.byte(i), i != 0) { plain = false; break }
+    }
+    if plain {
+        if root.is_empty() { return key.clone() }
+        return "$root.$key"
+    }
+    let quoted = key.replace("\"", "\\\"")
+    "$root[\"$quoted\"]"
+}
+
+priv fn identifier_char(c: u8, digit: bool) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (digit && c >= 48 && c <= 57)
+}
+
+// East Asian wide and fullwidth ranges, and the marks that add no width.
+priv fn scalar_width(c: u32) -> u64 {
+    if c < 0x300 { return 1 }
+    if (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff)
+        || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f)
+        || (c >= 0xfe20 && c <= 0xfe2f) || (c >= 0xe0100 && c <= 0xe01ef) || (c >= 0x1f3fb && c <= 0x1f3ff) {
+        return 0
+    }
+    if (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0x303e) || (c >= 0x3041 && c <= 0x33ff)
+        || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xa000 && c <= 0xa4cf)
+        || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f)
+        || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1f64f)
+        || (c >= 0x1f900 && c <= 0x1f9ff) || (c >= 0x20000 && c <= 0x3fffd) {
+        return 2
+    }
+    1
+}
+
+priv fn text_width(text: str) -> u64 {
+    let width = 0u64
+    for c in text.chars() { width = width + scalar_width(c) }
+    width
+}
+
+struct Lines {
+    starts: Vec<u64>,
+    ascii: Vec<bool>,
+}
+
+priv fn lines_of(source: str) -> Lines {
+    let out = Lines { starts: Vec.new<u64>(), ascii: Vec.new<bool>() }
+    out.starts.push(0)
+    let ascii = true
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c >= 128 { ascii = false }
+        if c == 10 {
+            out.ascii.push(ascii)
+            out.starts.push(i + 1)
+            ascii = true
+        }
+    }
+    out.ascii.push(ascii)
+    out
+}
+
+// The line and column go-yaml gives the byte offset: columns count characters.
+priv fn mark(source: str, lines: Lines, at: u64) -> (u64, u64) {
+    let low = 0u64
+    let high = lines.starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lines.starts[middle] <= at { low = middle } else { high = middle }
+    }
+    let column = 1u64
+    for i in lines.starts[low]..at {
+        if (source.byte(i) & 0xc0) != 0x80 { column = column + 1 }
+    }
+    (low + 1, column)
+}
+
+// positionIndex.pos, including that it gives the last line no byte offset and
+// treats the column as a display width on lines that are not ASCII.
+priv fn position(source: str, lines: Lines, line: u64, column: u64) -> Pos {
+    if line >= lines.starts.len() { return Pos { line, column } }
+    let start = lines.starts[line - 1]
+    if lines.ascii[line - 1] { return Pos { line, column, byte: start + column - 1 } }
+    let end = lines.starts[line] - 1
+    let byte = start
+    let width = 1u64
+    while byte < end && width < column {
+        let decoded = byte + 1
+        while decoded < end && (source.byte(decoded) & 0xc0) == 0x80 { decoded = decoded + 1 }
+        width = width + text_width(source[byte..decoded])
+        byte = decoded
+        // Combining marks belong to the cluster before them.
+        while byte < end {
+            let next = byte + 1
+            while next < end && (source.byte(next) & 0xc0) == 0x80 { next = next + 1 }
+            if text_width(source[byte..next]) != 0 { break }
+            byte = next
+        }
+    }
+    Pos { line, column, byte }
+}
+
+struct Reader {
+    source: str,
+    lines: Lines,
+    tree: YamlTree,
+    file: u64,
+    failed: bool,
+    diags: Vec<Diag>,
+}
+
+priv fn node_end(r: Reader, id: u64) -> Pos {
+    let node = r.tree.nodes[id]
+    if (node.kind == .Seq || node.kind == .Map) && !node.items.is_empty() {
+        return node_end(r, node.items[node.items.len() - 1])
+    }
+    let (line, column) = mark(r.source, r.lines, node.at)
+    if node.kind == .Seq || node.kind == .Map { return position(r.source, r.lines, line, column) }
+    let length = node.value.len()
+    if node.style == .Literal {
+        let last = 0u64
+        for i in 0..node.value.len() {
+            if node.value.byte(i) == 10 {
+                line = line + 1
+                last = i + 1
+            }
+        }
+        length = node.value.len() - last
+    }
+    position(r.source, r.lines, line, column + length)
+}
+
+priv fn node_span(r: Reader, id: u64) -> Option<Span> {
+    let (line, column) = mark(r.source, r.lines, r.tree.nodes[id].at)
+    .Some(Span { file: r.file, begin: position(r.source, r.lines, line, column), end: node_end(r, id) })
+}
+
+// The span of bytes `start..end` of a scalar's value, where the source spells
+// the value as it is.
+priv fn scalar_span(r: Reader, id: u64, start: u64, end: u64) -> Option<Span> {
+    let node = r.tree.nodes[id]
+    if node.style != .Plain { return .None }
+    let whole = node_span(r, id) ?? { return .None }
+    if whole.begin.line != whole.end.line { return .None }
+    let value = node.value
+    let head = value.floor_char_boundary(std.num.min(start, value.len()))
+    let tail = value.floor_char_boundary(std.num.min(end, value.len()))
+    let begin = Pos {
+        line: whole.begin.line,
+        column: whole.begin.column + text_width(value[0..head]) + (start - head),
+        byte: whole.begin.byte + start,
+    }
+    let finish = Pos {
+        line: whole.begin.line,
+        column: whole.begin.column + text_width(value[0..tail]) + (end - tail),
+        byte: whole.begin.byte + end,
+    }
+    .Some(Span { file: r.file, begin, end: finish })
+}
+
+priv fn report_at(mut r: Reader, ast: Ast, id: u64, move summary: str) {
+    let node = ast.nodes[id]
+    r.diags.push(Diag { summary: move summary, span: node.span, path: node.path.clone() })
+}
+
+// Splits a string into its interpolated parts.
+priv fn parse_string(mut r: Reader, mut ast: Ast, yaml: u64, path: str) -> u64 {
+    let span = node_span(r, yaml)
+    let value = r.tree.nodes[yaml].value.clone()
+    let parts = Vec.new<Part>()
+    let text = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < value.len() {
+        if value.byte(at) == 36 && at + 1 < value.len() && value.byte(at + 1) == 36 {
+            text.push_byte(36)
+            at = at + 2
+        } else if value.byte(at) == 36 && at + 1 < value.len() && value.byte(at + 1) == 123 {
+            let parsed = parse_access(value, at + 2)
+            for issue in parsed.errors {
+                let at_issue = scalar_span(r, yaml, issue.start, issue.end) ?? (span ?? continue)
+                r.diags.push(Diag { summary: issue.message.clone(), span: .Some(at_issue), path: path.clone() })
+            }
+            let spans = Vec.new<Option<Span>>()
+            for (start, end) in parsed.spans { spans.push(scalar_span(r, yaml, start, end)) }
+            // Only whole ASCII delimiters were skipped, so the bytes stay UTF-8.
+            parts.push(Part { text: std.mem.take(mut text).to_str() ?? "", access: parsed.accessors.clone(), spans: move spans })
+            at = parsed.end
+        } else {
+            text.push_byte(value.byte(at))
+            at = at + 1
+        }
+    }
+    if !text.is_empty() {
+        parts.push(Part { text: text.to_str() ?? "", access: Vec.new<Accessor>(), spans: Vec.new<Option<Span>>() })
+    }
+    if parts.is_empty() { return add(mut ast, Node { kind: .Str, span, path: path.clone(), text: move value }) }
+    if parts.len() == 1 {
+        if parts[0].access.is_empty() {
+            return add(mut ast, Node { kind: .Str, span, path: path.clone(), text: parts[0].text.clone() })
+        }
+        if parts[0].text.is_empty() {
+            return add(mut ast, Node { kind: .Symbol, span, path: path.clone(), parts: move parts })
+        }
+    }
+    add(mut ast, Node { kind: .Interpolate, span, path: path.clone(), parts: move parts })
+}
+
+// A node upstream takes literally: a mapping key read as a string.
+priv fn raw_string(r: Reader, mut ast: Ast, yaml: u64, path: str, text: str) -> u64 {
+    add(mut ast, Node { kind: .Str, span: node_span(r, yaml), path: path.clone(), text: text.clone() })
+}
+
+priv fn parse_expr(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64) -> u64 {
+    if depth >= 128 {
+        r.failed = true
+        r.diags.push(Diag { summary: "exceeded max depth", path: path.clone() })
+        return synthetic(mut ast, .Null, "")
+    }
+    let kind = r.tree.nodes[yaml].kind
+    let span = node_span(r, yaml)
+    match kind {
+        .Null => add(mut ast, Node { kind: .Null, span, path: path.clone() }),
+        .Bool => {
+            let value = r.tree.nodes[yaml].value
+            let truth = value.starts_with("t") || value.starts_with("T")
+            add(mut ast, Node { kind: .Bool, span, path: path.clone(), text: if truth { "true" } else { "false" } })
+        },
+        .Number => {
+            let text = resolve_number(r.tree.nodes[yaml].value) ?? r.tree.nodes[yaml].value.clone()
+            add(mut ast, Node { kind: .Number, span, path: path.clone(), text: move text })
+        },
+        .Str => parse_string(mut r, mut ast, yaml, path),
+        .Seq => {
+            let children = r.tree.nodes[yaml].items.clone()
+            let items = Vec.with_capacity<u64>(children.len())
+            for i in 0..children.len() {
+                items.push(parse_expr(mut r, mut ast, children[i], "$path[$i]", depth + 1))
+            }
+            add(mut ast, Node { kind: .Array, span, path: path.clone(), items: move items })
+        },
+        .Map => parse_object(mut r, mut ast, yaml, path, depth),
+    }
+}
+
+// The decode diagnostics go-yaml's tree gets before the AST is parsed.
+priv fn key_text(mut r: Reader, yaml: u64, path: str) -> str {
+    if r.tree.nodes[yaml].kind != .Str {
+        r.failed = true
+        r.diags.push(Diag { summary: "mapping keys must be strings", span: node_span(r, yaml), path: path.clone() })
+    }
+    r.tree.nodes[yaml].value.clone()
+}
+
+priv fn builtin_kind(name: str) -> Option<NodeKind> {
+    let kind = match name {
+        "fn::concat" => NodeKind.Concat,
+        "fn::final" => NodeKind.Final,
+        "fn::validate" => NodeKind.Validate,
+        "fn::fromJSON" => NodeKind.FromJson,
+        "fn::fromBase64" => NodeKind.FromBase64,
+        "fn::join" => NodeKind.Join,
+        "fn::open" => NodeKind.Open,
+        "fn::rotate" => NodeKind.Rotate,
+        "fn::secret" => NodeKind.Secret,
+        "fn::split" => NodeKind.Split,
+        "fn::toBase64" => NodeKind.ToBase64,
+        "fn::toJSON" => NodeKind.ToJson,
+        "fn::toYAML" => NodeKind.ToYaml,
+        "fn::toString" => NodeKind.ToString,
+        _ => if name.starts_with("fn::open::") { NodeKind.Open }
+            else if name.starts_with("fn::rotate::") { NodeKind.Rotate }
+            else { return .None },
+    }
+    .Some(kind)
+}
+
+priv fn lowercase_prefix(key: str) -> bool {
+    if key.len() < 4 { return false }
+    (key.byte(0) == 102 || key.byte(0) == 70) && (key.byte(1) == 110 || key.byte(1) == 78)
+        && key.byte(2) == 58 && key.byte(3) == 58
+}
+
+priv fn parse_object(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64) -> u64 {
+    let children = r.tree.nodes[yaml].items.clone()
+    let span = node_span(r, yaml)
+    let count = children.len() / 2
+    if count == 1 {
+        let key = r.tree.nodes[children[0]].value.clone()
+        let at = join_key(path, key)
+        if builtin_kind(key) is .Some(kind) {
+            let _ = key_text(mut r, children[0], at)
+            let name = raw_string(r, mut ast, children[0], at, key)
+            let args = parse_expr(mut r, mut ast, children[1], at, depth + 1)
+            return parse_builtin(mut r, mut ast, kind, span, path, name, args)
+        }
+        if lowercase_prefix(key) {
+            r.diags.push(Diag { summary: "'fn::' is a reserved prefix", span: node_span(r, children[0]), path: path.clone() })
+        }
+    } else {
+        for i in 0..count {
+            let key = r.tree.nodes[children[i * 2]].value
+            if key.starts_with("fn::") {
+                r.diags.push(Diag {
+                    summary: "illegal call to builtin function: ${std.json.encode(key)} must be the only key within its containing object",
+                    span,
+                    path: path.clone(),
+                })
+            }
+        }
+    }
+    let keys = Vec.with_capacity<Option<u64>>(count)
+    let items = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let key_node = children[i * 2]
+        let at = join_key(path, r.tree.nodes[key_node].value)
+        let _ = key_text(mut r, key_node, at)
+        let key = parse_expr(mut r, mut ast, key_node, at, depth + 1)
+        if ast.nodes[key].kind == .Str {
+            keys.push(.Some(key))
+        } else {
+            report_at(mut r, ast, key, "object keys must be strings")
+            keys.push(.None)
+        }
+        items.push(parse_expr(mut r, mut ast, children[i * 2 + 1], at, depth + 1))
+    }
+    add(mut ast, Node { kind: .Object, span, path: path.clone(), keys: move keys, items: move items })
+}
+
+// The value of an object's `field`; the last one wins.
+priv fn field(ast: Ast, object: u64, field: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let node = ast.nodes[object]
+    for i in 0..node.keys.len() {
+        if node.keys[i] is .Some(key) && ast.nodes[key].text == field { found = .Some(node.items[i]) }
+    }
+    found
+}
+
+priv fn operands1(a: Option<u64>) -> Vec<Option<u64>> {
+    let out = Vec.new<Option<u64>>()
+    out.push(a)
+    out
+}
+
+priv fn operands2(a: Option<u64>, b: Option<u64>) -> Vec<Option<u64>> {
+    let out = operands1(a)
+    out.push(b)
+    out
+}
+
+priv fn provider_of(mut r: Reader, mut ast: Ast, object: u64) -> Option<u64> {
+    let provider = field(ast, object, "provider") ?? {
+        report_at(mut r, ast, object, "missing provider name ('provider')")
+        return .None
+    }
+    if ast.nodes[provider].kind != .Str {
+        report_at(mut r, ast, provider, "provider name must be a string literal")
+        return .None
+    }
+    .Some(provider)
+}
+
+priv fn inputs_of(mut r: Reader, mut ast: Ast, object: u64) -> Option<u64> {
+    let inputs = field(ast, object, "inputs")
+    if inputs.is_none() { report_at(mut r, ast, object, "missing provider inputs ('inputs')") }
+    inputs
+}
+
+priv fn state_of(mut r: Reader, mut ast: Ast, object: u64) -> u64 {
+    let state = field(ast, object, "state") ?? { return synthetic(mut ast, .Null, "") }
+    if ast.nodes[state].kind != .Object { report_at(mut r, ast, state, "rotation state must be an object literal") }
+    state
+}
+
+priv fn parse_builtin(mut r: Reader, mut ast: Ast, kind: NodeKind, span: Option<Span>, path: str, name: u64, args: u64) -> u64 {
+    let call = ast.nodes[name].text.clone()
+    let ops = Vec.new<Option<u64>>()
+    let arg_kind = ast.nodes[args].kind
+    match kind {
+        .Open => {
+            if call == "fn::open" {
+                if arg_kind != .Object {
+                    report_at(mut r, ast, args, "the argument to fn::open must be an object containing 'provider' and 'inputs'")
+                    ops = operands2(.None, .None)
+                } else {
+                    let provider = provider_of(mut r, mut ast, args)
+                    ops = operands2(provider, inputs_of(mut r, mut ast, args))
+                }
+            } else {
+                let at = ast.nodes[name].path.clone()
+                let span_of_name = ast.nodes[name].span
+                let provider = add(mut ast, Node { kind: .Str, span: span_of_name, path: move at, text: call[10..call.len()].clone() })
+                ops = operands2(.Some(provider), .Some(args))
+            }
+        },
+        .Rotate => {
+            if call == "fn::rotate" {
+                if arg_kind != .Object {
+                    report_at(mut r, ast, args, "the argument to fn::rotate must be an object containing 'provider', 'inputs' and 'state'")
+                    ops = operands2(.None, .None)
+                    ops.push(.None)
+                } else {
+                    let provider = provider_of(mut r, mut ast, args)
+                    let inputs = inputs_of(mut r, mut ast, args)
+                    ops = operands2(provider, inputs)
+                    ops.push(.Some(state_of(mut r, mut ast, args)))
+                }
+            } else if arg_kind != .Object {
+                report_at(mut r, ast, args, "the argument to fn::rotate must be an object containing 'inputs' and 'state'")
+                ops = operands2(.None, .None)
+                ops.push(.None)
+            } else {
+                let at = ast.nodes[name].path.clone()
+                let span_of_name = ast.nodes[name].span
+                let provider = add(mut ast, Node { kind: .Str, span: span_of_name, path: move at, text: call[12..call.len()].clone() })
+                let inputs = inputs_of(mut r, mut ast, args)
+                ops = operands2(.Some(provider), inputs)
+                ops.push(.Some(state_of(mut r, mut ast, args)))
+            }
+        },
+        .Concat => {
+            if arg_kind != .Array { report_at(mut r, ast, args, "the argument to fn::concat must be an array of arrays") }
+            ops = operands1(.Some(args))
+        },
+        .Join | .Split => {
+            if arg_kind == .Array && ast.nodes[args].items.len() == 2 {
+                ops = operands2(.Some(ast.nodes[args].items[0]), .Some(ast.nodes[args].items[1]))
+            } else {
+                report_at(mut r, ast, args, "the argument to $call must be a two-valued list")
+                ops = operands2(.None, .None)
+            }
+        },
+        .Secret => {
+            if arg_kind == .Object && ast.nodes[args].keys.len() == 1 {
+                let value = ast.nodes[args].items[0]
+                if ast.nodes[args].keys[0] is .Some(key) && ast.nodes[key].text == "ciphertext" && ast.nodes[value].kind == .Str {
+                    ops = operands2(.None, .Some(value))
+                }
+            }
+            if ops.is_empty() {
+                if arg_kind == .Str {
+                    ops = operands2(.Some(args), .None)
+                } else {
+                    report_at(mut r, ast, args, "secret values must be string literals")
+                    ops = operands2(.Some(synthetic(mut ast, .Str, "")), .None)
+                }
+            }
+        },
+        .Validate => {
+            if arg_kind != .Object {
+                report_at(mut r, ast, args, "the argument to fn::validate must be an object containing 'schema' and 'value'")
+                ops = operands2(.None, .None)
+            } else {
+                let schema = field(ast, args, "schema")
+                let value = field(ast, args, "value")
+                if schema.is_none() { report_at(mut r, ast, args, "missing required property 'schema'") }
+                if value.is_none() { report_at(mut r, ast, args, "missing required property 'value'") }
+                ops = operands2(schema, value)
+            }
+        },
+        _ => { ops = operands1(.Some(args)) },
+    }
+    // `items` keeps the whole argument for its range.
+    let items = Vec.new<u64>()
+    items.push(args)
+    add(mut ast, Node { kind, span, path: path.clone(), ops: move ops, items: move items, name: .Some(name) })
+}
+
+priv fn node_report(mut r: Reader, yaml: u64, path: str, move summary: str, severity: u64) {
+    r.diags.push(Diag { severity, summary: move summary, span: node_span(r, yaml), path: path.clone() })
+}
+
+priv fn unknown_field(mut r: Reader, yaml: u64, path: str, key: str, object: str, fields: Vec<str>) {
+    let order = Vec.new<str>()
+    let distances = Vec.new<u64>()
+    for name in fields {
+        let quoted = "'$name'"
+        let distance = edit_distance(fold(key), fold(quoted))
+        let at = 0u64
+        while at < distances.len() && distances[at] <= distance { at = at + 1 }
+        distances.insert(at, distance) ?? ()
+        order.insert(at, move quoted) ?? ()
+    }
+    let list = std.text.join(order, ", ")
+    node_report(mut r, yaml, path, "Field '$key' does not exist on Object '$object'. Existing fields are: $list", 2)
+}
+
+priv fn same_field(key: str, name: str) -> bool {
+    if key.len() != name.len() { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lower != name.byte(i) { return false }
+    }
+    true
+}
+
+priv fn parse_import(mut r: Reader, mut ast: Ast, yaml: u64, path: str, mut decl: Decl) {
+    let kind = r.tree.nodes[yaml].kind
+    if kind == .Str {
+        let value = r.tree.nodes[yaml].value.clone()
+        decl.imports.push(Import { name: raw_string(r, mut ast, yaml, path, value), merge: true })
+        return
+    }
+    if kind != .Map {
+        node_report(mut r, yaml, path, "import must be a string or an object", 1)
+        return
+    }
+    let children = r.tree.nodes[yaml].items.clone()
+    if children.len() != 2 {
+        node_report(mut r, yaml, path, "import must have a single key", 1)
+        return
+    }
+    let key = r.tree.nodes[children[0]].value.clone()
+    let at = join_key(path, key)
+    let name = raw_string(r, mut ast, children[0], at, key)
+    let merge = true
+    let meta = children[1]
+    if r.tree.nodes[meta].kind != .Map {
+        node_report(mut r, meta, at, "import must be an object", 1)
+    } else {
+        let fields = r.tree.nodes[meta].items.clone()
+        let seen = Set.new<str>()
+        for i in 0..fields.len() / 2 {
+            let field_name = r.tree.nodes[fields[i * 2]].value.clone()
+            if !seen.insert(field_name.clone()) {
+                node_report(mut r, fields[i * 2], join_key(at, field_name), "duplicate key ${std.json.encode(field_name)}", 2)
+            }
+            if same_field(field_name, "merge") {
+                let value = parse_expr(mut r, mut ast, fields[i * 2 + 1], join_key(at, field_name), 0)
+                if ast.nodes[value].kind == .Bool { merge = ast.nodes[value].text == "true" }
+                else { report_at(mut r, ast, value, "merge must be a boolean value") }
+            }
+        }
+    }
+    decl.imports.push(Import { name, merge })
+}
+
+priv fn parse_environment(mut r: Reader, mut ast: Ast, mut decl: Decl) {
+    let root = r.tree.root
+    if r.tree.nodes[root].kind != .Map {
+        node_report(mut r, root, "", "environment must be an object", 1)
+        return
+    }
+    let children = r.tree.nodes[root].items.clone()
+    let seen = Set.new<str>()
+    let fields = ["description", "imports", "values"]
+    let known = Vec.new<str>()
+    for name in fields { known.push(name.clone()) }
+    for i in 0..children.len() / 2 {
+        let key_node = children[i * 2]
+        let value = children[i * 2 + 1]
+        let key = key_text(mut r, key_node, r.tree.nodes[key_node].value)
+        let at = join_key("", key)
+        if !seen.insert(key.clone()) {
+            node_report(mut r, key_node, at, "duplicate key ${std.json.encode(key)}", 2)
+        }
+        if same_field(key, "description") {
+            let parsed = parse_expr(mut r, mut ast, value, at, 0)
+            if ast.nodes[parsed].kind != .Str { report_at(mut r, ast, parsed, "description must be a string") }
+        } else if same_field(key, "imports") {
+            if r.tree.nodes[value].kind != .Seq {
+                node_report(mut r, value, at, "imports must be a list", 1)
+                continue
+            }
+            let entries = r.tree.nodes[value].items.clone()
+            decl.imports.clear()
+            for j in 0..entries.len() { parse_import(mut r, mut ast, entries[j], "$at[$j]", mut decl) }
+        } else if same_field(key, "values") {
+            if r.tree.nodes[value].kind != .Map {
+                node_report(mut r, value, at, "values must be an object", 1)
+                continue
+            }
+            let entries = r.tree.nodes[value].items.clone()
+            decl.keys.clear()
+            decl.values.clear()
+            for j in 0..entries.len() / 2 {
+                let entry = r.tree.nodes[entries[j * 2]].value.clone()
+                let entry_path = join_key(at, entry)
+                let _ = key_text(mut r, entries[j * 2], entry_path)
+                if entry.starts_with("fn::") {
+                    node_report(mut r, entries[j * 2], entry_path,
+                        "builtin function call ${std.json.encode(entry)} not allowed at the top level", 1)
+                }
+                decl.keys.push(raw_string(r, mut ast, entries[j * 2], entry_path, entry))
+                decl.values.push(parse_expr(mut r, mut ast, entries[j * 2 + 1], entry_path, 0))
+            }
+        } else {
+            unknown_field(mut r, key_node, at, key, "environment", known)
+        }
+    }
+}
+
+/// Reads a definition into `ast`, adding its diagnostics. Nothing is returned
+/// when the text cannot be decoded at all.
+pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Option<Decl> {
+    let decl = Decl { imports: Vec.new<Import>(), keys: Vec.new<u64>(), values: Vec.new<u64>() }
+    let parsed = try { parse_yaml(source)? }
+    let tree = match parsed {
+        .Ok(tree) => tree.clone(),
+        .Err(e) => {
+            diags.push(Diag { summary: yaml_error(source, e.at) })
+            return .None
+        },
+    }
+    // An empty file is an empty object; one with only comments is nothing.
+    if tree.empty { return if source.is_empty() { .Some(move decl) } else { .None } }
+    ast.files.push(name.clone())
+    let r = Reader {
+        source: source.clone(), lines: lines_of(source), tree: move tree,
+        file: ast.files.len() - 1, failed: false, diags: Vec.new<Diag>(),
+    }
+    parse_environment(mut r, mut ast, mut decl)
+    let failed = r.failed
+    for d in move r.diags { diags.push(move d) }
+    if failed { .None } else { .Some(move decl) }
+}

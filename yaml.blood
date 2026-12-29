@@ -1,10 +1,51 @@
 namespace esc
 
+// A YAML parser that keeps what upstream reads from go-yaml: each node's kind,
+// scalar text and style, and where it starts.
+
 struct Line {
     indent: u64,
     offset: u64,
     text: str,
     newline: bool,
+}
+
+@derive(Copy, Eq)
+pub enum YamlKind { Null, Bool, Number, Str, Seq, Map }
+
+@derive(Copy, Eq)
+pub enum YamlStyle { Plain, Quoted, Literal, Folded, Flow }
+
+pub struct YamlNode {
+    kind: YamlKind,
+    style: YamlStyle,
+    // The scalar as go-yaml reports it: decoded for quoted and block scalars,
+    // the source text for plain ones.
+    value: str,
+    // Byte offset where the node starts.
+    at: u64,
+    // Elements of a sequence; alternating keys and values of a mapping.
+    items: Vec<u64>,
+}
+
+pub struct YamlTree {
+    nodes: Vec<YamlNode>,
+    root: u64,
+    // No document at all: the source holds only blank lines and comments.
+    empty: bool,
+}
+
+priv fn scalar_node(mut tree: YamlTree, kind: YamlKind, style: YamlStyle, move value: str, at: u64) -> u64 {
+    tree.nodes.push(YamlNode { kind, style, value: move value, at, items: Vec.new<u64>() })
+    tree.nodes.len() - 1
+}
+
+priv fn collection(mut tree: YamlTree, kind: YamlKind, style: YamlStyle, at: u64) -> u64 {
+    scalar_node(mut tree, kind, style, "", at)
+}
+
+priv fn append(mut tree: YamlTree, parent: u64, child: u64) {
+    tree.nodes[parent].items.push(child)
 }
 
 priv fn yaml_space(c: u8) -> bool { c == 32 || c == 9 }
@@ -128,23 +169,6 @@ priv fn quoted(text: str, mut at: u64, offset: u64) -> str fails { std.Malformed
     fail std.Malformed { at: offset + at }
 }
 
-priv fn scalar(mut out: std.json.Writer, value: str, at: u64) fails { std.Malformed } {
-    if value.starts_with("*") || value.starts_with("&") || value.starts_with("!") {
-        fail std.Malformed { at }
-    }
-    match value {
-        "" | "~" | "null" | "Null" | "NULL" => out.null(),
-        "true" | "True" | "TRUE" => out.bool(true),
-        "false" | "False" | "FALSE" => out.bool(false),
-        _ => {
-            let first = value.byte(0)
-            if (first >= 48 && first <= 57) || first == 45 {
-                try { out.raw(value)? } catch { std.json.Bad { .. } => out.str(value) }
-            } else { out.str(value) }
-        },
-    }
-}
-
 priv fn flow_space(text: str, mut at: u64) {
     while at < text.len() {
         let c = text.byte(at)
@@ -169,34 +193,192 @@ priv fn plain_end(text: str, start: u64, flow: bool, key: bool) -> u64 {
     at
 }
 
-priv fn flow_value(mut out: std.json.Writer, text: str, mut at: u64, depth: u64) fails { std.Malformed } {
+priv fn digit_value(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { (c - 48).to_u64() }
+    else if c >= 97 && c <= 122 { (c - 87).to_u64() }
+    else if c >= 65 && c <= 90 { (c - 55).to_u64() }
+    else { 99 }
+}
+
+priv fn parse_radix(text: str, start: u64, base: u64) -> Option<u64> {
+    if start == text.len() { return .None }
+    let out = 0u64
+    for i in start..text.len() {
+        let d = digit_value(text.byte(i))
+        if d >= base || out > (std.u64.MAX - d) / base { return .None }
+        out = out * base + d
+    }
+    .Some(out)
+}
+
+priv fn digits_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && text.byte(at) >= 48 && text.byte(at) <= 57 { at = at + 1 }
+    at
+}
+
+// go-yaml's float syntax: [-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?
+priv fn float_syntax(text: str, start: u64) -> bool {
+    let at = digits_end(text, start)
+    let whole = at > start
+    if at < text.len() && text.byte(at) == 46 {
+        let end = digits_end(text, at + 1)
+        if !whole && end == at + 1 { return false }
+        at = end
+    } else if !whole {
+        return false
+    }
+    if at < text.len() && (text.byte(at) == 101 || text.byte(at) == 69) {
+        at = at + 1
+        if at < text.len() && (text.byte(at) == 43 || text.byte(at) == 45) { at = at + 1 }
+        let end = digits_end(text, at)
+        if end == at { return false }
+        at = end
+    }
+    at == text.len()
+}
+
+// Go's strconv.FormatFloat(v, 'g', -1, 64), from the shortest digits.
+priv fn go_float(value: f64) -> str {
+    let shortest = "$value"
+    let negative = shortest.starts_with("-")
+    let start = if negative { 1u64 } else { 0u64 }
+    let exponent = shortest.find_from("e", start) ?? shortest.len()
+    let power = 0i64
+    if exponent < shortest.len() {
+        let at = exponent + 1
+        let minus = shortest.byte(at) == 45
+        if minus || shortest.byte(at) == 43 { at = at + 1 }
+        for i in at..shortest.len() { power = power * 10 + (shortest.byte(i) - 48).to_i64() }
+        if minus { power = -power }
+    }
+    let digits = ""
+    let point = -1i64
+    for i in start..exponent {
+        let c = shortest.byte(i)
+        if c == 46 { point = digits.len().to_i64() } else { digits.push_byte(c) }
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    point = point + power
+    let first = 0u64
+    while first < digits.len() && digits.byte(first) == 48 { first = first + 1; point = point - 1 }
+    let last = digits.len()
+    while last > first && digits.byte(last - 1) == 48 { last = last - 1 }
+    if first == last { return if negative { "-0" } else { "0" } }
+    let significant = digits[first..last].clone()
+    let count = significant.len().to_i64()
+    let scale = point - 1
+    let out = if negative { "-" } else { "" }
+    if scale < -4 || scale >= 21 || (scale >= 6 && scale >= count) || scale >= 6 {
+        out.push(significant[0..1])
+        if count > 1 {
+            out.push(".")
+            out.push(significant[1..significant.len()])
+        }
+        out.push(if scale < 0 { "e-" } else { "e+" })
+        let magnitude = if scale < 0 { -scale } else { scale }
+        if magnitude < 10 { out.push("0") }
+        std.text.push_i64(mut out, magnitude)
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..(-point).to_u64() { out.push("0") }
+        out.push(significant)
+    } else if point >= count {
+        out.push(significant)
+        for _ in 0..(point - count).to_u64() { out.push("0") }
+    } else {
+        out.push(significant[0..point.to_u64()])
+        out.push(".")
+        out.push(significant[point.to_u64()..significant.len()])
+    }
+    out
+}
+
+/// The JSON spelling of a plain scalar go-yaml resolves to a number, as
+/// upstream's `syntax.AsNumber` formats it.
+pub fn resolve_number(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let lead = text.byte(0)
+    if !((lead >= 48 && lead <= 57) || lead == 43 || lead == 45 || lead == 46) { return .None }
+    let plain = text.replace("_", "")
+    let negative = plain.starts_with("-")
+    let start = if negative || plain.starts_with("+") { 1u64 } else { 0u64 }
+    if start == plain.len() { return .None }
+    let base = 10u64
+    let digits = start
+    if plain.len() > start + 1 && plain.byte(start) == 48 {
+        let mark = plain.byte(start + 1)
+        if mark == 120 || mark == 88 { base = 16; digits = start + 2 }
+        else if mark == 111 || mark == 79 { base = 8; digits = start + 2 }
+        else if mark == 98 || mark == 66 { base = 2; digits = start + 2 }
+        else if mark >= 48 && mark <= 57 { base = 8; digits = start + 1 }
+    }
+    if parse_radix(plain, digits, base) is .Some(magnitude) {
+        if !negative || magnitude <= 9223372036854775808u64 {
+            let sign = if negative && magnitude != 0 { "-" } else { "" }
+            return .Some("$sign$magnitude")
+        }
+    }
+    if !float_syntax(plain, start) { return .None }
+    let value = std.num.parse_f64(plain) ?? { return .None }
+    .Some(go_float(value))
+}
+
+priv fn plain_scalar(mut tree: YamlTree, move value: str, at: u64) -> u64 fails { std.Malformed } {
+    if value.starts_with("*") || value.starts_with("&") || value.starts_with("!") {
+        fail std.Malformed { at }
+    }
+    let kind = match value {
+        "" | "~" | "null" | "Null" | "NULL" => YamlKind.Null,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => YamlKind.Bool,
+        _ => if resolve_number(value).is_some() { YamlKind.Number } else { YamlKind.Str },
+    }
+    scalar_node(mut tree, kind, .Plain, move value, at)
+}
+
+priv fn flow_value(mut tree: YamlTree, text: str, mut at: u64, depth: u64) -> u64 fails { std.Malformed } {
     if at == text.len() || depth == 128 { fail std.Malformed { at } }
     let c = text.byte(at)
+    let begin = at
     if c == 34 || c == 39 {
-        out.str(quoted(text, mut at, 0)?)
-    } else if c == 91 || c == 123 {
+        let value = quoted(text, mut at, 0)?
+        return scalar_node(mut tree, .Str, .Quoted, move value, begin)
+    }
+    if c == 91 || c == 123 {
         let array = c == 91
         let close = if array { 93u8 } else { 125u8 }
-        if array { out.begin_array() } else { out.begin_object() }
+        let node = collection(mut tree, if array { YamlKind.Seq } else { YamlKind.Map }, .Flow, begin)
         at = at + 1
         flow_space(text, mut at)
         while at < text.len() && text.byte(at) != close {
             if !array {
                 let start = at
                 if text.byte(at) == 34 || text.byte(at) == 39 {
-                    out.key(quoted(text, mut at, 0)?)
+                    let key = quoted(text, mut at, 0)?
+                    let id = scalar_node(mut tree, .Str, .Quoted, move key, start)
+                    append(mut tree, node, id)
                 } else {
                     at = plain_end(text, start, true, true)
                     if at == start { fail std.Malformed { at } }
-                    out.key(text[start..at].trim())
+                    let id = plain_scalar(mut tree, text[start..at].trim().clone(), start)?
+                    append(mut tree, node, id)
                 }
                 flow_space(text, mut at)
                 if at == text.len() || text.byte(at) != 58 { fail std.Malformed { at } }
                 at = at + 1
+                let after = at
                 flow_space(text, mut at)
+                if at < text.len() && (text.byte(at) == close || text.byte(at) == 44) {
+                    let id = scalar_node(mut tree, .Null, .Plain, "", after)
+                    append(mut tree, node, id)
+                } else {
+                    let id = flow_value(mut tree, text, mut at, depth + 1)?
+                    append(mut tree, node, id)
+                }
+            } else {
+                let id = flow_value(mut tree, text, mut at, depth + 1)?
+                append(mut tree, node, id)
             }
-            if !array && at < text.len() && (text.byte(at) == close || text.byte(at) == 44) { out.null() }
-            else { flow_value(mut out, text, mut at, depth + 1)? }
             flow_space(text, mut at)
             if at == text.len() || text.byte(at) == close { break }
             if text.byte(at) != 44 { fail std.Malformed { at } }
@@ -205,20 +387,18 @@ priv fn flow_value(mut out: std.json.Writer, text: str, mut at: u64, depth: u64)
         }
         if at == text.len() { fail std.Malformed { at } }
         at = at + 1
-        if array { out.end_array() } else { out.end_object() }
-    } else {
-        let start = at
-        at = plain_end(text, start, true, false)
-        if at == start { fail std.Malformed { at } }
-        scalar(mut out, text[start..at].trim(), start)?
+        return node
     }
+    at = plain_end(text, begin, true, false)
+    if at == begin { fail std.Malformed { at } }
+    plain_scalar(mut tree, text[begin..at].trim().clone(), begin)?
 }
 
 priv fn sequence(text: str) -> bool {
     !text.is_empty() && text.byte(0) == 45 && (text.len() == 1 || yaml_space(text.byte(1)))
 }
 
-priv fn block_scalar(mut out: std.json.Writer, lines: Vec<Line>, mut at: u64, header: str, offset: u64, parent: u64) fails { std.Malformed } {
+priv fn block_scalar(mut tree: YamlTree, lines: Vec<Line>, mut at: u64, header: str, offset: u64, parent: u64) -> u64 fails { std.Malformed } {
     let folded = header.byte(0) == 62
     let chomp = 0u8
     let indicator = 0u64
@@ -263,55 +443,88 @@ priv fn block_scalar(mut out: std.json.Writer, lines: Vec<Line>, mut at: u64, he
     }
     if chomp == 43 { for _ in 0..pending { value.push("\n") } }
     else if chomp != 45 && previous && pending > 0 { value.push("\n") }
-    out.str(value)
+    scalar_node(mut tree, .Str, if folded { YamlStyle.Folded } else { YamlStyle.Literal }, move value, offset)
 }
 
-priv fn inline_value(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, rest: str, offset: u64, indent: u64, depth: u64) fails { std.Malformed } {
+// The following more deeply indented lines of a plain scalar, folded into it.
+priv fn plain_continuation(lines: Vec<Line>, mut at: u64, mut value: str, indent: u64) fails { std.Malformed } {
+    let next = at
+    let blank = 0u64
+    while next < lines.len() {
+        let line = lines[next]
+        let start = line.indent
+        skip_space(line.text, mut start)
+        if start == line.text.len() {
+            blank = blank + 1
+            next = next + 1
+            continue
+        }
+        if line.indent <= indent || line.text.byte(start) == 35 { return }
+        let rest = line.text[start..line.text.len()]
+        if mapping_colon(rest) < rest.len() { fail std.Malformed { at: line.offset + start } }
+        let end = plain_end(rest, 0, false, false)
+        if blank == 0 { value.push(" ") }
+        else { for _ in 0..blank { value.push("\n") } }
+        value.push(rest[0..end].trim())
+        blank = 0
+        next = next + 1
+        at = next
+        if end < rest.len() { return }
+    }
+}
+
+priv fn inline_value(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, rest: str, offset: u64, indent: u64, depth: u64) -> u64 fails { std.Malformed } {
     let first = rest.byte(0)
     if first == 124 || first == 62 {
-        block_scalar(mut out, lines, mut at, rest, offset, indent)?
+        block_scalar(mut tree, lines, mut at, rest, offset, indent)?
     } else if first == 91 || first == 123 || first == 34 || first == 39 {
         let end = offset
-        flow_value(mut out, source, mut end, depth)?
+        let node = flow_value(mut tree, source, mut end, depth)?
         while at < lines.len() && lines[at].offset < end { at = at + 1 }
         let last = lines[at - 1]
         let limit = last.offset + last.text.len()
         let tail = end
         while tail < limit && yaml_space(source.byte(tail)) { tail = tail + 1 }
         if tail < limit && (tail == end || source.byte(tail) != 35) { fail std.Malformed { at: tail } }
+        node
     } else {
         let end = plain_end(rest, 0, false, false)
-        scalar(mut out, rest[0..end].trim(), offset)?
+        let value = rest[0..end].trim().clone()
+        if end == rest.len() { plain_continuation(lines, mut at, mut value, indent)? }
+        plain_scalar(mut tree, move value, offset)?
     }
 }
 
-priv fn block_item(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, start: u64, line: Line, array: bool, indent: u64, depth: u64) fails { std.Malformed } {
+priv fn block_item(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, start: u64, line: Line, array: bool, indent: u64, depth: u64) -> u64 fails { std.Malformed } {
     let pos = start
     skip_space(line.text, mut pos)
     let rest = line.text[pos..line.text.len()]
     if rest.is_empty() || rest.starts_with("#") {
         skip_lines(lines, mut at)
         if at < lines.len() && (lines[at].indent > indent || (!array && lines[at].indent == indent && sequence(lines[at].text[indent..lines[at].text.len()]))) {
-            block(mut out, source, lines, mut at, depth + 1)?
-        } else { out.null() }
+            block(mut tree, source, lines, mut at, depth + 1)?
+        } else {
+            // go-yaml marks an omitted value just after the `:` or `-`.
+            scalar_node(mut tree, .Null, .Plain, "", line.offset + start)
+        }
     } else if array && mapping_colon(rest) < rest.len() {
         if depth == 127 { fail std.Malformed { at: line.offset + pos } }
-        out.begin_object()
-        mapping_item(mut out, source, lines, mut at, line, pos, depth + 1)?
+        let node = collection(mut tree, .Map, .Plain, line.offset + pos)
+        mapping_item(mut tree, node, source, lines, mut at, line, pos, depth + 1)?
         skip_lines(lines, mut at)
         while at < lines.len() && lines[at].indent == pos {
             let next = lines[at]
             at = at + 1
-            mapping_item(mut out, source, lines, mut at, next, pos, depth + 1)?
+            mapping_item(mut tree, node, source, lines, mut at, next, pos, depth + 1)?
             skip_lines(lines, mut at)
         }
-        out.end_object()
+        node
     } else {
-        inline_value(mut out, source, lines, mut at, rest, line.offset + pos, indent, depth)?
+        inline_value(mut tree, source, lines, mut at, rest, line.offset + pos, indent, depth)?
     }
 }
 
-priv fn mapping_item(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, line: Line, indent: u64, depth: u64) fails { std.Malformed } {
+priv fn mapping_item(mut tree: YamlTree, node: u64, source: str, lines: Vec<Line>, mut at: u64, line: Line, indent: u64, depth: u64) fails { std.Malformed } {
     let text = line.text[indent..line.text.len()]
     let colon = mapping_colon(text)
     if colon == 0 || colon == text.len() { fail std.Malformed { at: line.offset + indent } }
@@ -320,12 +533,17 @@ priv fn mapping_item(mut out: std.json.Writer, source: str, lines: Vec<Line>, mu
         let end = 0u64
         let key = quoted(raw_key, mut end, line.offset + indent)?
         if end != raw_key.len() { fail std.Malformed { at: line.offset + indent + end } }
-        out.key(key)
-    } else { out.key(raw_key) }
-    block_item(mut out, source, lines, mut at, indent + colon + 1, line, false, indent, depth)?
+        let id = scalar_node(mut tree, .Str, .Quoted, move key, line.offset + indent)
+        append(mut tree, node, id)
+    } else {
+        let id = plain_scalar(mut tree, raw_key.clone(), line.offset + indent)?
+        append(mut tree, node, id)
+    }
+    let value = block_item(mut tree, source, lines, mut at, indent + colon + 1, line, false, indent, depth)?
+    append(mut tree, node, value)
 }
 
-priv fn block(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u64, depth: u64) fails { std.Malformed } {
+priv fn block(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, depth: u64) -> u64 fails { std.Malformed } {
     let first = lines[at]
     let indent = first.indent
     let text = first.text[indent..first.text.len()]
@@ -335,23 +553,26 @@ priv fn block(mut out: std.json.Writer, source: str, lines: Vec<Line>, mut at: u
     let array = sequence(text)
     if !array && mapping_colon(text) == text.len() {
         at = at + 1
-        inline_value(mut out, source, lines, mut at, text, first.offset + indent, indent, depth)?
-        return
+        return inline_value(mut tree, source, lines, mut at, text, first.offset + indent, indent, depth)?
     }
-    if array { out.begin_array() } else { out.begin_object() }
+    let node = collection(mut tree, if array { YamlKind.Seq } else { YamlKind.Map }, .Plain, first.offset + indent)
     while at < lines.len() && lines[at].indent == indent {
         let line = lines[at]
         let item = line.text[indent..line.text.len()]
         if array && !sequence(item) { break }
         at = at + 1
-        if array { block_item(mut out, source, lines, mut at, indent + 1, line, true, indent, depth)? }
-        else { mapping_item(mut out, source, lines, mut at, line, indent, depth)? }
+        if array {
+            let child = block_item(mut tree, source, lines, mut at, indent + 1, line, true, indent, depth)?
+            append(mut tree, node, child)
+        } else {
+            mapping_item(mut tree, node, source, lines, mut at, line, indent, depth)?
+        }
         skip_lines(lines, mut at)
     }
-    if array { out.end_array() } else { out.end_object() }
+    node
 }
 
-pub fn yaml_json(source: str) -> str fails { std.Malformed } {
+pub fn parse_yaml(source: str) -> YamlTree fails { std.Malformed } {
     let lines = Vec.new<Line>()
     let offset = 0u64
     while offset < source.len() {
@@ -370,11 +591,48 @@ pub fn yaml_json(source: str) -> str fails { std.Malformed } {
         at = at + 1
         skip_lines(lines, mut at)
     }
-    if at == lines.len() { return "{}" }
-    let out = std.json.Writer.new()
-    block(mut out, source, lines, mut at, 0)?
+    let tree = YamlTree { nodes: Vec.new<YamlNode>(), root: 0, empty: false }
+    if at == lines.len() {
+        tree.root = collection(mut tree, .Map, .Flow, 0)
+        tree.empty = true
+        return tree
+    }
+    tree.root = block(mut tree, source, lines, mut at, 0)?
     skip_lines(lines, mut at)
     if at != lines.len() { fail std.Malformed { at: lines[at].offset + lines[at].indent } }
+    tree
+}
+
+priv fn write_node(mut out: std.json.Writer, tree: YamlTree, id: u64) {
+    let node = tree.nodes[id]
+    match node.kind {
+        .Null => out.null(),
+        .Bool => out.bool(node.value.starts_with("t") || node.value.starts_with("T")),
+        .Number => {
+            let text = resolve_number(node.value) ?? node.value.clone()
+            try { out.raw(text)? } catch { std.json.Bad { .. } => out.str(node.value) }
+        },
+        .Str => out.str(node.value),
+        .Seq => {
+            out.begin_array()
+            for child in node.items { write_node(mut out, tree, child) }
+            out.end_array()
+        },
+        .Map => {
+            out.begin_object()
+            for i in 0..node.items.len() / 2 {
+                out.key(tree.nodes[node.items[i * 2]].value)
+                write_node(mut out, tree, node.items[i * 2 + 1])
+            }
+            out.end_object()
+        },
+    }
+}
+
+pub fn yaml_json(source: str) -> str fails { std.Malformed } {
+    let tree = parse_yaml(source)?
+    let out = std.json.Writer.new()
+    write_node(mut out, tree, tree.root)
     std.json.Writer.finish(move out)
 }
 

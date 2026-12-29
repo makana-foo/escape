@@ -1,0 +1,368 @@
+namespace esc
+
+// Typechecking of builtin operands, after eval/eval_validate.go. Errors are
+// attached to the expression that defines the failing value.
+
+// Where a failure is blamed: an expression, and a path within its value.
+struct Loc {
+    expr: u64,
+    path: str = "",
+    prefix: bool = false,
+}
+
+priv fn complain(g: Graph, mut diags: Vec<Diag>, loc: Loc, message: str) -> bool {
+    let summary = if loc.prefix { "${loc.path}: $message" } else { message.clone() }
+    let span = expr_span(g, loc.expr)
+    let path = ""
+    if g.exprs[loc.expr].node is .Some(node) { path = g.ast.nodes[node].path.clone() }
+    diags.push(Diag { summary: move summary, span, path: move path })
+    false
+}
+
+priv fn complain_all(g: Graph, mut diags: Vec<Diag>, loc: Loc, messages: Vec<str>) -> bool {
+    for message in messages { let _ = complain(g, mut diags, loc, message) }
+    messages.is_empty()
+}
+
+priv fn loc_index(g: Graph, loc: Loc, index: u64) -> Loc {
+    let expr = g.exprs[loc.expr]
+    if expr.kind == .Node && expr.node is .Some(node) && g.ast.nodes[node].kind == .Array && index < expr.items.len() {
+        return Loc { expr: expr.items[index], path: "[$index]" }
+    }
+    Loc { expr: loc.expr, path: "${loc.path}[$index]", prefix: true }
+}
+
+priv fn loc_property(g: Graph, loc: Loc, key: str) -> Loc {
+    let expr = g.exprs[loc.expr]
+    if expr.kind == .Node && expr.node is .Some(node) && g.ast.nodes[node].kind == .Object {
+        for i in 0..expr.keys.len() {
+            if expr.keys[i] == key { return Loc { expr: expr.items[i], path: join_key("", key) } }
+        }
+    }
+    Loc { expr: loc.expr, path: join_key(loc.path, key), prefix: true }
+}
+
+// The definition a `$$ref` names, within the schema that was compiled.
+priv fn referenced(schema: std.json.Value, root: std.json.Value) -> Option<std.json.Value> {
+    if schema.get_view("$$ref") is .Some(.Str(reference)) { return schema_ref(root, reference) }
+    .None
+}
+
+priv fn branches_of(schema: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if schema.get_view(key) is .Some(.List(items)) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn items_of(schema: std.json.Value) -> std.json.Value {
+    schema.get("items") ?? s_always()
+}
+
+priv fn additional_of(schema: std.json.Value) -> std.json.Value {
+    schema.get("additionalProperties") ?? s_always()
+}
+
+priv fn property_of(schema: std.json.Value, name: str) -> Option<std.json.Value> {
+    let properties = schema.get_view("properties") ?? { return .None }
+    .Some(properties.get(name) ?? { return .None })
+}
+
+priv fn required_of(schema: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if schema.get_view("required") is .Some(.List(names)) {
+        for i in 0..names.len() {
+            if names[i] is .Str(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn dependencies_of(schema: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let out = Vec.new<(str, Vec<str>)>()
+    if schema.get_view("dependentRequired") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let names = Vec.new<str>()
+            if values[i] is .List(items) {
+                for j in 0..items.len() {
+                    if items[j] is .Str(name) { names.push(name.clone()) }
+                }
+            }
+            out.push((keys[i].clone(), move names))
+        }
+    }
+    out
+}
+
+struct Check {
+    accept_root: std.json.Value,
+    value_root: std.json.Value,
+}
+
+// Whether a value of schema `x` can be given where `accept` is wanted.
+priv fn check_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.json.Value, accept: std.json.Value, loc: Loc, depth: u64) -> bool {
+    if is_always(accept) { return true }
+    if is_never(accept) { return false }
+    if is_always(x) { return true }
+    if is_never(x) { return false }
+    if depth >= 64 { return true }
+    let ref_ok = true
+    if referenced(accept, check.accept_root) is .Some(target) {
+        ref_ok = check_schema(g, mut diags, check, x, target, loc, depth + 1)
+    }
+    let x_ref_ok = true
+    if referenced(x, check.value_root) is .Some(target) {
+        x_ref_ok = check_schema(g, mut diags, check, target, accept, loc, depth + 1)
+    }
+    // Some branch of the value's own alternatives has to fit.
+    let x_any_ok = input_branches(g, mut diags, check, branches_of(x, "anyOf"), accept, loc, depth)
+    let x_one_ok = input_branches(g, mut diags, check, branches_of(x, "oneOf"), accept, loc, depth)
+    let kind = schema_kind(x)
+    let type_ok = kind.is_empty() || check_type(g, mut diags, kind, accept, loc)
+    let any_ok = accept_branches(g, mut diags, check, x, branches_of(accept, "anyOf"), loc, depth)
+    let one_ok = accept_branches(g, mut diags, check, x, branches_of(accept, "oneOf"), loc, depth)
+    let complex_ok = true
+    if kind == "array" { complex_ok = check_array_schema(g, mut diags, check, x, accept, loc, depth) }
+    else if kind == "object" { complex_ok = check_object_schema(g, mut diags, check, x, accept, loc, depth) }
+    ref_ok && x_ref_ok && x_any_ok && x_one_ok && type_ok && any_ok && one_ok && complex_ok
+}
+
+priv fn input_branches(g: Graph, mut diags: Vec<Diag>, check: Check, branches: Vec<std.json.Value>, accept: std.json.Value, loc: Loc, depth: u64) -> bool {
+    if branches.is_empty() { return true }
+    let matched = false
+    let all = Vec.new<Diag>()
+    for branch in branches {
+        if check_schema(g, mut all, check, branch, accept, loc, depth + 1) { matched = true }
+    }
+    if matched { return true }
+    for d in move all { diags.push(move d) }
+    complain(g, mut diags, loc, "at least one subschema must match")
+}
+
+priv fn accept_branches(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.json.Value, branches: Vec<std.json.Value>, loc: Loc, depth: u64) -> bool {
+    if branches.is_empty() { return true }
+    let matched = false
+    let all = Vec.new<Diag>()
+    for branch in branches {
+        if check_schema(g, mut all, check, x, branch, loc, depth + 1) { matched = true }
+    }
+    if matched { return true }
+    for d in move all { diags.push(move d) }
+    complain(g, mut diags, loc, "at least one subschema must match")
+}
+
+priv fn check_array_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.json.Value, accept: std.json.Value, loc: Loc, depth: u64) -> bool {
+    let ok = true
+    let mine = branches_of(x, "prefixItems")
+    let theirs = branches_of(accept, "prefixItems")
+    let count = std.num.max(mine.len(), theirs.len())
+    for i in 0..count {
+        let from = if i < mine.len() { mine[i].clone() } else { items_of(x) }
+        let into = if i < theirs.len() { theirs[i].clone() } else { items_of(accept) }
+        if !check_schema(g, mut diags, check, from, into, loc_index(g, loc, i), depth + 1) { ok = false }
+    }
+    if x.get_view("items") is .Some(items) && !is_never(items.to_owned()) {
+        if !check_schema(g, mut diags, check, items.to_owned(), items_of(accept), loc, depth + 1) { ok = false }
+    }
+    ok
+}
+
+priv fn check_required(g: Graph, mut diags: Vec<Diag>, wanted: Vec<str>, present: Vec<str>, loc: Loc) -> bool {
+    let ok = true
+    for name in wanted {
+        if !present.contains(name) {
+            ok = complain(g, mut diags, loc_property(g, loc, name), "missing required property")
+        }
+    }
+    ok
+}
+
+priv fn check_object_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.json.Value, accept: std.json.Value, loc: Loc, depth: u64) -> bool {
+    let ok = true
+    if x.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let into = property_of(accept, keys[i]) ?? additional_of(accept)
+            if !check_schema(g, mut diags, check, values[i], into, loc_property(g, loc, keys[i]), depth + 1) { ok = false }
+        }
+    }
+    if x.get_view("additionalProperties") is .Some(extra) {
+        if !is_never(extra.to_owned()) {
+            if !check_schema(g, mut diags, check, extra.to_owned(), additional_of(accept), loc, depth + 1) { ok = false }
+        }
+        return ok
+    }
+    let present = required_of(x)
+    if !check_required(g, mut diags, required_of(accept), present, loc) { ok = false }
+    for (name, needed) in dependencies_of(accept) {
+        if present.contains(name) && !check_required(g, mut diags, needed, present, loc) { ok = false }
+    }
+    ok
+}
+
+priv fn check_type(g: Graph, mut diags: Vec<Diag>, actual: str, accept: std.json.Value, loc: Loc) -> bool {
+    let wanted = schema_kind(accept)
+    if wanted.is_empty() || actual == wanted { return true }
+    complain(g, mut diags, loc, "expected $wanted, got $actual")
+}
+
+// Whether a value's JSON equals a constant; numbers compare as written.
+priv fn equals_const(g: Graph, value: u64, expected: std.json.Value) -> bool {
+    match (g.values[value].data, expected) {
+        (.Null, .Null) => true,
+        (.Bool(a), .Bool(b)) => a == b,
+        (.Number(a), .Number(_)) => a == expected.encode(),
+        (.Str(a), .Str(b)) => a == b,
+        (.List(items), .List(wanted)) => {
+            if items.len() != wanted.len() { return false }
+            for i in 0..items.len() { if !equals_const(g, items[i], wanted[i]) { return false } }
+            true
+        },
+        (.Object { keys, ids }, .Object { keys: names, values }) => {
+            if keys.len() != names.len() { return false }
+            for i in 0..names.len() {
+                let found = own_member(g, value, names[i]) ?? { return false }
+                if !equals_const(g, found, values[i]) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn check_value(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: u64, accept: std.json.Value, depth: u64) -> bool {
+    // The blame for a value's own failure is its definition.
+    let loc = Loc { expr: g.values[value].def }
+    if is_always(accept) { return true }
+    if is_never(accept) { return false }
+    if depth >= 64 { return true }
+    if g.values[value].unknown {
+        let check = Check { accept_root: root.clone(), value_root: g.values[value].schema.clone() }
+        return check_schema(g, mut diags, check, g.values[value].schema, accept, loc, depth)
+    }
+    let ref_ok = true
+    if referenced(accept, root) is .Some(target) {
+        ref_ok = check_value(g, mut diags, root, value, target, depth + 1)
+    }
+
+    let any_ok = true
+    let any = branches_of(accept, "anyOf")
+    if !any.is_empty() {
+        let matched = false
+        let all = Vec.new<Diag>()
+        for branch in any {
+            if check_value(g, mut all, root, value, branch, depth + 1) { matched = true }
+        }
+        if !matched {
+            for d in move all { diags.push(move d) }
+            any_ok = complain(g, mut diags, loc, "at least one subschema must match")
+        }
+    }
+
+    let one_ok = true
+    let one = branches_of(accept, "oneOf")
+    if !one.is_empty() {
+        let matches = 0u64
+        let all = Vec.new<Diag>()
+        for branch in one {
+            if check_value(g, mut all, root, value, branch, depth + 1) {
+                matches = matches + 1
+                if matches > 1 {
+                    one_ok = complain(g, mut diags, loc, "exactly one subschema may match")
+                    break
+                }
+            }
+        }
+        if matches == 0 {
+            for d in move all { diags.push(move d) }
+            one_ok = complain(g, mut diags, loc, "exactly one subschema must match")
+        }
+    }
+
+    let const_ok = true
+    if accept.get_view("const") is .Some(expected) && !expected.is_null() && !equals_const(g, value, expected.to_owned()) {
+        const_ok = complain(g, mut diags, loc, "expected ${canonical_json(expected.to_owned())}")
+    }
+
+    let enum_ok = true
+    let choices = branches_of(accept, "enum")
+    if !choices.is_empty() {
+        let found = false
+        for choice in choices { if equals_const(g, value, choice) { found = true; break } }
+        if !found {
+            let message = if choices.len() == 1 { "expected ${canonical_json(choices[0])}" }
+                else { "expected one of ${canonical_json(accept.get("enum") ?? std.json.Value.Null)}" }
+            enum_ok = complain(g, mut diags, loc, message)
+        }
+    }
+
+    let type_ok = check_kind(g, mut diags, root, value, accept, depth)
+    ref_ok && any_ok && one_ok && const_ok && enum_ok && type_ok
+}
+
+priv fn check_kind(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: u64, accept: std.json.Value, depth: u64) -> bool {
+    let loc = Loc { expr: g.values[value].def }
+    match g.values[value].data {
+        .Null => check_type(g, mut diags, "null", accept, loc),
+        .Bool(_) => check_type(g, mut diags, "boolean", accept, loc),
+        .Number(text) => {
+            if !check_type(g, mut diags, "number", accept, loc) { return false }
+            let errors = Vec.new<str>()
+            let number = std.json.Value.parse(text) ?? std.json.Value.Null
+            schema_numeric(mut errors, number, accept, "")
+            complain_all(g, mut diags, loc, errors)
+        },
+        .Str(text) => {
+            if !check_type(g, mut diags, "string", accept, loc) { return false }
+            let errors = Vec.new<str>()
+            schema_string(mut errors, text, accept, "")
+            complain_all(g, mut diags, loc, errors)
+        },
+        .List(items) => {
+            if !check_type(g, mut diags, "array", accept, loc) { return false }
+            let errors = Vec.new<str>()
+            schema_size(mut errors, accept, "", items.len(), "array")
+            let ok = complain_all(g, mut diags, loc, errors)
+            let prefix = branches_of(accept, "prefixItems")
+            let rest = items_of(accept)
+            for i in 0..items.len() {
+                let rule = if i < prefix.len() { prefix[i].clone() } else { rest.clone() }
+                if !check_value(g, mut diags, root, items[i], rule, depth + 1) { ok = false }
+            }
+            ok
+        },
+        .Object { .. } => {
+            if !check_type(g, mut diags, "object", accept, loc) { return false }
+            let keys = merged_keys(g, value)
+            let errors = Vec.new<str>()
+            schema_size(mut errors, accept, "", keys.len(), "object")
+            let ok = complain_all(g, mut diags, loc, errors)
+            for key in keys {
+                let child = member(g, value, key) ?? continue
+                let rule = property_of(accept, key) ?? additional_of(accept)
+                if !check_value(g, mut diags, root, child, rule, depth + 1) { ok = false }
+            }
+            let missing = Vec.new<str>()
+            for name in required_of(accept) { if !keys.contains(name) { missing.push(name.clone()) } }
+            for (name, needed) in dependencies_of(accept) {
+                if !keys.contains(name) { continue }
+                for wanted in needed { if !keys.contains(wanted) { missing.push(wanted.clone()) } }
+            }
+            if !missing.is_empty() {
+                ok = complain(g, mut diags, loc, "missing required properties: ${std.text.join(missing, ", ")}")
+            }
+            ok
+        },
+    }
+}
+
+/// Whether `accept` admits the value, adding what does not fit to `diags`.
+pub fn validate(g: Graph, value: u64, accept: std.json.Value, mut diags: Vec<Diag>) -> bool {
+    check_value(g, mut diags, accept, value, accept, 0)
+}
+
+// `schema.JSONSchemaSchema`, what `fn::validate` accepts as a schema.
+pub fn json_schema_schema() -> std.json.Value {
+    let text = r#"{"$defs":{"schema":{"anyOf":[{"type":"boolean"},{"type":"object","properties":{"$defs":{"type":"object","additionalProperties":{"$ref":"\u0023/$defs/schema"}},"$ref":{"type":"string"},"anyOf":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"oneOf":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"prefixItems":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"items":{"$ref":"\u0023/$defs/schema"},"additionalProperties":{"$ref":"\u0023/$defs/schema"},"properties":{"type":"object","additionalProperties":{"$ref":"\u0023/$defs/schema"}},"type":{"type":"string","enum":["string","number","boolean","array","object","null"]},"const":{},"enum":{"type":"array"},"multipleOf":{"type":"number"},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"type":"number"},"minLength":{"type":"number"},"pattern":{"type":"string"},"maxItems":{"type":"number"},"minItems":{"type":"number"},"uniqueItems":{"type":"boolean"},"maxProperties":{"type":"number"},"minProperties":{"type":"number"},"required":{"type":"array","items":{"type":"string"}},"dependentRequired":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"title":{"type":"string"},"description":{"type":"string"},"default":{},"deprecated":{"type":"boolean"},"examples":{"type":"array"}}}]}},"$ref":"\u0023/$defs/schema"}"#
+    std.json.Value.parse(text) ?? s_always()
+}

@@ -1,0 +1,702 @@
+namespace esc
+
+// The serialized forms: `esc.Environment` as eval/expr.go and eval/value.go
+// export it, diagnostics and patches as the upstream tests marshal them, and a
+// compact projection of values for callers that need only those.
+
+priv fn write_pos(mut out: std.json.Writer, pos: Pos) {
+    out.begin_object()
+    out.field_u64("line", pos.line)
+    out.field_u64("column", pos.column)
+    out.field_u64("byte", pos.byte)
+    out.end_object()
+}
+
+// A range with no source names the environment it is exported from.
+priv fn write_range(mut out: std.json.Writer, g: Graph, span: Option<Span>, environment: str) {
+    let begin = Pos {}
+    let end = Pos {}
+    out.begin_object()
+    out.key("environment")
+    if span is .Some(at) {
+        out.str(g.ast.files[at.file])
+        begin = at.begin
+        end = at.end
+    } else {
+        out.str(environment)
+    }
+    out.key("begin")
+    write_pos(mut out, begin)
+    out.key("end")
+    write_pos(mut out, end)
+    out.end_object()
+}
+
+priv fn write_number(mut out: std.json.Writer, text: str) {
+    try { out.raw(text)? } catch { std.json.Bad { .. } => out.str(text) }
+}
+
+priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, depth: u64) {
+    export_marks(mut g, value, environment)
+    let at = (g.values[value].exported_as ?? environment.clone()).clone()
+    out.begin_object()
+    out.key("value")
+    let kind = 0u64
+    if g.values[value].data is .List(_) { kind = 1 }
+    if g.values[value].data is .Object { .. } { kind = 2 }
+    if depth >= 128 {
+        out.null()
+    } else if kind == 1 {
+        let count = 0u64
+        if g.values[value].data is .List(items) { count = items.len() }
+        out.begin_array()
+        for i in 0..count {
+            let child = 0u64
+            if g.values[value].data is .List(items) { child = items[i] }
+            write_value(mut out, mut g, child, at, depth + 1)
+        }
+        out.end_array()
+    } else if kind == 2 {
+        out.begin_object()
+        for key in merged_keys(g, value) {
+            if member(g, value, key) is .Some(child) {
+                out.key(key)
+                write_value(mut out, mut g, child, at, depth + 1)
+            }
+        }
+        out.end_object()
+    } else {
+        match g.values[value].data {
+            .Bool(truth) => out.bool(truth),
+            .Number(text) => write_number(mut out, text),
+            .Str(text) => out.str(text),
+            _ => out.null(),
+        }
+    }
+    if g.values[value].secret { out.field_bool("secret", true) }
+    if g.values[value].unknown { out.field_bool("unknown", true) }
+    out.key("trace")
+    out.begin_object()
+    out.key("def")
+    write_range(mut out, g, expr_span(g, g.values[value].def), at)
+    if g.values[value].base is .Some(below) && depth < 128 {
+        out.key("base")
+        write_value(mut out, mut g, below, "<import>", depth + 1)
+    }
+    out.end_object()
+    out.end_object()
+}
+
+priv fn write_schema(mut out: std.json.Writer, key: str, schema: std.json.Value) {
+    out.key(key)
+    out.value(schema)
+}
+
+priv fn write_access_parts(mut out: std.json.Writer, g: Graph, x: u64, node: u64, part: u64, environment: str) {
+    let count = g.ast.nodes[node].parts[part].access.len()
+    out.begin_array()
+    for i in 0..count {
+        out.begin_object()
+        match g.ast.nodes[node].parts[part].access[i] {
+            .Key(key) => out.field_str("key", key),
+            .Index(index) => out.field_i64("index", index),
+        }
+        out.key("range")
+        write_range(mut out, g, g.ast.nodes[node].parts[part].spans[i], environment)
+        // An accessor that never resolved keeps a zero range.
+        let found: Option<Span> = .None
+        let owner = ""
+        if part < g.exprs[x].access.len() && i < g.exprs[x].access[part].len() {
+            let value = g.exprs[x].access[part][i]
+            if value != std.u64.MAX {
+                found = expr_span(g, g.values[value].def)
+                owner = environment.clone()
+            }
+        }
+        out.key("value")
+        write_range(mut out, g, found, owner)
+        out.end_object()
+    }
+    out.end_array()
+}
+
+priv fn write_operand(mut out: std.json.Writer, g: Graph, key: str, x: u64, at: u64, environment: str, depth: u64) {
+    out.key(key)
+    write_expr(mut out, g, g.exprs[x].items[at], environment, depth + 1)
+}
+
+// An argument upstream synthesizes, with no schema of its own.
+priv fn open_argument(mut out: std.json.Writer, g: Graph, span: Option<Span>, environment: str) {
+    out.begin_object()
+    out.key("range")
+    write_range(mut out, g, span, environment)
+}
+
+priv fn arg_record(names: Vec<str>, schemas: Vec<std.json.Value>) -> std.json.Value {
+    s_record(names, schemas, .None)
+}
+
+priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
+    let kind = g.ast.nodes[node].kind
+    let name = g.ast.nodes[node].name ?? return
+    let args = g.ast.nodes[node].items[0]
+    let call = g.ast.nodes[name].text.clone()
+    out.key("builtin")
+    out.begin_object()
+    out.field_str("name", call)
+    out.key("nameRange")
+    write_range(mut out, g, g.ast.nodes[name].span, environment)
+    match kind {
+        .FromBase64 | .ToBase64 => {
+            write_schema(mut out, "argSchema", s_type("string"))
+            write_operand(mut out, g, "arg", x, 0, environment, depth)
+        },
+        .Concat => {
+            write_schema(mut out, "argSchema", s_array(s_array(s_always())))
+            write_operand(mut out, g, "arg", x, 0, environment, depth)
+        },
+        .Validate => {
+            let names = Vec.new<str>()
+            names.push("schema")
+            names.push("value")
+            let schemas = Vec.new<std.json.Value>()
+            schemas.push(json_schema_schema())
+            schemas.push(s_always())
+            write_schema(mut out, "argSchema", arg_record(names, schemas))
+            out.key("arg")
+            open_argument(mut out, g, g.ast.nodes[args].span, environment)
+            out.key("object")
+            out.begin_object()
+            write_operand(mut out, g, "schema", x, 0, environment, depth)
+            write_operand(mut out, g, "value", x, 1, environment, depth)
+            out.end_object()
+            out.end_object()
+        },
+        .Join | .Split => {
+            let prefix = Vec.new<std.json.Value>()
+            prefix.push(s_type("string"))
+            prefix.push(if kind == .Join { s_array(s_type("string")) } else { s_type("string") })
+            write_schema(mut out, "argSchema", s_tuple(move prefix))
+            out.key("arg")
+            open_argument(mut out, g, g.ast.nodes[args].span, environment)
+            out.key("list")
+            out.begin_array()
+            write_expr(mut out, g, g.exprs[x].items[0], environment, depth + 1)
+            write_expr(mut out, g, g.exprs[x].items[1], environment, depth + 1)
+            out.end_array()
+            out.end_object()
+        },
+        .Open | .Rotate => {
+            let rotating = kind == .Rotate
+            let long = call == "fn::open" || call == "fn::rotate"
+            let names = Vec.new<str>()
+            names.push("inputs")
+            let schemas = Vec.new<std.json.Value>()
+            schemas.push(g.exprs[x].input_schema.clone())
+            if long {
+                names.push("provider")
+                schemas.push(s_type("string"))
+            }
+            if rotating {
+                names.push("state")
+                schemas.push(g.exprs[x].state_schema.clone())
+            }
+            if long || rotating {
+                write_schema(mut out, "argSchema", arg_record(names, schemas))
+                out.key("arg")
+                open_argument(mut out, g, .None, "")
+                out.key("object")
+                out.begin_object()
+                write_operand(mut out, g, "inputs", x, 1, environment, depth)
+                if long { write_operand(mut out, g, "provider", x, 0, environment, depth) }
+                if rotating { write_operand(mut out, g, "state", x, 2, environment, depth) }
+                out.end_object()
+                out.end_object()
+            } else {
+                write_schema(mut out, "argSchema", g.exprs[x].input_schema)
+                write_operand(mut out, g, "arg", x, 1, environment, depth)
+            }
+        },
+        .Secret => {
+            write_schema(mut out, "argSchema", s_always())
+            if g.ast.nodes[node].ops[0].is_some() {
+                write_operand(mut out, g, "arg", x, 0, environment, depth)
+            } else {
+                out.key("arg")
+                open_argument(mut out, g, g.ast.nodes[args].span, environment)
+                out.key("object")
+                out.begin_object()
+                write_operand(mut out, g, "ciphertext", x, 0, environment, depth)
+                out.end_object()
+                out.end_object()
+            }
+        },
+        _ => {
+            write_schema(mut out, "argSchema", s_always())
+            write_operand(mut out, g, "arg", x, 0, environment, depth)
+        },
+    }
+    out.end_object()
+}
+
+priv fn write_expr_head(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+    out.key("range")
+    write_range(mut out, g, expr_span(g, x), environment)
+    write_schema(mut out, "schema", g.exprs[x].schema)
+    if g.exprs[x].base is .Some(below) && depth < 128 {
+        out.key("base")
+        write_expr(mut out, g, g.values[below].def, environment, depth + 1)
+    }
+}
+
+// Accesses of unknown values chain through their receivers' definitions.
+priv fn write_late_access(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+    let keys = Vec.new<str>()
+    let inner = x
+    loop {
+        keys.push(g.exprs[inner].path.clone())
+        let receiver = g.values[g.exprs[inner].receiver].def
+        if g.exprs[receiver].kind != .Access || keys.len() >= 128 { break }
+        inner = receiver
+    }
+    write_expr_head(mut out, g, inner, environment, depth)
+    out.key("access")
+    out.begin_object()
+    out.key("receiver")
+    write_range(mut out, g, expr_span(g, g.values[g.exprs[inner].receiver].def), environment)
+    out.key("accessors")
+    out.begin_array()
+    let i = keys.len()
+    while i > 0 {
+        i = i - 1
+        out.begin_object()
+        out.field_str("key", keys[i])
+        out.key("range")
+        write_range(mut out, g, .None, environment)
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+}
+
+priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+    out.begin_object()
+    if depth >= 128 {
+        out.key("range")
+        write_range(mut out, g, .None, environment)
+        out.end_object()
+        return
+    }
+    if g.exprs[x].kind == .Access {
+        write_late_access(mut out, g, x, environment, depth)
+        out.end_object()
+        return
+    }
+    write_expr_head(mut out, g, x, environment, depth)
+    let node = g.exprs[x].node ?? {
+        out.end_object()
+        return
+    }
+    if g.exprs[x].kind == .Literal {
+        match g.ast.nodes[node].kind {
+            .Bool => { out.field_bool("literal", g.ast.nodes[node].text == "true") },
+            .Number => {
+                out.key("literal")
+                write_number(mut out, g.ast.nodes[node].text)
+            },
+            .Str => { out.field_str("literal", g.ast.nodes[node].text) },
+            _ => (),
+        }
+        out.end_object()
+        return
+    }
+    match g.ast.nodes[node].kind {
+        .Interpolate => {
+            out.key("interpolate")
+            out.begin_array()
+            for part in 0..g.ast.nodes[node].parts.len() {
+                out.begin_object()
+                if !g.ast.nodes[node].parts[part].text.is_empty() {
+                    out.field_str("text", g.ast.nodes[node].parts[part].text)
+                }
+                if !g.ast.nodes[node].parts[part].access.is_empty() {
+                    out.key("value")
+                    write_access_parts(mut out, g, x, node, part, environment)
+                }
+                out.end_object()
+            }
+            out.end_array()
+        },
+        .Symbol => {
+            out.key("symbol")
+            write_access_parts(mut out, g, x, node, 0, environment)
+        },
+        .Array => {
+            if !g.exprs[x].items.is_empty() {
+                out.key("list")
+                out.begin_array()
+                for i in 0..g.exprs[x].items.len() {
+                    write_expr(mut out, g, g.exprs[x].items[i], environment, depth + 1)
+                }
+                out.end_array()
+            }
+        },
+        .Object => {
+            let spans = Map.new<str, Option<Span>>()
+            let names = Vec.new<str>()
+            for i in 0..g.ast.nodes[node].keys.len() {
+                let key = g.ast.nodes[node].keys[i] ?? continue
+                let name = g.ast.nodes[key].text.clone()
+                if !spans.contains(name) { names.push(name.clone()) }
+                spans.insert(name.clone(), g.ast.nodes[key].span)
+            }
+            if !names.is_empty() {
+                names.sort()
+                out.key("keyRanges")
+                out.begin_object()
+                for name in names {
+                    out.key(name)
+                    write_range(mut out, g, spans.lookup(name.clone()) ?? .None, environment)
+                }
+                out.end_object()
+            }
+            if !g.exprs[x].keys.is_empty() {
+                out.key("object")
+                write_members(mut out, g, x, environment, depth)
+            }
+        },
+        _ => write_builtin(mut out, g, x, node, environment, depth),
+    }
+    out.end_object()
+}
+
+priv fn write_members(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+    out.begin_object()
+    for i in 0..g.exprs[x].keys.len() {
+        out.key(g.exprs[x].keys[i])
+        write_expr(mut out, g, g.exprs[x].items[i], environment, depth + 1)
+    }
+    out.end_object()
+}
+
+priv fn write_properties(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str) {
+    out.begin_object()
+    for key in merged_keys(g, value) {
+        if member(g, value, key) is .Some(child) {
+            out.key(key)
+            write_value(mut out, mut g, child, environment, 1)
+        }
+    }
+    out.end_object()
+}
+
+priv fn root_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
+    let out = std.json.object()
+    for key in merged_keys(g, value) {
+        if member(g, value, key) is .Some(child) { out.push(key, plain_json(g, child, redact)) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn write_environment(mut out: std.json.Writer, mut run: Outcome, value: u64) {
+    let name = run.name.clone()
+    // Upstream exports the context first, then the properties.
+    export_marks(mut run.graph, run.context, name)
+    export_marks(mut run.graph, value, name)
+    out.begin_object()
+    if !run.graph.exprs[run.root].keys.is_empty() {
+        out.key("exprs")
+        write_members(mut out, run.graph, run.root, name, 0)
+    }
+    if !merged_keys(run.graph, value).is_empty() {
+        out.key("properties")
+        write_properties(mut out, mut run.graph, value, name)
+    }
+    let schema = run.graph.values[value].schema.clone()
+    if run.graph.values[value].base is .Some(below) {
+        schema = merged_schema(run.graph.values[below].schema, schema)
+    }
+    write_schema(mut out, "schema", schema)
+    out.key("executionContext")
+    out.begin_object()
+    out.key("properties")
+    write_properties(mut out, mut run.graph, run.context, name)
+    write_schema(mut out, "schema", run.graph.values[run.context].schema)
+    out.end_object()
+    out.end_object()
+}
+
+priv fn write_diag_pos(mut out: std.json.Writer, pos: Pos) {
+    out.begin_object()
+    out.field_u64("Line", pos.line)
+    out.field_u64("Column", pos.column)
+    out.field_u64("Byte", pos.byte)
+    out.end_object()
+}
+
+priv fn write_diags(mut out: std.json.Writer, key: str, ast: Ast, diags: Vec<Diag>) {
+    if diags.is_empty() { return }
+    out.key(key)
+    out.begin_array()
+    for d in diags {
+        out.begin_object()
+        out.field_u64("Severity", d.severity)
+        out.field_str("Summary", d.summary)
+        out.field_str("Detail", "")
+        out.key("Subject")
+        if d.span is .Some(span) {
+            out.begin_object()
+            out.field_str("Filename", ast.files[span.file])
+            out.key("Start")
+            write_diag_pos(mut out, span.begin)
+            out.key("End")
+            write_diag_pos(mut out, span.end)
+            out.end_object()
+        } else {
+            out.null()
+        }
+        out.field_null("Context")
+        out.field_null("Expression")
+        out.field_null("EvalContext")
+        out.field_null("Extra")
+        out.field_str("Path", d.path)
+        out.end_object()
+    }
+    out.end_array()
+}
+
+priv fn collect_traces(exported: std.json.Value, path: str, mut out: Vec<(str, std.json.Value)>) {
+    let trace = exported.get("trace") ?? return
+    out.push((path.clone(), move trace))
+    let inner = exported.get("value") ?? return
+    match inner {
+        .List(items) => {
+            for i in 0..items.len() { collect_traces(items[i], "$path[$i]", mut out) }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() { collect_traces(values[i], property_path(path, keys[i]), mut out) }
+        },
+        _ => (),
+    }
+}
+
+// `provider_value` with the trace of every node, for rotators, whose new state
+// keeps the traces of whatever it copies.
+pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
+    let writer = std.json.Writer.new()
+    write_value(mut writer, mut g, value, environment, 0)
+    let out = provider_value(g, value)
+    let text = std.json.Writer.finish(move writer)
+    if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 1024)? }) is .Ok(exported) {
+        collect_traces(exported, "", mut out.traces)
+    }
+    out
+}
+
+// A provider's value as an `esc.Value`.
+priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: ProviderValue, path: str, secret: bool) {
+    let marked = secret || (!path.is_empty() && state.secret_paths.contains(path))
+    out.begin_object()
+    out.key("value")
+    match json {
+        .List(items) => {
+            out.begin_array()
+            for i in 0..items.len() { write_state(mut out, items[i], state, "$path[$i]", secret) }
+            out.end_array()
+        },
+        .Object { keys, values } => {
+            out.begin_object()
+            for i in 0..keys.len() {
+                out.key(keys[i])
+                write_state(mut out, values[i], state, property_path(path, keys[i]), secret)
+            }
+            out.end_object()
+        },
+        _ => out.value(json),
+    }
+    if marked { out.field_bool("secret", true) }
+    if state.unknown_paths.contains(path) { out.field_bool("unknown", true) }
+    out.key("trace")
+    let traced = false
+    for (at, trace) in state.traces {
+        if at == path {
+            out.value(trace)
+            traced = true
+            break
+        }
+    }
+    if !traced {
+        out.begin_object()
+        out.key("def")
+        out.begin_object()
+        out.field_str("environment", "")
+        out.key("begin")
+        write_pos(mut out, Pos {})
+        out.key("end")
+        write_pos(mut out, Pos {})
+        out.end_object()
+        out.end_object()
+    }
+    out.end_object()
+}
+
+/// Checks, evaluates and, if asked, rotates an environment, writing what the
+/// upstream tests keep in `expected.json`.
+pub fn golden_json(source: str, name: str, environments: std.json.Value, context: std.json.Value, show_secrets: bool, rotate: bool, rotate_paths: Vec<str>) -> str needs { Providers } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let checked = evaluate_environment(source, name, environments, context, EvalMode { checking: true, show_secrets })
+    write_diags(mut out, "loadDiags", checked.graph.ast, checked.load_diags)
+    write_outcome(mut out, move checked, "checkDiags", "check", "checkJson", "")
+    let opened = evaluate_environment(source, name, environments, context, EvalMode {})
+    write_outcome(mut out, move opened, "evalDiags", "eval", "evalJsonRedacted", "evalJSONRevealed")
+    if rotate {
+        let mode = EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
+        let rotated = evaluate_environment(source, name, environments, context, mode)
+        if !rotated.patches.is_empty() {
+            out.key("rotatePatches")
+            out.begin_array()
+            for patch in rotated.patches {
+                out.begin_object()
+                out.field_str("DocPath", patch.path)
+                out.key("Replacement")
+                write_state(mut out, patch.state.value, patch.state, "", patch.state.secret)
+                out.end_object()
+            }
+            out.end_array()
+        }
+        write_outcome(mut out, move rotated, "rotateDiags", "rotate", "rotateJson", "")
+    }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn write_outcome(mut out: std.json.Writer, move run: Outcome, diags: str, key: str, redacted: str, revealed: str) {
+    write_diags(mut out, diags, run.graph.ast, run.diags)
+    if run.value is .Some(value) {
+        out.key(redacted)
+        out.value(root_json(run.graph, value, true))
+        if !revealed.is_empty() {
+            out.key(revealed)
+            out.value(root_json(run.graph, value, false))
+        }
+        out.key(key)
+        write_environment(mut out, mut run, value)
+    }
+}
+
+@derive(std.Json)
+pub struct EvaluationPatch {
+    path: str,
+    value: std.json.Value,
+}
+
+/// The values of an evaluation without their traces or types.
+@derive(std.Json)
+pub struct Evaluation {
+    values: std.json.Value,
+    secrets: Vec<str>,
+    unknowns: Vec<str>,
+    diagnostics: Vec<str>,
+    @std.Json(omit_empty) patches: Vec<EvaluationPatch>,
+}
+
+priv fn project(g: Graph, value: u64, path: str, mut secrets: Vec<str>, mut unknowns: Vec<str>) -> std.json.Value {
+    if g.values[value].secret { secrets.push(path.clone()) }
+    if g.values[value].unknown {
+        unknowns.push(path.clone())
+        return std.json.Value.Null
+    }
+    match g.values[value].data {
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(project(g, items[i], "$path[$i]", mut secrets, mut unknowns)) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { .. } => {
+            let out = std.json.object()
+            for key in merged_keys(g, value) {
+                if member(g, value, key) is .Some(child) {
+                    out.push(key, project(g, child, property_path(path, key), mut secrets, mut unknowns))
+                }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => plain_json(g, value, false),
+    }
+}
+
+pub fn evaluate_with_host(source: str, name: str, environments: std.json.Value, context: std.json.Value, mode: EvalMode) -> Evaluation needs { Providers } {
+    let run = evaluate_environment(source, name, environments, context, mode)
+    let secrets = Vec.new<str>()
+    let unknowns = Vec.new<str>()
+    let empty = std.json.object()
+    let values = std.json.ObjectBuilder.finish(move empty)
+    if run.value is .Some(root) {
+        let out = std.json.object()
+        for key in merged_keys(run.graph, root) {
+            if member(run.graph, root, key) is .Some(child) {
+                out.push(key, project(run.graph, child, property_path("", key), mut secrets, mut unknowns))
+            }
+        }
+        values = std.json.ObjectBuilder.finish(move out)
+    }
+    secrets.sort()
+    unknowns.sort()
+    let diagnostics = Vec.new<str>()
+    for d in run.load_diags { diagnostics.push(if d.path.is_empty() { d.summary.clone() } else { "${d.path}: ${d.summary}" }) }
+    for d in run.diags { diagnostics.push(if d.path.is_empty() { d.summary.clone() } else { "${d.path}: ${d.summary}" }) }
+    let patches = Vec.new<EvaluationPatch>()
+    for patch in run.patches { patches.push(EvaluationPatch { path: patch.path.clone(), value: patch.state.value.clone() }) }
+    Evaluation { values: move values, secrets: move secrets, unknowns: move unknowns, diagnostics: move diagnostics, patches: move patches }
+}
+
+pub fn evaluate_json(document: str) -> Evaluation needs { Providers } {
+    let empty = std.json.object()
+    let none = std.json.ObjectBuilder.finish(move empty)
+    evaluate_with_host(document, "test", none, none, EvalMode {})
+}
+
+priv fn no_environments() -> std.json.Value {
+    let empty = std.json.object()
+    std.json.ObjectBuilder.finish(move empty)
+}
+
+test "forward reference and secret interpolation" {
+    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"text":"say ${token}","token":{"fn::secret":"hello"}}}"#) }
+    assert result.values.get("text")?.as_str() == .Some("say hello")
+    assert result.secrets.contains("text")
+    assert result.secrets.contains("token")
+    assert result.diagnostics.is_empty()
+}
+
+test "nested references do not evaluate their containing object eagerly" {
+    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"a":{"p":"${a.q[0].x}","q":[{"x":7}]}}}"#) }
+    assert result.values.get("a")?.get("p")?.as_u64() == .Some(7)
+    assert result.diagnostics.is_empty()
+}
+
+test "imports merge in order and unmerged imports remain addressable" {
+    let doc = r#"{"imports":["first","second",{"third":{"merge":false}}],"values":{"copy":"${object.keep}","other":"${imports.third.a}"}}"#
+    let host = std.json.Value.parse(r#"{"first":{"values":{"object":{"keep":"yes","replace":1}}},"second":{"values":{"object":{"replace":2}}},"third":{"values":{"a":"no merge"}}}"#)?
+    let result = provide { NoProviders } { evaluate_with_host(doc, "root", host, no_environments(), EvalMode {}) }
+    assert result.diagnostics.is_empty()
+    assert result.values.get("object")?.get("replace")?.as_u64() == .Some(2)
+    assert result.values.get("copy")?.as_str() == .Some("yes")
+    assert result.values.get("other")?.as_str() == .Some("no merge")
+    assert result.values.get_view("a").is_none()
+}
+
+test "references detect cycles" {
+    let result = provide { NoProviders } { evaluate_json(r#"{"values":{"a":"${b}","b":"${a}"}}"#) }
+    assert !result.diagnostics.is_empty()
+    assert result.unknowns.contains("a")
+    assert result.unknowns.contains("b")
+}
+
+test "repeated interpolation is bounded" {
+    let document = "values:\n  v0: xxxxxxxxxxxxxxxx\n"
+    for i in 1..40 { document.push("  v$i: \"$${v${i - 1}}$${v${i - 1}}\"\n") }
+    let result = provide { NoProviders } { evaluate_json(document) }
+    assert result.diagnostics.len() > 0
+}

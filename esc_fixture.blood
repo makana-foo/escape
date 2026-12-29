@@ -1,7 +1,7 @@
 namespace esc_fixture
 
 priv fn schema_fixture() -> std.json.Value {
-    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"]}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false,"minItems":2,"maxItems":2},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"]},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
+    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"]}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"]},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
 }
 
 layer FixtureProviders: esc.Providers {
@@ -22,43 +22,42 @@ layer FixtureProviders: esc.Providers {
     fn rotator(name: str) -> esc.RotatorSchema fails { esc.ProviderError } {
         let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#) ?? std.json.Value.Bool(true)
         match name {
-            "swap" => esc.RotatorSchema { inputs: std.json.Value.Bool(true), state: pair.clone(), outputs: move pair, rotate_only: Vec.new<str>() },
+            "swap" => esc.RotatorSchema { inputs: std.json.Value.Bool(true), state: pair.clone(), outputs: move pair },
             "echo" => {
-                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"]}"#) ?? std.json.Value.Bool(true)
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"],"rotateOnly":["next"]}"#) ?? std.json.Value.Bool(true)
                 let state = std.json.Value.parse(r#"{"type":"object","properties":{"current":{"type":"string"},"previous":{"type":"string"}},"required":["current"]}"#) ?? std.json.Value.Bool(true)
-                let rotate_only = Vec.new<str>()
-                rotate_only.push("next")
-                esc.RotatorSchema { inputs: move input, state: state.clone(), outputs: move state, rotate_only: move rotate_only }
+                esc.RotatorSchema { inputs: move input, state: state.clone(), outputs: move state }
             },
             _ => fail esc.ProviderError { message: "unknown rotator ${std.json.encode(name)}" },
         }
     }
 
-    fn rotator_open(name: str, inputs: std.json.Value, state: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
+    fn rotator_open(name: str, inputs: esc.ProviderValue, state: esc.ProviderValue) -> esc.ProviderValue fails { esc.ProviderError } {
         if name == "echo" {
-            let next = inputs.get("next") ?? std.json.Value.Null
-            let current = state.get("current") ?? std.json.Value.Null
-            if !next.is_null() && next != current {
+            let next = inputs.member("next")
+            let current = state.member("current")
+            if !next.is_unknown() && next.value != current.value {
                 fail esc.ProviderError { message: "oh no! inputs were evaluated outside of rotation" }
             }
         }
-        let outputs = if state.is_null() { std.json.Value.parse("{}") ?? std.json.Value.Null } else { state.clone() }
-        esc.ProviderValue { value: move outputs }
+        if state.value.is_null() { return esc.ProviderValue.object(Vec.new<(str, esc.ProviderValue)>()) }
+        state.clone()
     }
 
-    fn rotate(name: str, inputs: std.json.Value, state: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
-        let next = std.json.object()
+    fn rotate(name: str, inputs: esc.ProviderValue, state: esc.ProviderValue) -> esc.ProviderValue fails { esc.ProviderError } {
+        let next = Vec.new<(str, esc.ProviderValue)>()
         if name == "echo" {
-            let value = inputs.get("next") ?? {
+            let value = inputs.member("next")
+            if value.is_unknown() {
                 fail esc.ProviderError { message: "oh no! rotateOnly inputs were not evaluated during rotation" }
             }
-            next.push("current", value)
-            next.push("previous", state.get("current") ?? std.json.Value.Null)
+            next.push(("current", move value))
+            next.push(("previous", state.member("current")))
         } else {
-            next.push("a", state.get("b") ?? std.json.Value.Null)
-            next.push("b", state.get("a") ?? std.json.Value.Null)
+            next.push(("a", state.member("b")))
+            next.push(("b", state.member("a")))
         }
-        esc.ProviderValue { value: std.json.ObjectBuilder.finish(move next) }
+        esc.ProviderValue.object(next)
     }
 
     fn schema(name: str) -> esc.ProviderSchema fails { esc.ProviderError } {
@@ -79,7 +78,7 @@ layer FixtureProviders: esc.Providers {
 
     fn open(name: str, inputs: esc.ProviderValue, _context: std.json.Value) -> esc.ProviderValue fails { esc.ProviderError } {
         match name {
-            "test" | "schema" => esc.ProviderValue { value: inputs.value.clone(), secret: inputs.secret, secret_paths: inputs.secret_paths.clone() },
+            "test" | "schema" => esc.ProviderValue { value: inputs.value.clone(), secret_paths: inputs.secret_paths.clone() },
             "secret-wrapper" => esc.ProviderValue { value: inputs.value.clone(), secret: true },
             "error" => {
                 let why = inputs.value.get("why") ?? std.json.Value.Null
@@ -108,10 +107,10 @@ test "checking an open never calls the provider" {
     let doc = r#"{"values":{"result":{"fn::open::error":{"why":"open was called"}}}}"#
     let empty = std.json.Value.parse("{}")?
     provide { FixtureProviders } {
-        let checked = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode { checking: true })?
+        let checked = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode { checking: true })
         assert checked.unknowns.contains("result")
         assert checked.diagnostics.is_empty()
-        let opened = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode {})?
+        let opened = esc.evaluate_with_host(doc, "root", empty, empty, esc.EvalMode {})
         assert opened.unknowns.contains("result")
         assert opened.diagnostics.contains("values.result: open was called")
     }
