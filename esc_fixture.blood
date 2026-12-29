@@ -1,7 +1,7 @@
 namespace esc_fixture
 
 priv fn schema_fixture() -> std.json.Value {
-    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"],"additionalProperties":false}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false,"minItems":2,"maxItems":2},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"],"additionalProperties":false},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
+    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"]}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false,"minItems":2,"maxItems":2},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"]},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
 }
 
 layer FixtureProviders: esc.Providers {
@@ -14,11 +14,11 @@ layer FixtureProviders: esc.Providers {
 
     // The swap and echo rotators of the upstream eval_test.go.
     fn rotator(name: str) -> esc.RotatorSchema fails { esc.ProviderError } {
-        let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+        let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#) ?? std.json.Value.Bool(true)
         match name {
             "swap" => esc.RotatorSchema { inputs: std.json.Value.Bool(true), state: pair.clone(), outputs: move pair, rotate_only: Vec.new<str>() },
             "echo" => {
-                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"]}"#) ?? std.json.Value.Bool(true)
                 let state = std.json.Value.parse(r#"{"type":"object","properties":{"current":{"type":"string"},"previous":{"type":"string"}},"required":["current"]}"#) ?? std.json.Value.Bool(true)
                 let rotate_only = Vec.new<str>()
                 rotate_only.push("next")
@@ -60,7 +60,7 @@ layer FixtureProviders: esc.Providers {
         match name {
             "test" | "secret-wrapper" => esc.ProviderSchema { inputs: unrestricted.clone(), outputs: move unrestricted },
             "error" => {
-                let input = std.json.Value.parse(r#"{"type":"object","properties":{"why":{"type":"string"}},"required":["why"],"additionalProperties":false}"#) ?? std.json.Value.Bool(true)
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"why":{"type":"string"}},"required":["why"]}"#) ?? std.json.Value.Bool(true)
                 esc.ProviderSchema { inputs: move input, outputs: move unrestricted }
             },
             "schema" => {

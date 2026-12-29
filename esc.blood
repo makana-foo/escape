@@ -28,6 +28,11 @@ struct State {
     // Objects as defined, before imports were merged into them: ESC's string
     // conversion leaves inherited properties out.
     own: Map<str, std.json.Value>,
+    // What is known about the type of an unknown value, for symbolic checking.
+    schemas: Map<str, std.json.Value>,
+    // Paths where an object was defined over an unknown import, which hides
+    // whatever that import had beneath it.
+    barriers: Set<str>,
     checking: bool,
     show_secrets: bool,
     environment: str,
@@ -106,11 +111,18 @@ priv fn memo(mut s: State, expr: std.json.Value, path: str, depth: u64) -> std.j
         s.cache.insert(path.clone(), v.clone())
         return v
     }
+    // A local definition replaces what an import said about this path.
+    let base_unknown = base.is_some() && s.unknown.contains(path)
+    if base.is_some() {
+        s.unknown.remove(path);
+        s.secret.remove(path);
+    }
     s.active.insert(path.clone());
     let v = expression(mut s, expr, path, depth + 1)
     s.active.remove(path);
+    if base_unknown && v.is_object() { s.barriers.insert(path.clone()); }
     if base is .Some(previous) {
-        if !s.unknown.contains(path) {
+        if !s.unknown.contains(path) && !base_unknown {
             if previous.is_object() && v.is_object() { s.own.insert(path.clone(), v.clone()) }
             v = merge(previous, v)
         }
@@ -265,7 +277,7 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
             raw = false
         }
         if !raw {
-            if s.unknown.contains(from) { return mark_unknown(mut s, path) }
+            if s.unknown.contains(from) { return unknown_access(mut s, accessors, at, from, path) }
             inherited_secret = inherited_secret || s.secret.contains(from)
         }
         let next = match step(v, accessors[at]) {
@@ -293,9 +305,46 @@ priv fn reference(mut s: State, accessors: Vec<Accessor>, path: str, depth: u64)
         rebase_metadata(mut s.secret, from, path)
         rebase_metadata(mut s.unknown, from, path)
         rebase_metadata(mut s.final_paths, from, path)
-        rebase_own(mut s, from, path)
+        rebase_map(mut s.own, from, path)
+        rebase_map(mut s.schemas, from, path)
     }
     v
+}
+
+// Follows the rest of an access through the schema of an unknown value.
+priv fn unknown_access(mut s: State, accessors: Vec<Accessor>, start: u64, from: str, path: str) -> std.json.Value {
+    let schema = s.schemas.lookup(from) ?? std.json.Value.Bool(true)
+    for at in start..accessors.len() {
+        if schema is .Bool(_) { break }
+        let kind = schema.get("type") ?? std.json.Value.Null
+        match kind.as_str() ?? "" {
+            "array" => {
+                let prefix = schema.get("prefixItems") ?? std.json.Value.Null
+                let count = if prefix.is_array() { prefix.len() } else { 0u64 }
+                let index = match accessors[at] {
+                    .Key(_) => { return access_error(mut s, path, "cannot access an array element using a property name") },
+                    .Index(i) => i,
+                }
+                if index < 0 { return access_error(mut s, path, "array indices must not be negative") }
+                let closed = (schema.get("items") ?? std.json.Value.Bool(true)) == std.json.Value.Bool(false)
+                if closed && index.to_u64() >= count {
+                    return access_error(mut s, path, "array index $index out-of-bounds for array of length $count")
+                }
+                schema = prefix.at(index.to_u64()) ?? (schema.get("items") ?? std.json.Value.Bool(true))
+            },
+            "object" => {
+                let key = match accessors[at] {
+                    .Key(key) => key.clone(),
+                    .Index(_) => { return access_error(mut s, path, "cannot access an object property using an integer index") },
+                }
+                let properties = schema.get("properties") ?? std.json.Value.Null
+                schema = properties.get(key) ?? (schema.get("additionalProperties") ?? std.json.Value.Bool(true))
+            },
+            _ => { return access_error(mut s, path, "receiver must be an array or an object") },
+        }
+    }
+    s.schemas.insert(path.clone(), move schema)
+    mark_unknown(mut s, path)
 }
 
 priv fn prefixed(prefix: str, path: str) -> str {
@@ -348,16 +397,16 @@ priv fn diagnose_at(mut s: State, location: str, message: str) {
     }
 }
 
-priv fn rebase_own(mut s: State, from: str, to: str) {
-    if s.own.len() == 0 { return }
+priv fn rebase_map(mut map: Map<str, std.json.Value>, from: str, to: str) {
+    if map.len() == 0 { return }
     let additions = Vec.new<(str, std.json.Value)>()
-    for (key, value) in s.own.entries() {
+    for (key, value) in map.entries() {
         if is_within(key, from) {
             let suffix = key[from.len()..key.len()]
             additions.push(("$to$suffix", value.clone()))
         }
     }
-    for (key, value) in move additions { s.own.insert(key.clone(), value.clone()) }
+    for (key, value) in move additions { map.insert(key.clone(), value.clone()) }
 }
 
 priv fn own_view(s: State, value: std.json.Value, path: str) -> std.json.Value {
@@ -544,6 +593,7 @@ priv fn rotator_call(mut s: State, name: str, arg: std.json.Value, path: str, de
         report(mut s, errors)
     }
     if !valid || !input_unknowns.is_empty() || !state_unknowns.is_empty() || s.checking {
+        s.schemas.insert(path.clone(), schema.outputs.clone())
         return mark_unknown(mut s, path)
     }
     if selected {
@@ -635,17 +685,23 @@ priv fn open_provider(mut s: State, name: str, arg: std.json.Value, path: str, d
     let secret_paths = Vec.new<str>()
     let unknowns = Vec.new<str>()
     collect_metadata(s, inputs, inputs_path, mut secret_paths, mut unknowns)
-    if !unknowns.is_empty() { return mark_unknown(mut s, path) }
+    s.schemas.insert(path.clone(), schema.outputs.clone())
+    if unknowns.contains(inputs_path) { return mark_unknown(mut s, path) }
     if !inputs.is_object() {
         diagnose(mut s, inputs_path, "provider inputs must be an object")
         return mark_unknown(mut s, path)
     }
-    let errors = schema_errors(inputs, schema.inputs, diagnostic_path(inputs_path))
+    // Unknown inputs are checked by what is known of their types.
+    let typed = Map.new<str, std.json.Value>()
+    for unknown in unknowns {
+        typed.insert(diagnostic_path(unknown), s.schemas.lookup(unknown) ?? std.json.Value.Bool(true))
+    }
+    let errors = schema_errors_typed(inputs, schema.inputs, diagnostic_path(inputs_path), typed)
     if !errors.is_empty() {
         report(mut s, errors)
         return mark_unknown(mut s, path)
     }
-    if s.checking { return mark_unknown(mut s, path) }
+    if s.checking || !unknowns.is_empty() { return mark_unknown(mut s, path) }
     let relative = Vec.new<str>()
     for p in secret_paths {
         if p != inputs_path {
@@ -702,7 +758,19 @@ priv fn builtin(mut s: State, name: str, arg: std.json.Value, path: str, depth: 
     let unknowns = Vec.new<str>()
     collect_metadata(s, v, call, mut secrets, mut unknowns)
     if !secrets.is_empty() { s.secret.insert(path.clone()); }
-    if !unknowns.is_empty() { return mark_unknown(mut s, path) }
+    if !unknowns.is_empty() {
+        let declared = match name {
+            "fn::fromJSON" => "",
+            "fn::split" | "fn::concat" => "array",
+            _ => "string",
+        }
+        if !declared.is_empty() {
+            let out = std.json.object()
+            out.push("type", std.json.Value.Str(declared.clone()))
+            s.schemas.insert(path.clone(), std.json.ObjectBuilder.finish(move out))
+        }
+        return mark_unknown(mut s, path)
+    }
     match name {
         "fn::secret" => {
             s.secret.insert(path.clone());
@@ -885,6 +953,26 @@ priv fn empty_object() -> std.json.Value {
     std.json.ObjectBuilder.finish(move object)
 }
 
+// Merges a later import over an earlier one, honoring its barriers.
+priv fn merge_import(base: std.json.Value, overlay: std.json.Value, barriers: Vec<str>, path: str) -> std.json.Value {
+    if barriers.is_empty() { return merge(base, overlay) }
+    if barriers.contains(path) || !base.is_object() || !overlay.is_object() { return overlay.clone() }
+    let merged = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if overlay.get_view(keys[i]).is_none() { merged.push(keys[i], values[i]) }
+        }
+    }
+    if overlay is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if base.get_view(keys[i]) is .Some(previous) {
+                merged.push(keys[i], merge_import(previous, values[i], barriers, property_path(path, keys[i])))
+            } else { merged.push(keys[i], values[i]) }
+        }
+    }
+    std.json.ObjectBuilder.finish(move merged)
+}
+
 priv fn merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
     if base is .Object { keys, values } && overlay is .Object { keys: new_keys, values: new_values } {
         let merged = std.json.object()
@@ -906,6 +994,7 @@ priv fn merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
 struct DocumentResult {
     evaluation: Evaluation,
     final_paths: Vec<str>,
+    barriers: Vec<str>,
 }
 
 struct Host {
@@ -942,7 +1031,7 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
         definitions: definitions.clone(), base: empty_object(), special: empty_object(),
         cache: Map.new<str, std.json.Value>(), active: Set.new<str>(), secret: Set.new<str>(),
         unknown: Set.new<str>(), final_paths: Set.new<str>(), own: Map.new<str, std.json.Value>(),
-        checking: host.checking,
+        schemas: Map.new<str, std.json.Value>(), barriers: Set.new<str>(), checking: host.checking,
         show_secrets: host.show_secrets, environment: name.clone(), budget: 32 * 1024 * 1024,
         diagnostics: Vec.new<str>(), root_document: depth == 0,
         host: std.mem.replace(mut host, detached_host()),
@@ -973,7 +1062,7 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
                 for path in imported.final_paths { state.final_paths.insert(path.clone()); }
                 for path in imported.evaluation.secrets { state.secret.insert(path.clone()); }
                 for path in imported.evaluation.unknowns { state.unknown.insert(path.clone()); }
-                state.base = merge(state.base, imported.evaluation.values)
+                state.base = merge_import(state.base, imported.evaluation.values, imported.barriers, "")
             }
         }
     } else if !entries.is_null() { state.diagnostics.push("imports: expected a list") }
@@ -1016,7 +1105,9 @@ priv fn evaluate_document(mut host: Host, doc: std.json.Value, name: str, depth:
         values: move merged, secrets: move secrets, unknowns: move unknowns,
         diagnostics: std.mem.take(mut state.diagnostics), patches: Vec.new<Patch>(),
     }
-    DocumentResult { evaluation: move evaluation, final_paths: move final_paths }
+    let barriers = Vec.new<str>()
+    for path in state.barriers.items_view() { barriers.push(path.clone()) }
+    DocumentResult { evaluation: move evaluation, final_paths: move final_paths, barriers: move barriers }
 }
 
 priv fn collect_metadata(state: State, value: std.json.Value, path: str, mut secrets: Vec<str>, mut unknowns: Vec<str>) {
