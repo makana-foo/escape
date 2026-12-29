@@ -1,17 +1,10 @@
 namespace esc
 
-// A YAML parser that keeps what upstream reads from go-yaml: each node's kind,
-// scalar text and style, and where it starts.
-
-struct Line {
-    indent: u64,
-    offset: u64,
-    text: str,
-    newline: bool,
-}
+// The event parser and composer of gopkg.in/yaml.v3 (parserc.go, decode.go),
+// building the tree of the first document.
 
 @derive(Copy, Eq)
-pub enum YamlKind { Null, Bool, Number, Str, Seq, Map }
+pub enum YamlKind { Null, Bool, Number, Str, Seq, Map, Alias }
 
 @derive(Copy, Eq)
 pub enum YamlStyle { Plain, Single, Double, Literal, Folded, Flow }
@@ -20,12 +13,19 @@ pub struct YamlNode {
     kind: YamlKind,
     style: YamlStyle,
     // The scalar as go-yaml reports it: decoded for quoted and block scalars,
-    // the source text for plain ones.
+    // the source text for plain ones. The anchor's name for an alias.
     value: str,
-    // Byte offset where the node starts.
+    // Where the node starts: byte offset, and line and column from one.
     at: u64,
+    line: u64,
+    column: u64,
     // Elements of a sequence; alternating keys and values of a mapping.
     items: Vec<u64>,
+    anchor: str = "",
+    // An explicit tag, in its short form.
+    tag: str = "",
+    // Why an explicitly tagged scalar cannot be read as its tag.
+    problem: str = "",
 }
 
 pub struct YamlTree {
@@ -33,164 +33,6 @@ pub struct YamlTree {
     root: u64,
     // No document at all: the source holds only blank lines and comments.
     empty: bool,
-}
-
-priv fn scalar_node(mut tree: YamlTree, kind: YamlKind, style: YamlStyle, move value: str, at: u64) -> u64 {
-    tree.nodes.push(YamlNode { kind, style, value: move value, at, items: Vec.new<u64>() })
-    tree.nodes.len() - 1
-}
-
-priv fn collection(mut tree: YamlTree, kind: YamlKind, style: YamlStyle, at: u64) -> u64 {
-    scalar_node(mut tree, kind, style, "", at)
-}
-
-priv fn append(mut tree: YamlTree, parent: u64, child: u64) {
-    tree.nodes[parent].items.push(child)
-}
-
-priv fn yaml_space(c: u8) -> bool { c == 32 || c == 9 }
-
-priv fn skip_space(text: str, mut at: u64) {
-    while at < text.len() && yaml_space(text.byte(at)) { at = at + 1 }
-}
-
-priv fn skip_lines(lines: Vec<Line>, mut at: u64) {
-    while at < lines.len() {
-        let line = lines[at]
-        let start = line.indent
-        skip_space(line.text, mut start)
-        if start < line.text.len() && line.text.byte(start) != 35 { break }
-        at = at + 1
-    }
-}
-
-priv fn mapping_colon(text: str) -> u64 {
-    let quote = 0u8
-    let escaped = false
-    if !text.is_empty() && (text.byte(0) == 91 || text.byte(0) == 123) { return text.len() }
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if escaped { escaped = false; continue }
-        if quote == 34 && c == 92 { escaped = true; continue }
-        if quote != 0 {
-            if c == quote { quote = 0 }
-        } else if i == 0 && (c == 34 || c == 39) {
-            quote = c
-        } else if c == 39 && i > 0 && text.byte(0) == 39 && text.byte(i - 1) == 39 {
-            quote = c
-        } else if c == 35 && (i == 0 || yaml_space(text.byte(i - 1))) {
-            break
-        } else if c == 58 && (i + 1 == text.len() || yaml_space(text.byte(i + 1))) {
-            return i
-        }
-    }
-    text.len()
-}
-
-priv fn yaml_escape(text: str, mut at: u64, offset: u64) -> u32 fails { std.Malformed } {
-    if at == text.len() { fail std.Malformed { at: offset + at } }
-    let c = text.byte(at)
-    at = at + 1
-    let digits = match c { 120 => 2u64, 117 => 4u64, 85 => 8u64, _ => 0u64 }
-    if digits != 0 {
-        let code = 0u32
-        for _ in 0..digits {
-            if at == text.len() { fail std.Malformed { at: offset + at } }
-            let b = text.byte(at).to_u32()
-            let digit = if b >= 48 && b <= 57 { b - 48 }
-                else if b >= 65 && b <= 70 { b - 55 }
-                else if b >= 97 && b <= 102 { b - 87 }
-                else { fail std.Malformed { at: offset + at } }
-            if code > 0x10ffff { fail std.Malformed { at: offset + at } }
-            code = code * 16 + digit
-            at = at + 1
-        }
-        return code
-    }
-    match c {
-        48 => 0, 97 => 7, 98 => 8, 9 | 116 => 9, 110 => 10, 118 => 11,
-        102 => 12, 114 => 13, 101 => 27, 32 | 34 | 47 | 92 => c.to_u32(),
-        78 => 0x85, 95 => 0xa0, 76 => 0x2028, 80 => 0x2029,
-        _ => fail std.Malformed { at: offset + at - 1 },
-    }
-}
-
-priv fn quoted(text: str, mut at: u64, offset: u64) -> str fails { std.Malformed } {
-    let quote = text.byte(at)
-    at = at + 1
-    let start = at
-    let value = ""
-    while at < text.len() {
-        let c = text.byte(at)
-        if c == quote {
-            value.push(text[start..at])
-            at = at + 1
-            if quote != 39 || at == text.len() || text.byte(at) != quote { return value }
-            value.push("'")
-            at = at + 1
-            start = at
-        } else if c == 92 && quote == 34 {
-            value.push(text[start..at])
-            at = at + 1
-            if at < text.len() && (text.byte(at) == 10 || text.byte(at) == 13) {
-                if text.byte(at) == 13 { at = at + 1 }
-                if at == text.len() || text.byte(at) != 10 { fail std.Malformed { at: offset + at } }
-                at = at + 1
-                skip_space(text, mut at)
-            } else {
-                let code = yaml_escape(text, mut at, offset)?
-                if code >= 0xd800 && code <= 0xdbff && at + 1 < text.len() && text.byte(at) == 92 && text.byte(at + 1) == 117 {
-                    at = at + 1
-                    let low = yaml_escape(text, mut at, offset)?
-                    if low < 0xdc00 || low > 0xdfff { fail std.Malformed { at: offset + at } }
-                    code = 0x10000 + (code - 0xd800) * 1024 + low - 0xdc00
-                }
-                if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail std.Malformed { at: offset + at } }
-                std.text.push_scalar(mut value, code)
-            }
-            start = at
-        } else if c == 10 || c == 13 {
-            let end = at
-            while end > start && yaml_space(text.byte(end - 1)) { end = end - 1 }
-            value.push(text[start..end])
-            let breaks = 0u64
-            while at < text.len() && (text.byte(at) == 10 || text.byte(at) == 13) {
-                if text.byte(at) == 13 { at = at + 1 }
-                if at == text.len() || text.byte(at) != 10 { fail std.Malformed { at: offset + at } }
-                at = at + 1
-                breaks = breaks + 1
-                skip_space(text, mut at)
-            }
-            if breaks == 1 { value.push(" ") }
-            else { for _ in 1..breaks { value.push("\n") } }
-            start = at
-        } else { at = at + 1 }
-    }
-    fail std.Malformed { at: offset + at }
-}
-
-priv fn flow_space(text: str, mut at: u64) {
-    while at < text.len() {
-        let c = text.byte(at)
-        if c == 35 {
-            while at < text.len() && text.byte(at) != 10 { at = at + 1 }
-        } else if yaml_space(c) || c == 10 || c == 13 { at = at + 1 }
-        else { return }
-    }
-}
-
-priv fn flow_delimiter(c: u8) -> bool { c == 44 || c == 91 || c == 93 || c == 123 || c == 125 }
-
-priv fn plain_end(text: str, start: u64, flow: bool, key: bool) -> u64 {
-    let at = start
-    while at < text.len() {
-        let c = text.byte(at)
-        if c == 10 || c == 13 || (flow && flow_delimiter(c)) { break }
-        if c == 35 && (at == start || yaml_space(text.byte(at - 1))) { break }
-        if flow && key && c == 58 && (at + 1 == text.len() || yaml_space(text.byte(at + 1)) || flow_delimiter(text.byte(at + 1))) { break }
-        at = at + 1
-    }
-    at
 }
 
 priv fn digit_value(c: u8) -> u64 {
@@ -324,307 +166,570 @@ pub fn resolve_number(text: str) -> Option<str> {
     .Some(go_float(value))
 }
 
-priv fn quote_style(quote: u8) -> YamlStyle { if quote == 34 { YamlStyle.Double } else { YamlStyle.Single } }
+@derive(Copy, Eq)
+enum State {
+    ImplicitDocumentStart, DocumentContent, DocumentEnd, BlockNode, BlockSequenceFirstEntry,
+    BlockSequenceEntry, IndentlessSequenceEntry, BlockMappingFirstKey, BlockMappingKey, BlockMappingValue,
+    FlowSequenceFirstEntry, FlowSequenceEntry, FlowSequenceEntryMappingKey, FlowSequenceEntryMappingValue,
+    FlowSequenceEntryMappingEnd, FlowMappingFirstKey, FlowMappingKey, FlowMappingValue, FlowMappingEmptyValue,
+    End,
+}
 
-priv fn plain_scalar(mut tree: YamlTree, move value: str, at: u64) -> u64 fails { std.Malformed } {
-    if value.starts_with("*") || value.starts_with("&") || value.starts_with("!") {
-        fail std.Malformed { at }
+@derive(Copy, Eq)
+enum EventKind { Alias, Scalar, SequenceStart, SequenceEnd, MappingStart, MappingEnd, DocumentStart, DocumentEnd, StreamEnd }
+
+struct Event {
+    kind: EventKind,
+    start: Mark,
+    value: str = "",
+    anchor: str = "",
+    tag: str = "",
+    style: YamlStyle = .Plain,
+}
+
+struct YamlParser {
+    scanner: Scanner,
+    state: State = .ImplicitDocumentStart,
+    states: Vec<State>,
+    marks: Vec<Mark>,
+    // `%TAG` handles and their prefixes.
+    handles: Map<str, str>,
+}
+
+priv fn event(kind: EventKind, start: Mark) -> Event { Event { kind, start } }
+
+// The kind and start of the next token.
+priv fn peek_token(mut p: YamlParser) -> (TokenKind, Mark) fails { YamlFault } {
+    if !p.scanner.available { fetch_more(mut p.scanner)? }
+    let head = p.scanner.head
+    (p.scanner.tokens[head].kind, p.scanner.tokens[head].start)
+}
+
+priv fn token_end(p: YamlParser) -> Mark { p.scanner.tokens[p.scanner.head].end }
+
+priv fn token_value(p: YamlParser) -> str { p.scanner.tokens[p.scanner.head].value.clone() }
+
+priv fn skip_token(mut p: YamlParser) {
+    p.scanner.available = false
+    p.scanner.parsed = p.scanner.parsed + 1
+    p.scanner.head = p.scanner.head + 1
+}
+
+priv fn pop_state(mut p: YamlParser) {
+    p.state = p.states.pop() ?? State.End
+}
+
+priv fn pop_mark(mut p: YamlParser) -> Mark { p.marks.pop() ?? origin() }
+
+priv fn parse_fail(context: Mark, problem_mark: Mark, problem: str) fails { YamlFault } {
+    fail yaml_fault(context.line, problem_mark.line, false, problem)
+}
+
+priv fn empty_scalar(mark: Mark) -> Event { event(.Scalar, mark) }
+
+priv fn next_event(mut p: YamlParser) -> Event fails { YamlFault } {
+    match p.state {
+        .ImplicitDocumentStart => document_start(mut p)?,
+        .DocumentContent => {
+            let (kind, start) = peek_token(mut p)?
+            if kind == .VersionDirective || kind == .TagDirective || kind == .DocumentStart
+                || kind == .DocumentEnd || kind == .StreamEnd {
+                pop_state(mut p)
+                return empty_scalar(start)
+            }
+            parse_node(mut p, true, false)?
+        },
+        .DocumentEnd => {
+            let (kind, start) = peek_token(mut p)?
+            if kind == .DocumentEnd { skip_token(mut p) }
+            p.state = .End
+            event(.DocumentEnd, start)
+        },
+        .BlockNode => parse_node(mut p, true, false)?,
+        .BlockSequenceFirstEntry => block_sequence_entry(mut p, true)?,
+        .BlockSequenceEntry => block_sequence_entry(mut p, false)?,
+        .IndentlessSequenceEntry => indentless_entry(mut p)?,
+        .BlockMappingFirstKey => block_mapping_key(mut p, true)?,
+        .BlockMappingKey => block_mapping_key(mut p, false)?,
+        .BlockMappingValue => block_mapping_value(mut p)?,
+        .FlowSequenceFirstEntry => flow_sequence_entry(mut p, true)?,
+        .FlowSequenceEntry => flow_sequence_entry(mut p, false)?,
+        .FlowSequenceEntryMappingKey => {
+            let (kind, start) = peek_token(mut p)?
+            if kind != .Value && kind != .FlowEntry && kind != .FlowSequenceEnd {
+                p.states.push(.FlowSequenceEntryMappingValue)
+                return parse_node(mut p, false, false)?
+            }
+            let mark = token_end(p)
+            skip_token(mut p)
+            p.state = .FlowSequenceEntryMappingValue
+            empty_scalar(mark)
+        },
+        .FlowSequenceEntryMappingValue => {
+            let (kind, start) = peek_token(mut p)?
+            if kind == .Value {
+                skip_token(mut p)
+                let (next, _) = peek_token(mut p)?
+                if next != .FlowEntry && next != .FlowSequenceEnd {
+                    p.states.push(.FlowSequenceEntryMappingEnd)
+                    return parse_node(mut p, false, false)?
+                }
+            }
+            p.state = .FlowSequenceEntryMappingEnd
+            empty_scalar(start)
+        },
+        .FlowSequenceEntryMappingEnd => {
+            let (_, start) = peek_token(mut p)?
+            p.state = .FlowSequenceEntry
+            event(.MappingEnd, start)
+        },
+        .FlowMappingFirstKey => flow_mapping_key(mut p, true)?,
+        .FlowMappingKey => flow_mapping_key(mut p, false)?,
+        .FlowMappingValue => flow_mapping_value(mut p, false)?,
+        .FlowMappingEmptyValue => flow_mapping_value(mut p, true)?,
+        .End => event(.StreamEnd, origin()),
     }
-    let kind = match value {
+}
+
+priv fn document_start(mut p: YamlParser) -> Event fails { YamlFault } {
+    let (kind, start) = peek_token(mut p)?
+    if kind == .StreamStart {
+        skip_token(mut p)
+        return document_start(mut p)?
+    }
+    if kind != .VersionDirective && kind != .TagDirective && kind != .DocumentStart && kind != .StreamEnd {
+        process_directives(mut p)?
+        p.states.push(.DocumentEnd)
+        p.state = .BlockNode
+        return event(.DocumentStart, start)
+    }
+    if kind == .StreamEnd {
+        p.state = .End
+        skip_token(mut p)
+        return event(.StreamEnd, start)
+    }
+    process_directives(mut p)?
+    let (next, at) = peek_token(mut p)?
+    if next != .DocumentStart { parse_fail(origin(), at, "did not find expected <document start>")? }
+    p.states.push(.DocumentEnd)
+    p.state = .DocumentContent
+    skip_token(mut p)
+    event(.DocumentStart, start)
+}
+
+priv fn process_directives(mut p: YamlParser) fails { YamlFault } {
+    let versioned = false
+    loop {
+        let (kind, start) = peek_token(mut p)?
+        if kind == .VersionDirective {
+            if versioned { parse_fail(origin(), start, "found duplicate %YAML directive")? }
+            let head = p.scanner.head
+            if p.scanner.tokens[head].major != 1 || p.scanner.tokens[head].minor != 1 {
+                parse_fail(origin(), start, "found incompatible YAML document")?
+            }
+            versioned = true
+        } else if kind == .TagDirective {
+            let handle = token_value(p)
+            if p.handles.contains(handle) { parse_fail(origin(), start, "found duplicate %TAG directive")? }
+            p.handles.insert(move handle, p.scanner.tokens[p.scanner.head].suffix.clone())
+        } else {
+            break
+        }
+        skip_token(mut p)
+    }
+    if !p.handles.contains("!") { p.handles.insert("!", "!") }
+    if !p.handles.contains("!!") { p.handles.insert("!!", "tag:yaml.org,2002:") }
+}
+
+priv fn parse_node(mut p: YamlParser, block: bool, indentless: bool) -> Event fails { YamlFault } {
+    let (kind, start) = peek_token(mut p)?
+    if kind == .Alias {
+        pop_state(mut p)
+        let out = Event { kind: .Alias, start, anchor: token_value(p) }
+        skip_token(mut p)
+        return out
+    }
+    let first = start
+    let anchor = ""
+    let tagged = false
+    let handle = ""
+    let suffix = ""
+    let tag_mark = origin()
+    // An anchor and a tag, in either order.
+    for _ in 0..2 {
+        let (next, at) = peek_token(mut p)?
+        if next == .Anchor && anchor.is_empty() {
+            anchor = token_value(p)
+            skip_token(mut p)
+        } else if next == .Tag && !tagged {
+            tagged = true
+            handle = token_value(p)
+            suffix = p.scanner.tokens[p.scanner.head].suffix.clone()
+            tag_mark = at
+            skip_token(mut p)
+        } else {
+            break
+        }
+    }
+    let tag = ""
+    if tagged {
+        if handle.is_empty() {
+            tag = move suffix
+        } else {
+            tag = p.handles.lookup(handle) ?? ""
+            if !tag.is_empty() { tag.push(suffix) }
+            else { parse_fail(first, tag_mark, "found undefined tag handle")? }
+        }
+    }
+    let (next, at) = peek_token(mut p)?
+    if indentless && next == .BlockEntry {
+        p.state = .IndentlessSequenceEntry
+        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag }
+    }
+    if next == .Scalar {
+        pop_state(mut p)
+        let head = p.scanner.head
+        let out = Event {
+            kind: .Scalar, start: first, value: p.scanner.tokens[head].value.clone(), anchor: move anchor,
+            tag: move tag, style: p.scanner.tokens[head].style,
+        }
+        skip_token(mut p)
+        return out
+    }
+    if next == .FlowSequenceStart {
+        p.state = .FlowSequenceFirstEntry
+        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag, style: .Flow }
+    }
+    if next == .FlowMappingStart {
+        p.state = .FlowMappingFirstKey
+        return Event { kind: .MappingStart, start: first, anchor: move anchor, tag: move tag, style: .Flow }
+    }
+    if block && next == .BlockSequenceStart {
+        p.state = .BlockSequenceFirstEntry
+        return Event { kind: .SequenceStart, start: first, anchor: move anchor, tag: move tag }
+    }
+    if block && next == .BlockMappingStart {
+        p.state = .BlockMappingFirstKey
+        return Event { kind: .MappingStart, start: first, anchor: move anchor, tag: move tag }
+    }
+    if !anchor.is_empty() || !tag.is_empty() {
+        pop_state(mut p)
+        return Event { kind: .Scalar, start: first, anchor: move anchor, tag: move tag }
+    }
+    parse_fail(first, at, "did not find expected node content")?
+    event(.StreamEnd, at)
+}
+
+priv fn block_sequence_entry(mut p: YamlParser, first: bool) -> Event fails { YamlFault } {
+    if first {
+        let (_, start) = peek_token(mut p)?
+        p.marks.push(start)
+        skip_token(mut p)
+    }
+    let (kind, start) = peek_token(mut p)?
+    if kind == .BlockEntry {
+        let mark = token_end(p)
+        skip_token(mut p)
+        let (next, _) = peek_token(mut p)?
+        if next != .BlockEntry && next != .BlockEnd {
+            p.states.push(.BlockSequenceEntry)
+            return parse_node(mut p, true, false)?
+        }
+        p.state = .BlockSequenceEntry
+        return empty_scalar(mark)
+    }
+    if kind == .BlockEnd {
+        pop_state(mut p)
+        let _ = pop_mark(mut p)
+        skip_token(mut p)
+        return event(.SequenceEnd, start)
+    }
+    let context = pop_mark(mut p)
+    parse_fail(context, start, "did not find expected '-' indicator")?
+    event(.StreamEnd, start)
+}
+
+priv fn indentless_entry(mut p: YamlParser) -> Event fails { YamlFault } {
+    let (kind, start) = peek_token(mut p)?
+    if kind == .BlockEntry {
+        let mark = token_end(p)
+        skip_token(mut p)
+        let (next, _) = peek_token(mut p)?
+        if next != .BlockEntry && next != .Key && next != .Value && next != .BlockEnd {
+            p.states.push(.IndentlessSequenceEntry)
+            return parse_node(mut p, true, false)?
+        }
+        p.state = .IndentlessSequenceEntry
+        return empty_scalar(mark)
+    }
+    pop_state(mut p)
+    event(.SequenceEnd, start)
+}
+
+priv fn block_mapping_key(mut p: YamlParser, first: bool) -> Event fails { YamlFault } {
+    if first {
+        let (_, start) = peek_token(mut p)?
+        p.marks.push(start)
+        skip_token(mut p)
+    }
+    let (kind, start) = peek_token(mut p)?
+    if kind == .Key {
+        let mark = token_end(p)
+        skip_token(mut p)
+        let (next, _) = peek_token(mut p)?
+        if next != .Key && next != .Value && next != .BlockEnd {
+            p.states.push(.BlockMappingValue)
+            return parse_node(mut p, true, true)?
+        }
+        p.state = .BlockMappingValue
+        return empty_scalar(mark)
+    }
+    if kind == .BlockEnd {
+        pop_state(mut p)
+        let _ = pop_mark(mut p)
+        skip_token(mut p)
+        return event(.MappingEnd, start)
+    }
+    let context = pop_mark(mut p)
+    parse_fail(context, start, "did not find expected key")?
+    event(.StreamEnd, start)
+}
+
+priv fn block_mapping_value(mut p: YamlParser) -> Event fails { YamlFault } {
+    let (kind, start) = peek_token(mut p)?
+    if kind == .Value {
+        let mark = token_end(p)
+        skip_token(mut p)
+        let (next, _) = peek_token(mut p)?
+        if next != .Key && next != .Value && next != .BlockEnd {
+            p.states.push(.BlockMappingKey)
+            return parse_node(mut p, true, true)?
+        }
+        p.state = .BlockMappingKey
+        return empty_scalar(mark)
+    }
+    p.state = .BlockMappingKey
+    empty_scalar(start)
+}
+
+priv fn flow_sequence_entry(mut p: YamlParser, first: bool) -> Event fails { YamlFault } {
+    if first {
+        let (_, start) = peek_token(mut p)?
+        p.marks.push(start)
+        skip_token(mut p)
+    }
+    let (kind, start) = peek_token(mut p)?
+    if kind != .FlowSequenceEnd {
+        if !first {
+            if kind == .FlowEntry {
+                skip_token(mut p)
+            } else {
+                let context = pop_mark(mut p)
+                parse_fail(context, start, "did not find expected ',' or ']'")?
+            }
+        }
+        let (next, at) = peek_token(mut p)?
+        if next == .Key {
+            p.state = .FlowSequenceEntryMappingKey
+            skip_token(mut p)
+            return Event { kind: .MappingStart, start: at, style: .Flow }
+        }
+        if next != .FlowSequenceEnd {
+            p.states.push(.FlowSequenceEntry)
+            return parse_node(mut p, false, false)?
+        }
+    }
+    let (_, end) = peek_token(mut p)?
+    pop_state(mut p)
+    let _ = pop_mark(mut p)
+    skip_token(mut p)
+    event(.SequenceEnd, end)
+}
+
+priv fn flow_mapping_key(mut p: YamlParser, first: bool) -> Event fails { YamlFault } {
+    if first {
+        let (_, start) = peek_token(mut p)?
+        p.marks.push(start)
+        skip_token(mut p)
+    }
+    let (kind, start) = peek_token(mut p)?
+    if kind != .FlowMappingEnd {
+        if !first {
+            if kind == .FlowEntry {
+                skip_token(mut p)
+            } else {
+                let context = pop_mark(mut p)
+                parse_fail(context, start, "did not find expected ',' or '}'")?
+            }
+        }
+        let (next, _) = peek_token(mut p)?
+        if next == .Key {
+            skip_token(mut p)
+            let (after, at) = peek_token(mut p)?
+            if after != .Value && after != .FlowEntry && after != .FlowMappingEnd {
+                p.states.push(.FlowMappingValue)
+                return parse_node(mut p, false, false)?
+            }
+            p.state = .FlowMappingValue
+            return empty_scalar(at)
+        }
+        if next != .FlowMappingEnd {
+            p.states.push(.FlowMappingEmptyValue)
+            return parse_node(mut p, false, false)?
+        }
+    }
+    let (_, end) = peek_token(mut p)?
+    pop_state(mut p)
+    let _ = pop_mark(mut p)
+    skip_token(mut p)
+    event(.MappingEnd, end)
+}
+
+priv fn flow_mapping_value(mut p: YamlParser, empty: bool) -> Event fails { YamlFault } {
+    let (kind, start) = peek_token(mut p)?
+    if empty {
+        p.state = .FlowMappingKey
+        return empty_scalar(start)
+    }
+    if kind == .Value {
+        skip_token(mut p)
+        let (next, at) = peek_token(mut p)?
+        if next != .FlowEntry && next != .FlowMappingEnd {
+            p.states.push(.FlowMappingKey)
+            return parse_node(mut p, false, false)?
+        }
+        p.state = .FlowMappingKey
+        return empty_scalar(at)
+    }
+    p.state = .FlowMappingKey
+    empty_scalar(start)
+}
+
+priv fn short_tag(tag: str) -> str {
+    if tag.starts_with("tag:yaml.org,2002:") { return "!!${tag[18..tag.len()]}" }
+    tag.clone()
+}
+
+// What a plain scalar with no tag stands for.
+priv fn plain_kind(value: str) -> YamlKind {
+    match value {
         "" | "~" | "null" | "Null" | "NULL" => YamlKind.Null,
         "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => YamlKind.Bool,
         _ => if resolve_number(value).is_some() { YamlKind.Number } else { YamlKind.Str },
     }
-    scalar_node(mut tree, kind, .Plain, move value, at)
 }
 
-priv fn flow_value(mut tree: YamlTree, text: str, mut at: u64, depth: u64) -> u64 fails { std.Malformed } {
-    if at == text.len() || depth == 128 { fail std.Malformed { at } }
-    let c = text.byte(at)
-    let begin = at
-    if c == 34 || c == 39 {
-        let value = quoted(text, mut at, 0)?
-        return scalar_node(mut tree, .Str, quote_style(c), move value, begin)
+priv fn kind_tag(kind: YamlKind) -> str {
+    match kind {
+        .Null => "!!null",
+        .Bool => "!!bool",
+        .Number => "!!int",
+        _ => "!!str",
     }
-    if c == 91 || c == 123 {
-        let array = c == 91
-        let close = if array { 93u8 } else { 125u8 }
-        let node = collection(mut tree, if array { YamlKind.Seq } else { YamlKind.Map }, .Flow, begin)
-        at = at + 1
-        flow_space(text, mut at)
-        while at < text.len() && text.byte(at) != close {
-            if !array {
-                let start = at
-                if text.byte(at) == 34 || text.byte(at) == 39 {
-                    let style = quote_style(text.byte(at))
-                    let key = quoted(text, mut at, 0)?
-                    let id = scalar_node(mut tree, .Str, style, move key, start)
-                    append(mut tree, node, id)
-                } else {
-                    at = plain_end(text, start, true, true)
-                    if at == start { fail std.Malformed { at } }
-                    let id = plain_scalar(mut tree, text[start..at].trim().clone(), start)?
-                    append(mut tree, node, id)
-                }
-                flow_space(text, mut at)
-                if at == text.len() || text.byte(at) != 58 { fail std.Malformed { at } }
-                at = at + 1
-                let after = at
-                flow_space(text, mut at)
-                if at < text.len() && (text.byte(at) == close || text.byte(at) == 44) {
-                    let id = scalar_node(mut tree, .Null, .Plain, "", after)
-                    append(mut tree, node, id)
-                } else {
-                    let id = flow_value(mut tree, text, mut at, depth + 1)?
-                    append(mut tree, node, id)
-                }
-            } else {
-                let id = flow_value(mut tree, text, mut at, depth + 1)?
-                append(mut tree, node, id)
+}
+
+struct Composer {
+    parser: YamlParser,
+    tree: YamlTree,
+    anchors: Set<str>,
+}
+
+priv fn compose_node(mut c: Composer, move head: Event, depth: u64) -> u64 fails { YamlFault } {
+    if depth >= 1000 { fail YamlFault { message: "yaml: exceeded max depth of 1000" } }
+    let node = YamlNode {
+        kind: .Str, style: head.style, value: "", at: head.start.pos, line: head.start.line + 1,
+        column: head.start.column + 1, items: Vec.new<u64>(), anchor: head.anchor.clone(),
+    }
+    if !head.tag.is_empty() && head.tag != "!" { node.tag = short_tag(head.tag) }
+    match head.kind {
+        .Alias => {
+            if !c.anchors.contains(head.anchor) {
+                fail YamlFault { message: "yaml: unknown anchor '${head.anchor}' referenced" }
             }
-            flow_space(text, mut at)
-            if at == text.len() || text.byte(at) == close { break }
-            if text.byte(at) != 44 { fail std.Malformed { at } }
-            at = at + 1
-            flow_space(text, mut at)
+            node.kind = .Alias
+            node.value = head.anchor.clone()
+            node.anchor = ""
+        },
+        .Scalar => {
+            node.value = head.value.clone()
+            let written = head.style == .Plain
+            if node.tag.is_empty() {
+                if written { node.kind = plain_kind(node.value) }
+            } else {
+                let resolved = if written { plain_kind(node.value) } else { YamlKind.Str }
+                node.kind = match node.tag {
+                    "!!null" => YamlKind.Null,
+                    "!!bool" => YamlKind.Bool,
+                    "!!int" | "!!float" => YamlKind.Number,
+                    _ => YamlKind.Str,
+                }
+                let fits = node.kind == .Str || node.kind == plain_kind(node.value)
+                if !fits {
+                    node.problem = "yaml: cannot decode ${kind_tag(resolved)} `${node.value}` as a ${node.tag}"
+                }
+            }
+        },
+        .SequenceStart => { node.kind = .Seq },
+        .MappingStart => { node.kind = .Map },
+        _ => { fail YamlFault { message: "yaml: unexpected end of stream" } },
+    }
+    c.tree.nodes.push(move node)
+    let id = c.tree.nodes.len() - 1
+    if !head.anchor.is_empty() && head.kind != .Alias { c.anchors.insert(head.anchor.clone()); }
+    if head.kind == .SequenceStart || head.kind == .MappingStart {
+        let closing = if head.kind == .SequenceStart { EventKind.SequenceEnd } else { EventKind.MappingEnd }
+        loop {
+            let next = next_event(mut c.parser)?
+            if next.kind == closing { break }
+            let child = compose_node(mut c, move next, depth + 1)?
+            c.tree.nodes[id].items.push(child)
         }
-        if at == text.len() { fail std.Malformed { at } }
-        at = at + 1
-        return node
     }
-    at = plain_end(text, begin, true, false)
-    if at == begin { fail std.Malformed { at } }
-    plain_scalar(mut tree, text[begin..at].trim().clone(), begin)?
+    id
 }
 
-priv fn sequence(text: str) -> bool {
-    !text.is_empty() && text.byte(0) == 45 && (text.len() == 1 || yaml_space(text.byte(1)))
-}
-
-priv fn block_scalar(mut tree: YamlTree, lines: Vec<Line>, mut at: u64, header: str, offset: u64, parent: u64) -> u64 fails { std.Malformed } {
-    let folded = header.byte(0) == 62
-    let chomp = 0u8
-    let indicator = 0u64
-    let i = 1u64
-    while i < header.len() && !yaml_space(header.byte(i)) {
-        let c = header.byte(i)
-        if (c == 43 || c == 45) && chomp == 0 { chomp = c }
-        else if c >= 49 && c <= 57 && indicator == 0 { indicator = c.to_u64() - 48 }
-        else { fail std.Malformed { at: offset + i } }
-        i = i + 1
-    }
-    skip_space(header, mut i)
-    if i < header.len() && header.byte(i) != 35 { fail std.Malformed { at: offset + i } }
-    let indent = parent + indicator
-    if indicator == 0 {
-        let first = at
-        while first < lines.len() && lines[first].indent == lines[first].text.len() { first = first + 1 }
-        if first < lines.len() && lines[first].indent > parent { indent = lines[first].indent }
-        else { indent = parent + 1 }
-    }
-    let value = ""
-    let pending = 0u64
-    let previous = false
-    let previous_indented = false
-    while at < lines.len() {
-        let line = lines[at]
-        let empty = line.indent == line.text.len()
-        if !empty && line.indent < indent { break }
-        if line.text.len() > indent {
-            let indented = line.indent > indent || line.text.byte(indent) == 9
-            if folded && previous && !previous_indented && !indented {
-                if pending == 1 { value.push(" ") }
-                else { for _ in 1..pending { value.push("\n") } }
-            } else { for _ in 0..pending { value.push("\n") } }
-            pending = 0
-            value.push(line.text[indent..line.text.len()])
-            previous = true
-            previous_indented = indented
+// go-yaml's reader refuses control characters.
+priv fn printable(source: str) -> bool {
+    for c in source.chars() {
+        let code: u32 = c
+        if !(code == 9 || code == 10 || code == 13 || (code >= 0x20 && code <= 0x7e) || code == 0x85
+            || (code >= 0xa0 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || code >= 0x10000
+            || code == 0xfeff) {
+            return false
         }
-        if line.newline { pending = pending + 1 }
-        at = at + 1
     }
-    if chomp == 43 { for _ in 0..pending { value.push("\n") } }
-    else if chomp != 45 && previous && pending > 0 { value.push("\n") }
-    scalar_node(mut tree, .Str, if folded { YamlStyle.Folded } else { YamlStyle.Literal }, move value, offset)
+    true
 }
 
-// The following more deeply indented lines of a plain scalar, folded into it.
-priv fn plain_continuation(lines: Vec<Line>, mut at: u64, mut value: str, indent: u64) fails { std.Malformed } {
-    let next = at
-    let blank = 0u64
-    while next < lines.len() {
-        let line = lines[next]
-        let start = line.indent
-        skip_space(line.text, mut start)
-        if start == line.text.len() {
-            blank = blank + 1
-            next = next + 1
-            continue
-        }
-        if line.indent <= indent || line.text.byte(start) == 35 { return }
-        let rest = line.text[start..line.text.len()]
-        if mapping_colon(rest) < rest.len() { fail std.Malformed { at: line.offset + start } }
-        let end = plain_end(rest, 0, false, false)
-        if blank == 0 { value.push(" ") }
-        else { for _ in 0..blank { value.push("\n") } }
-        value.push(rest[0..end].trim())
-        blank = 0
-        next = next + 1
-        at = next
-        if end < rest.len() { return }
+pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
+    if !printable(source) { fail YamlFault { message: "yaml: control characters are not allowed" } }
+    let parser = YamlParser {
+        scanner: scanner(source), states: Vec.new<State>(), marks: Vec.new<Mark>(), handles: Map.new<str, str>(),
     }
-}
-
-priv fn inline_value(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, rest: str, offset: u64, indent: u64, depth: u64) -> u64 fails { std.Malformed } {
-    let first = rest.byte(0)
-    if first == 124 || first == 62 {
-        block_scalar(mut tree, lines, mut at, rest, offset, indent)?
-    } else if first == 91 || first == 123 || first == 34 || first == 39 {
-        let end = offset
-        let node = flow_value(mut tree, source, mut end, depth)?
-        while at < lines.len() && lines[at].offset < end { at = at + 1 }
-        let last = lines[at - 1]
-        let limit = last.offset + last.text.len()
-        let tail = end
-        while tail < limit && yaml_space(source.byte(tail)) { tail = tail + 1 }
-        if tail < limit && (tail == end || source.byte(tail) != 35) { fail std.Malformed { at: tail } }
-        node
+    let c = Composer {
+        parser: move parser, tree: YamlTree { nodes: Vec.new<YamlNode>(), root: 0, empty: false },
+        anchors: Set.new<str>(),
+    }
+    let first = next_event(mut c.parser)?
+    if first.kind == .StreamEnd {
+        c.tree.nodes.push(YamlNode {
+            kind: .Map, style: .Flow, value: "", at: 0, line: 1, column: 1, items: Vec.new<u64>(),
+        })
+        c.tree.empty = true
     } else {
-        let end = plain_end(rest, 0, false, false)
-        let value = rest[0..end].trim().clone()
-        if end == rest.len() { plain_continuation(lines, mut at, mut value, indent)? }
-        plain_scalar(mut tree, move value, offset)?
+        let content = next_event(mut c.parser)?
+        c.tree.root = compose_node(mut c, move content, 0)?
+        // Later documents are not read, but the first has to end cleanly.
+        let _ = next_event(mut c.parser)?
     }
-}
-
-priv fn block_item(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, start: u64, line: Line, array: bool, indent: u64, depth: u64) -> u64 fails { std.Malformed } {
-    let pos = start
-    skip_space(line.text, mut pos)
-    let rest = line.text[pos..line.text.len()]
-    if rest.is_empty() || rest.starts_with("#") {
-        skip_lines(lines, mut at)
-        if at < lines.len() && (lines[at].indent > indent || (!array && lines[at].indent == indent && sequence(lines[at].text[indent..lines[at].text.len()]))) {
-            block(mut tree, source, lines, mut at, depth + 1)?
-        } else {
-            // go-yaml marks an omitted value just after the `:` or `-`.
-            scalar_node(mut tree, .Null, .Plain, "", line.offset + start)
-        }
-    } else if array && sequence(rest) {
-        // `- - x`: a sequence whose first item shares the line.
-        if depth == 127 { fail std.Malformed { at: line.offset + pos } }
-        let node = collection(mut tree, .Seq, .Plain, line.offset + pos)
-        let first = block_item(mut tree, source, lines, mut at, pos + 1, line, true, pos, depth + 1)?
-        append(mut tree, node, first)
-        skip_lines(lines, mut at)
-        while at < lines.len() && lines[at].indent == pos && sequence(lines[at].text[pos..lines[at].text.len()]) {
-            let next = lines[at]
-            at = at + 1
-            let child = block_item(mut tree, source, lines, mut at, pos + 1, next, true, pos, depth + 1)?
-            append(mut tree, node, child)
-            skip_lines(lines, mut at)
-        }
-        node
-    } else if array && mapping_colon(rest) < rest.len() {
-        if depth == 127 { fail std.Malformed { at: line.offset + pos } }
-        let node = collection(mut tree, .Map, .Plain, line.offset + pos)
-        mapping_item(mut tree, node, source, lines, mut at, line, pos, depth + 1)?
-        skip_lines(lines, mut at)
-        while at < lines.len() && lines[at].indent == pos {
-            let next = lines[at]
-            at = at + 1
-            mapping_item(mut tree, node, source, lines, mut at, next, pos, depth + 1)?
-            skip_lines(lines, mut at)
-        }
-        node
-    } else {
-        inline_value(mut tree, source, lines, mut at, rest, line.offset + pos, indent, depth)?
-    }
-}
-
-priv fn mapping_item(mut tree: YamlTree, node: u64, source: str, lines: Vec<Line>, mut at: u64, line: Line, indent: u64, depth: u64) fails { std.Malformed } {
-    let text = line.text[indent..line.text.len()]
-    let colon = mapping_colon(text)
-    if colon == 0 || colon == text.len() { fail std.Malformed { at: line.offset + indent } }
-    let raw_key = text[0..colon].trim()
-    if raw_key.starts_with("\"") || raw_key.starts_with("'") {
-        let end = 0u64
-        let key = quoted(raw_key, mut end, line.offset + indent)?
-        if end != raw_key.len() { fail std.Malformed { at: line.offset + indent + end } }
-        let id = scalar_node(mut tree, .Str, quote_style(raw_key.byte(0)), move key, line.offset + indent)
-        append(mut tree, node, id)
-    } else {
-        let id = plain_scalar(mut tree, raw_key.clone(), line.offset + indent)?
-        append(mut tree, node, id)
-    }
-    let value = block_item(mut tree, source, lines, mut at, indent + colon + 1, line, false, indent, depth)?
-    append(mut tree, node, value)
-}
-
-priv fn block(mut tree: YamlTree, source: str, lines: Vec<Line>, mut at: u64, depth: u64) -> u64 fails { std.Malformed } {
-    let first = lines[at]
-    let indent = first.indent
-    let text = first.text[indent..first.text.len()]
-    if depth == 128 || (indent == 0 && (text.trim() == "---" || text.trim() == "...")) {
-        fail std.Malformed { at: first.offset + indent }
-    }
-    let array = sequence(text)
-    if !array && mapping_colon(text) == text.len() {
-        at = at + 1
-        return inline_value(mut tree, source, lines, mut at, text, first.offset + indent, indent, depth)?
-    }
-    let node = collection(mut tree, if array { YamlKind.Seq } else { YamlKind.Map }, .Plain, first.offset + indent)
-    while at < lines.len() && lines[at].indent == indent {
-        let line = lines[at]
-        let item = line.text[indent..line.text.len()]
-        if array && !sequence(item) { break }
-        at = at + 1
-        if array {
-            let child = block_item(mut tree, source, lines, mut at, indent + 1, line, true, indent, depth)?
-            append(mut tree, node, child)
-        } else {
-            mapping_item(mut tree, node, source, lines, mut at, line, indent, depth)?
-        }
-        skip_lines(lines, mut at)
-    }
-    node
-}
-
-pub fn parse_yaml(source: str) -> YamlTree fails { std.Malformed } {
-    let lines = Vec.new<Line>()
-    let offset = 0u64
-    while offset < source.len() {
-        let end = source.find_from("\n", offset) ?? source.len()
-        let newline = end < source.len()
-        let content_end = if end > offset && source.byte(end - 1) == 13 { end - 1 } else { end }
-        let text = source[offset..content_end].clone()
-        let indent = 0u64
-        while indent < text.len() && text.byte(indent) == 32 { indent = indent + 1 }
-        lines.push(Line { indent, offset, text: move text, newline })
-        offset = if newline { end + 1 } else { end }
-    }
-    let at = 0u64
-    skip_lines(lines, mut at)
-    if at < lines.len() && lines[at].indent == 0 && lines[at].text.trim() == "---" {
-        at = at + 1
-        skip_lines(lines, mut at)
-    }
-    let tree = YamlTree { nodes: Vec.new<YamlNode>(), root: 0, empty: false }
-    if at == lines.len() {
-        tree.root = collection(mut tree, .Map, .Flow, 0)
-        tree.empty = true
-        return tree
-    }
-    tree.root = block(mut tree, source, lines, mut at, 0)?
-    skip_lines(lines, mut at)
-    if at != lines.len() { fail std.Malformed { at: lines[at].offset + lines[at].indent } }
+    let Composer { tree, .. } = move c
     tree
 }
 
 priv fn write_node(mut out: std.json.Writer, tree: YamlTree, id: u64) {
     let node = tree.nodes[id]
     match node.kind {
-        .Null => out.null(),
+        .Null | .Alias => out.null(),
         .Bool => out.bool(node.value.starts_with("t") || node.value.starts_with("T")),
         .Number => {
             let text = resolve_number(node.value) ?? node.value.clone()
@@ -647,38 +752,12 @@ priv fn write_node(mut out: std.json.Writer, tree: YamlTree, id: u64) {
     }
 }
 
-pub fn yaml_json(source: str) -> str fails { std.Malformed } {
+/// The first document as JSON.
+pub fn yaml_json(source: str) -> str fails { YamlFault } {
     let tree = parse_yaml(source)?
     let out = std.json.Writer.new()
     write_node(mut out, tree, tree.root)
     std.json.Writer.finish(move out)
-}
-
-/// The diagnostic for a definition that is not valid YAML. Unterminated flow
-/// collections are worded as go-yaml words them.
-pub fn yaml_error(source: str, at: u64) -> str {
-    let open = Vec.new<(u8, u64)>()
-    let line = 0u64
-    let quote = 0u8
-    for i in 0..std.num.min(at, source.len()) {
-        let c = source.byte(i)
-        if c == 10 { line = line + 1 }
-        if quote != 0 {
-            if c == quote { quote = 0 }
-        } else if c == 34 || c == 39 {
-            quote = c
-        } else if c == 91 || c == 123 {
-            open.push((c, line))
-        } else if c == 93 || c == 125 {
-            let _ = open.pop() ?? (0u8, 0u64)
-        }
-    }
-    if at >= source.len() && !open.is_empty() {
-        let (bracket, opened) = open[open.len() - 1]
-        let expected = if bracket == 91 { "',' or ']'" } else { "',' or '}'" }
-        return "yaml: line $opened: did not find expected $expected"
-    }
-    "yaml: line ${line + 1}: could not parse the definition"
 }
 
 test "nested YAML retains exact integers and quoted strings" {
@@ -686,11 +765,16 @@ test "nested YAML retains exact integers and quoted strings" {
     assert json == r#"{"values":{"data":[9007199254740993,"false",false]}}"#
 }
 
-test "trailing document is rejected" {
-    let accepted = try { let _ = yaml_json("values: {}\n---\nvalues: {}\n")?; true } catch {
-        std.Malformed { .. } => false
+test "only the first document is read" {
+    assert yaml_json("values: {}\n---\nvalues: {a: 1}\n")? == r#"{"values":{}}"#
+}
+
+test "failures are worded and numbered as go-yaml does" {
+    let message = match try { yaml_json("values:\n  a: [hello, world\n")? } {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
     }
-    assert !accepted
+    assert message == "yaml: line 1: did not find expected ',' or ']'"
 }
 
 test "flow collections retain YAML strings and punctuation" {
@@ -708,6 +792,6 @@ test "compact nested sequences stay sequences" {
 }
 
 test "block scalars retain content, folding and chomping" {
-    let json = yaml_json("literal: |2-\r\n  # data  \r\n\r\n    deeper\r\nfolded: >\r\n  one\r\n  two\r\n\r\n  three\r\n\r\nkept: |+\r\n  last\r\n\r\n")?
-    assert json == "{\"literal\":\"# data  \\n\\n  deeper\",\"folded\":\"one two\\nthree\\n\",\"kept\":\"last\\n\\n\"}"
+    let json = yaml_json("literal: |2-\r\n    # data  \r\n\r\n      deeper\r\nfolded: >\r\n  one\r\n  two\r\n\r\n  three\r\n\r\nkept: |+\r\n  last\r\n\r\n")?
+    assert json == "{\"literal\":\"  # data  \\n\\n    deeper\",\"folded\":\"one two\\nthree\\n\",\"kept\":\"last\\n\\n\"}"
 }

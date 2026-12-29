@@ -14,6 +14,8 @@ pub struct Cell {
     items: Vec<u64> = [],
     // A string that has no source spelling and is quoted only if it must be.
     fresh: bool = false,
+    // The anchor and explicit tag written before the node.
+    prefix: str = "",
 }
 
 pub struct Document {
@@ -137,11 +139,17 @@ priv fn convert(mut doc: Document, tree: YamlTree, source: str, id: u64, flow: b
             items.push(child)
         }
     }
-    add_cell(mut doc, Cell { kind, style, value: tree.nodes[id].value.clone(), items: move items })
+    let prefix = ""
+    if !tree.nodes[id].anchor.is_empty() { prefix.push("&${tree.nodes[id].anchor}") }
+    if !tree.nodes[id].tag.is_empty() {
+        if !prefix.is_empty() { prefix.push(" ") }
+        prefix.push(tree.nodes[id].tag)
+    }
+    add_cell(mut doc, Cell { kind, style, value: tree.nodes[id].value.clone(), items: move items, prefix: move prefix })
 }
 
 /// The document of `source`, ready to be edited and written back.
-pub fn read_document(source: str) -> Document fails { std.Malformed } {
+pub fn read_document(source: str) -> Document fails { YamlFault } {
     let tree = parse_yaml(source)?
     let doc = Document { cells: Vec.new<Cell>(), root: 0, foot: "" }
     doc.root = convert(mut doc, tree, source, tree.root, false)
@@ -230,6 +238,15 @@ priv fn is_block(doc: Document, id: u64) -> bool {
 // its own final newline.
 priv fn inline_cell(mut out: str, doc: Document, id: u64, indent: u64, step: u64, flow: bool) -> bool {
     let cell = doc.cells[id]
+    if !cell.prefix.is_empty() {
+        out.push(cell.prefix)
+        if !(cell.kind == .Null && cell.value.is_empty()) { out.push(" ") }
+    }
+    if cell.kind == .Alias {
+        out.push("*")
+        out.push(cell.value)
+        return false
+    }
     if cell.kind == .Map || cell.kind == .Seq {
         let map = cell.kind == .Map
         out.push(if map { "{" } else { "[" })
@@ -311,6 +328,10 @@ priv fn block_cell(mut out: str, doc: Document, id: u64, indent: u64, step: u64,
             let _ = inline_cell(mut out, doc, cell.items[i * 2], indent, step, false)
             out.push(":")
             if is_block(doc, value) {
+                if !doc.cells[value].prefix.is_empty() {
+                    out.push(" ")
+                    out.push(doc.cells[value].prefix)
+                }
                 line_note(mut out, key.line)
                 out.push("\n")
                 block_cell(mut out, doc, value, deeper, step, false)
@@ -337,6 +358,12 @@ priv fn block_cell(mut out: str, doc: Document, id: u64, indent: u64, step: u64,
         out.push("-")
         if is_block(doc, item) {
             out.push(" ")
+            if !element.prefix.is_empty() {
+                out.push(element.prefix)
+                out.push("\n")
+                block_cell(mut out, doc, item, indent + 2, step, false)
+                continue
+            }
             block_cell(mut out, doc, item, indent + 2, step, true)
         } else {
             out.push(" ")

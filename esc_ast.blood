@@ -142,21 +142,6 @@ priv fn lines_of(source: str) -> Lines {
     out
 }
 
-// The line and column go-yaml gives the byte offset: columns count characters.
-priv fn mark(source: str, lines: Lines, at: u64) -> (u64, u64) {
-    let low = 0u64
-    let high = lines.starts.len()
-    while high - low > 1 {
-        let middle = (low + high) / 2
-        if lines.starts[middle] <= at { low = middle } else { high = middle }
-    }
-    let column = 1u64
-    for i in lines.starts[low]..at {
-        if (source.byte(i) & 0xc0) != 0x80 { column = column + 1 }
-    }
-    (low + 1, column)
-}
-
 // positionIndex.pos, including that it gives the last line no byte offset and
 // treats the column as a display width on lines that are not ASCII.
 priv fn position(source: str, lines: Lines, line: u64, column: u64) -> Pos {
@@ -193,13 +178,13 @@ struct Reader {
 
 priv fn node_end(r: Reader, id: u64) -> Pos {
     let node = r.tree.nodes[id]
-    if (node.kind == .Seq || node.kind == .Map) && !node.items.is_empty() {
-        return node_end(r, node.items[node.items.len() - 1])
-    }
-    let (line, column) = mark(r.source, r.lines, node.at)
-    if node.kind == .Seq || node.kind == .Map { return position(r.source, r.lines, line, column) }
+    let collection = node.kind == .Seq || node.kind == .Map
+    if collection && !node.items.is_empty() { return node_end(r, node.items[node.items.len() - 1]) }
+    let line = node.line
+    let column = node.column
+    if collection { return position(r.source, r.lines, line, column) }
     let length = node.value.len()
-    if node.style == .Literal {
+    if node.style == .Literal && node.tag.is_empty() {
         let last = 0u64
         for i in 0..node.value.len() {
             if node.value.byte(i) == 10 {
@@ -208,20 +193,22 @@ priv fn node_end(r: Reader, id: u64) -> Pos {
             }
         }
         length = node.value.len() - last
+    } else if node.style == .Plain && !node.tag.is_empty() {
+        column = column + node.tag.len() + 1
     }
     position(r.source, r.lines, line, column + length)
 }
 
 priv fn node_span(r: Reader, id: u64) -> Option<Span> {
-    let (line, column) = mark(r.source, r.lines, r.tree.nodes[id].at)
-    .Some(Span { file: r.file, begin: position(r.source, r.lines, line, column), end: node_end(r, id) })
+    let node = r.tree.nodes[id]
+    .Some(Span { file: r.file, begin: position(r.source, r.lines, node.line, node.column), end: node_end(r, id) })
 }
 
 // The span of bytes `start..end` of a scalar's value, where the source spells
 // the value as it is.
 priv fn scalar_span(r: Reader, id: u64, start: u64, end: u64) -> Option<Span> {
     let node = r.tree.nodes[id]
-    if node.style != .Plain { return .None }
+    if node.style != .Plain && node.style != .Flow { return .None }
     let whole = node_span(r, id) ?? { return .None }
     if whole.begin.line != whole.end.line { return .None }
     let value = node.value
@@ -300,6 +287,10 @@ priv fn parse_expr(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64
     }
     let kind = r.tree.nodes[yaml].kind
     let span = node_span(r, yaml)
+    if !r.tree.nodes[yaml].problem.is_empty() {
+        r.failed = true
+        r.diags.push(Diag { summary: r.tree.nodes[yaml].problem.clone(), span, path: path.clone() })
+    }
     match kind {
         .Null => add(mut ast, Node { kind: .Null, span, path: path.clone() }),
         .Bool => {
@@ -321,6 +312,11 @@ priv fn parse_expr(mut r: Reader, mut ast: Ast, yaml: u64, path: str, depth: u64
             add(mut ast, Node { kind: .Array, span, path: path.clone(), items: move items })
         },
         .Map => parse_object(mut r, mut ast, yaml, path, depth),
+        .Alias => {
+            r.failed = true
+            r.diags.push(Diag { summary: "alias nodes are not supported", span, path: path.clone() })
+            add(mut ast, Node { kind: .Null, span, path: path.clone() })
+        },
     }
 }
 
@@ -681,7 +677,7 @@ pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Optio
     let tree = match parsed {
         .Ok(tree) => tree.clone(),
         .Err(e) => {
-            diags.push(Diag { summary: yaml_error(source, e.at) })
+            diags.push(Diag { summary: e.message.clone() })
             return .None
         },
     }
