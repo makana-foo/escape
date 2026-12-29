@@ -1,0 +1,450 @@
+namespace esc_grammar
+
+// Draws definitions from the whole ESC grammar: every top-level field, every builtin of upstream's
+// ast/expr.go in each of its forms, property accesses, and the YAML styles they can be written in.
+// Most draws are well typed, so that evaluation is reached; some are deliberately not.
+
+// How deep expressions nest.
+priv const DEPTH: u64 = 4
+
+priv const NAMES: [str; 10] = ["a", "b", "c", "d_1", "open", "key.with.dots", "spaced key", "0", "é", "A"]
+
+// Text that YAML, interpolation or a builtin could misread.
+priv const TEXTS: [str; 34] = [
+    "", "x", "hello", "two words", " padded ", "null", "~", "true", "False", "yes", "12", "0777", "0x1F", "0o17", "0b11", "1_000",
+    "-0", "1.50", "1e3", ".5", "2024-01-01", "a: b", "- x", "#c", "it's", "say \"hi\"", "back\\slash", "tab\there", "one\ntwo",
+    "世界", "<&>", "$$$${literal}", "{\"k\":[1,null]}", "aGVsbG8=",
+]
+
+priv const NUMBERS: [str; 14] = [
+    "0", "1", "-7", "+3", "0777", "0x1F", "0o17", "0b11", "1_000", "1.50", "1e3", "-0.0", "9007199254740993", "123456789012345678901234567890",
+]
+
+priv const LITERALS: [str; 9] = ["null", "~", "", "true", "True", "FALSE", "no", ".inf", "2001-01-01"]
+
+/// How a string is written.
+@derive(Copy)
+enum Quoting { Single, Double, Block }
+
+struct Writer {
+    out: str,
+    // Keys declared so far at the top of `values`, which references mostly name.
+    known: Vec<str>,
+}
+
+priv fn indent(mut w: Writer, width: u64) { for _ in 0..width { w.out.push(" ") } }
+
+priv fn double_quoted(text: str) -> str { std.json.encode(text) }
+
+priv fn single_quoted(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+// Whether the text can be written without quotes and read back as the same string.
+priv fn is_word(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') { return false }
+    }
+    !(text is "null" | "true" | "True" | "False" | "yes" | "no")
+}
+
+// A string in a drawn style. `flow` leaves no room for a block scalar.
+priv fn string(mut t: std.Tape, mut w: Writer, text: str, width: u64, flow: bool) {
+    let style = match t.pick(4) {
+        0 | 1 => Quoting.Double,
+        2 => Quoting.Single,
+        _ => Quoting.Block,
+    }
+    let printable = !text.contains("\n") && !text.contains("\t")
+    if is_word(text) && t.bool() { w.out.push(text); return }
+    match style {
+        .Single if printable => w.out.push(single_quoted(text)),
+        .Block if !flow && !text.is_empty() && !text.starts_with(" ") => {
+            w.out.push(if t.bool() { "|" } else { ">" })
+            w.out.push(match t.pick(3) { 0 => "-", 1 => "", _ => "+" })
+            if t.bool() { w.out.push(" # note") }
+            for line in text.split("\n") {
+                w.out.push("\n")
+                indent(mut w, width + 2)
+                w.out.push(line)
+            }
+        },
+        _ => w.out.push(double_quoted(text)),
+    }
+}
+
+priv fn name(mut t: std.Tape) -> str { NAMES[t.pick(10)].clone() }
+
+// A property access without its `${` and `}`.
+priv fn access(mut t: std.Tape, w: Writer) -> str {
+    let out = match t.pick(8) {
+        0 => "context.pulumi.user.id",
+        1 => "context.${if t.bool() { "rootEnvironment" } else { "currentEnvironment" }}.name",
+        2 => "imports.${NAMES[t.pick(4)]}",
+        3 => "environments.project.${NAMES[t.pick(4)]}",
+        _ => {
+            let root = if !w.known.is_empty() && t.pick(8) != 0 { w.known[t.pick(w.known.len())].clone() } else { name(mut t) }
+            if is_word(root) { root } else { "[\"$root\"]" }
+        },
+    }
+    for _ in 0..t.pick(3) {
+        match t.pick(4) {
+            0 => out.push("[${t.pick(3)}]"),
+            1 => out.push("[\"${name(mut t)}\"]"),
+            _ => out.push(".${NAMES[t.pick(4)]}"),
+        }
+    }
+    // Every way an access can be broken.
+    match t.pick(24) {
+        1 => out.push("[-1]"),
+        2 => out.push("[\"open"),
+        3 => out.push("[1"),
+        4 => out.push(".."),
+        5 => out.push("[\"\"]"),
+        6 => out.push("[x]"),
+        7 => out.push(" "),
+        8 => out.push("[\"a\\\"b\"]"),
+        _ => (),
+    }
+    out
+}
+
+priv fn interpolated(mut t: std.Tape, w: Writer) -> str {
+    let out = ""
+    if t.bool() { out.push(TEXTS[1 + t.pick(3)]) }
+    for _ in 0..t.uint_span(1, 3) {
+        out.push("$${${access(mut t, w)}")
+        if t.pick(24) != 1 { out.push("}") }
+        match t.pick(4) {
+            1 => out.push("$$$$"),
+            2 => out.push(" and "),
+            3 => out.push("$$"),
+            _ => (),
+        }
+    }
+    out
+}
+
+// Whether the next node is written in flow style, which its children then have to be too.
+priv fn flowing(mut t: std.Tape, flow: bool) -> bool { flow || t.pick(3) == 1 }
+
+// A collection being written.
+@derive(Copy)
+struct Frame {
+    map: bool,
+    inline: bool,
+    // The indentation of its entries, and of what they hold.
+    width: u64,
+    inner: u64,
+}
+
+priv fn begin(mut t: std.Tape, mut w: Writer, map: bool, count: u64, width: u64, flow: bool) -> Frame {
+    let inline = flowing(mut t, flow) || count == 0
+    if inline { w.out.push(if map { "{" } else { "[" }) }
+    Frame { map, inline, width, inner: width + 2 }
+}
+
+priv fn end(mut w: Writer, f: Frame) { if f.inline { w.out.push(if f.map { "}" } else { "]" }) } }
+
+// Moves to entry `i`, after what separates it from the one before.
+priv fn entry(mut t: std.Tape, mut w: Writer, f: Frame, i: u64) {
+    if f.inline {
+        if i != 0 { w.out.push(", ") }
+        return
+    }
+    w.out.push("\n")
+    if t.pick(12) == 1 {
+        indent(mut w, f.width)
+        w.out.push("# note\n")
+    }
+    indent(mut w, f.width)
+    if !f.map { w.out.push("- ") }
+}
+
+priv fn key(mut t: std.Tape, mut w: Writer, f: Frame, i: u64, name: str) {
+    entry(mut t, mut w, f, i)
+    if is_word(name) || name.starts_with("fn::") { w.out.push(name) }
+    else { w.out.push(if t.bool() { double_quoted(name) } else { single_quoted(name) }) }
+    w.out.push(": ")
+}
+
+// A JSON schema for `fn::validate`.
+priv fn schema(mut t: std.Tape, mut w: Writer) {
+    w.out.push(match t.pick(12) {
+        0 => "{type: string}",
+        1 => "{type: number, minimum: 1, multipleOf: 0.5}",
+        2 => "{type: array, items: {type: string}, maxItems: 2}",
+        3 => "{type: object, properties: {a: {type: string}}, required: [a], additionalProperties: false}",
+        4 => "{anyOf: [{type: string}, {type: number}]}",
+        5 => "{oneOf: [{type: string}, {const: x}]}",
+        6 => "{enum: [x, 1, null]}",
+        7 => "{type: string, pattern: \"^h\", minLength: 2}",
+        8 => "{$$defs: {s: {type: string}}, $$ref: \"#/$$defs/s\"}",
+        9 => "{type: array, prefixItems: [{type: string}], items: false}",
+        10 => "{type: 7}",
+        _ => "{$$ref: elsewhere}",
+    })
+}
+
+priv fn provider_name(mut t: std.Tape) -> str {
+    match t.pick(8) { 1 => "error", 2 => "secret-wrapper", 3 => "missing", 4 => "schema", _ => "test" }
+}
+
+priv fn rotator_name(mut t: std.Tape) -> str { match t.pick(6) { 1 => "echo", 2 => "missing", _ => "swap" } }
+
+priv fn rotator_state(mut t: std.Tape, mut w: Writer) {
+    w.out.push(match t.pick(5) {
+        1 => "null",
+        2 => "{a: x, b: {fn::secret: y}}",
+        3 => "{current: x, previous: y}",
+        4 => "7",
+        _ => "{a: x, b: y}",
+    })
+}
+
+priv fn rotator_inputs(mut t: std.Tape, mut w: Writer) { w.out.push(if t.bool() { "{next: z}" } else { "{}" }) }
+
+priv const BASE64: [str; 7] = ["aGVsbG8=", "aGVsbG8", "YQ==", "YR==", "Y Q=", "/+8=", ""]
+
+priv const JSON: [str; 10] = ["{\"k\":[1,null]}", "[]", "7", "\"s\"", "{", "", "1 2", "{\"a\":1,\"a\":2}", "1.0", "nul"]
+
+priv const CIPHERTEXTS: [str; 4] = ["ZXNjeAAAAAHo9e705fKyKo30VQ==", "ZXNjeAAAAAHo9e705fKyKo30VR==", "bad", "AAAA"]
+
+priv const CALLS: [str; 14] = [
+    "fn::toJSON", "fn::toYAML", "fn::toString", "fn::final", "fn::toBase64", "fn::fromBase64", "fn::fromJSON", "fn::secret",
+    "fn::join", "fn::split", "fn::concat", "fn::open", "fn::rotate", "fn::validate",
+]
+
+// Every builtin with an argument of its own shape, then calls that are wrong.
+priv fn builtin(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
+    let which = t.pick(18)
+    // Reserved but unknown, and a call beside another key.
+    if which == 17 {
+        let alone = t.bool()
+        let f = begin(mut t, mut w, true, 1, width, flow)
+        key(mut t, mut w, f, 0, if alone { "fn::unknown" } else { "fn::toJSON" })
+        w.out.push("x")
+        if !alone {
+            key(mut t, mut w, f, 1, "a")
+            w.out.push("x")
+        }
+        end(mut w, f)
+        return
+    }
+    let name = match which {
+        14 => "fn::open::${provider_name(mut t)}",
+        15 => "fn::rotate::${rotator_name(mut t)}",
+        16 => CALLS[t.pick(14)].clone(),
+        _ => CALLS[which].clone(),
+    }
+    let f = begin(mut t, mut w, true, 1, width, flow)
+    key(mut t, mut w, f, 0, name)
+    match which {
+        0 | 1 | 2 | 3 | 16 => expression(mut t, mut w, f.inner, f.inline, depth + 1),
+        4 => text(mut t, mut w, f.inner, f.inline, depth),
+        5 => string(mut t, mut w, BASE64[t.pick(7)], f.inner, f.inline),
+        6 => string(mut t, mut w, JSON[t.pick(10)], f.inner, f.inline),
+        7 => if t.bool() {
+            string(mut t, mut w, TEXTS[t.pick(34)], f.inner, f.inline)
+        } else {
+            let sealed = begin(mut t, mut w, true, 1, f.inner, f.inline)
+            key(mut t, mut w, sealed, 0, "ciphertext")
+            w.out.push(CIPHERTEXTS[t.pick(4)])
+            end(mut w, sealed)
+        },
+        8 | 9 => delimited(mut t, mut w, which == 8, f.inner, f.inline, depth),
+        10 => {
+            let count = t.pick(3)
+            let outer = begin(mut t, mut w, false, count, f.inner, f.inline)
+            for i in 0..count {
+                entry(mut t, mut w, outer, i)
+                array(mut t, mut w, t.pick(3), outer.inner, outer.inline, depth)
+            }
+            end(mut w, outer)
+        },
+        11 => {
+            let call = begin(mut t, mut w, true, 2, f.inner, f.inline)
+            key(mut t, mut w, call, 0, "provider")
+            w.out.push(provider_name(mut t))
+            key(mut t, mut w, call, 1, "inputs")
+            object(mut t, mut w, call.inner, call.inline, depth + 1)
+            end(mut w, call)
+        },
+        12 | 15 => {
+            let call = begin(mut t, mut w, true, 2, f.inner, f.inline)
+            let at = 0u64
+            if which == 12 {
+                key(mut t, mut w, call, 0, "provider")
+                w.out.push(rotator_name(mut t))
+                at = 1
+            }
+            key(mut t, mut w, call, at, "inputs")
+            rotator_inputs(mut t, mut w)
+            key(mut t, mut w, call, at + 1, "state")
+            rotator_state(mut t, mut w)
+            end(mut w, call)
+        },
+        13 => {
+            let call = begin(mut t, mut w, true, 2, f.inner, f.inline)
+            key(mut t, mut w, call, 0, "schema")
+            schema(mut t, mut w)
+            key(mut t, mut w, call, 1, "value")
+            expression(mut t, mut w, call.inner, call.inline, depth + 1)
+            end(mut w, call)
+        },
+        _ => object(mut t, mut w, f.inner, f.inline, depth + 1),
+    }
+    end(mut w, f)
+}
+
+// The arguments of `fn::join` and `fn::split`: a delimiter, then strings or a string.
+priv fn delimited(mut t: std.Tape, mut w: Writer, joining: bool, width: u64, flow: bool, depth: u64) {
+    let f = begin(mut t, mut w, false, 2, width, flow)
+    entry(mut t, mut w, f, 0)
+    string(mut t, mut w, [",", "", "l"][t.pick(3)], f.inner, f.inline)
+    entry(mut t, mut w, f, 1)
+    if joining {
+        let count = t.pick(4)
+        let parts = begin(mut t, mut w, false, count, f.inner, f.inline)
+        for i in 0..count {
+            entry(mut t, mut w, parts, i)
+            text(mut t, mut w, parts.inner, parts.inline, depth)
+        }
+        end(mut w, parts)
+    } else {
+        text(mut t, mut w, f.inner, f.inline, depth)
+    }
+    if t.pick(12) == 1 {
+        entry(mut t, mut w, f, 2)
+        w.out.push("extra")
+    }
+    end(mut w, f)
+}
+
+// An expression whose value is a string.
+priv fn text(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
+    if depth < DEPTH && t.pick(6) == 1 {
+        let f = begin(mut t, mut w, true, 1, width, flow)
+        key(mut t, mut w, f, 0, "fn::toString")
+        expression(mut t, mut w, f.inner, f.inline, depth + 1)
+        end(mut w, f)
+    } else if t.pick(3) == 1 {
+        string(mut t, mut w, interpolated(mut t, w), width, flow)
+    } else {
+        string(mut t, mut w, TEXTS[t.pick(34)], width, flow)
+    }
+}
+
+priv fn array(mut t: std.Tape, mut w: Writer, count: u64, width: u64, flow: bool, depth: u64) {
+    let f = begin(mut t, mut w, false, count, width, flow)
+    for i in 0..count {
+        entry(mut t, mut w, f, i)
+        expression(mut t, mut w, f.inner, f.inline, depth + 1)
+    }
+    end(mut w, f)
+}
+
+priv fn object(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
+    let keys = Vec.new<str>()
+    for _ in 0..t.pick(4) {
+        let drawn = name(mut t)
+        // Repeated keys are an error, so they are kept rare.
+        if !keys.contains(drawn) || t.pick(16) == 1 { keys.push(move drawn) }
+    }
+    let f = begin(mut t, mut w, true, keys.len(), width, flow)
+    for i in 0..keys.len() {
+        key(mut t, mut w, f, i, keys[i])
+        expression(mut t, mut w, f.inner, f.inline, depth + 1)
+    }
+    end(mut w, f)
+}
+
+priv fn expression(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u64) {
+    match t.pick(if depth >= DEPTH { 5 } else { 10 }) {
+        0 => string(mut t, mut w, TEXTS[t.pick(34)], width, flow),
+        1 => w.out.push(NUMBERS[t.pick(14)]),
+        2 => {
+            let literal = LITERALS[t.pick(9)]
+            // An absent value inside a flow sequence would not be an element.
+            w.out.push(if literal.is_empty() && flow { "null" } else { literal })
+        },
+        3 => string(mut t, mut w, "$${${access(mut t, w)}}", width, flow),
+        4 => match t.pick(12) {
+            // Tags, and the YAML that ESC refuses.
+            0 => w.out.push("!!str 12"),
+            1 => w.out.push("!!int 12"),
+            2 => w.out.push("!!int x"),
+            3 => w.out.push("!custom v"),
+            4 => w.out.push("&anchor v"),
+            5 => w.out.push("*anchor"),
+            _ => string(mut t, mut w, interpolated(mut t, w), width, flow),
+        },
+        5 | 6 => object(mut t, mut w, width, flow, depth),
+        7 => array(mut t, mut w, t.pick(4), width, flow, depth),
+        _ => builtin(mut t, mut w, width, flow, depth),
+    }
+}
+
+priv fn imports(mut t: std.Tape, mut w: Writer) {
+    w.out.push("imports:")
+    if t.pick(16) == 1 { w.out.push(" x\n"); return }
+    let count = t.pick(4)
+    if count == 0 { w.out.push(" []\n"); return }
+    for _ in 0..count {
+        w.out.push("\n  - ")
+        w.out.push(match t.pick(12) {
+            1 => "a: {merge: false}",
+            2 => "b: {merge: true}",
+            3 => "{c: {merge: x}}",
+            4 => "[a]",
+            5 => "a: 1",
+            6 => "syntax",
+            7 => "a: {}",
+            _ => NAMES[t.pick(4)].clone(),
+        })
+    }
+    w.out.push("\n")
+}
+
+priv fn values(mut t: std.Tape, mut w: Writer) {
+    w.out.push("values:")
+    let keys = Vec.new<str>()
+    for _ in 0..t.uint_span(1, 6) {
+        let key = match t.pick(16) {
+            1 => "environmentVariables",
+            2 => "files",
+            3 => "pulumiConfig",
+            4 => ["imports", "context", "environments"][t.pick(3)].clone(),
+            5 => "fn::toJSON",
+            _ => name(mut t),
+        }
+        if !keys.contains(key) || t.pick(16) == 1 { keys.push(move key) }
+    }
+    w.known = keys.clone()
+    for key in keys {
+        w.out.push("\n  ")
+        w.out.push(if is_word(key) || key.starts_with("fn::") { key.clone() } else { double_quoted(key) })
+        w.out.push(": ")
+        expression(mut t, mut w, 4, false, 0)
+        if t.pick(12) == 1 { w.out.push("\n  # note") }
+    }
+    w.out.push("\n")
+}
+
+/// Draws one definition.
+pub fn definition(mut t: std.Tape) -> str {
+    let w = Writer { out: "", known: [] }
+    if t.pick(12) == 1 { w.out.push("# header\n") }
+    if t.pick(12) == 1 { w.out.push("---\n") }
+    if t.pick(8) == 1 { w.out.push(if t.pick(4) == 1 { "description: [x]\n" } else { "description: about\n" }) }
+    if t.pick(4) == 1 { imports(mut t, mut w) }
+    if t.pick(24) != 1 { values(mut t, mut w) }
+    match t.pick(24) {
+        1 => w.out.push("unknown: 1\n"),
+        2 => w.out.push("Values: {z: 1}\n"),
+        3 => w.out.push("...\n"),
+        4 => w.out.push("---\nvalues: {second: 1}\n"),
+        _ => (),
+    }
+    if t.pick(24) == 1 { w.out.replace("\n", "\r\n") } else { w.out }
+}

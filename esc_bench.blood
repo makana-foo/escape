@@ -1,0 +1,35 @@
+namespace esc_bench
+
+// `blood bench`: reading a definition, without evaluating it.
+
+// References, interpolation, builtins, flow collections and block scalars.
+priv fn document(keys: u64) -> str {
+    let out = "values:\n"
+    for i in 0..keys {
+        out.push("  k$i:\n    name: service-$i\n    port: ${8000 + i}\n    url: http://$${k0.name}:$${k0.port}/ # note\n")
+        out.push("    tags: {fn::join: [\",\", [a, b, c]]}\n    token: {fn::secret: t$i}\n    text: |\n      one\n      two\n")
+    }
+    out
+}
+
+pub fn bench_parse_yaml(mut b: std.perf.Bencher) -> u64 {
+    let source = document(200)
+    let nodes = 0u64
+    while b.step() {
+        let tree = esc.parse_yaml(source) catch { _ => return 0 }
+        nodes = nodes.wrapping_add(tree.nodes.len())
+    }
+    nodes
+}
+
+pub fn bench_load(mut b: std.perf.Bencher) -> u64 {
+    let source = document(200)
+    let nodes = 0u64
+    while b.step() {
+        let ast = esc.Ast.new()
+        let diags = Vec.new<esc.Diag>()
+        let _ = esc.load(source, "bench", mut ast, mut diags)
+        nodes = nodes.wrapping_add(ast.nodes.len() + diags.len())
+    }
+    nodes
+}

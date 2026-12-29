@@ -1,0 +1,956 @@
+namespace esc_harness
+
+// Compares this evaluator with the pinned Go one, and times both. The Go side is
+// tools/esc-reference/reference_test.go, compiled into the SDK's own test package so that it uses
+// upstream's fixture providers and loaders.
+
+priv const MODULE: str = "github.com/pulumi/pulumi/sdk/v3"
+priv const VERSION: str = "v3.283.0"
+priv const REVISION: str = "7642fa4892ea3fea59d47b1d54c40b87c85d41e2"
+priv const SUM: str = "h1:dMhvJz+ClwXqf//NOfGxpV8TJwdm1DDPQD6CiQkhxuQ="
+priv const PACKAGE: str = "go/common/esc/eval"
+priv const TOOLS: str = "tools/esc-reference"
+priv const CONTEXT: str = r#"{"pulumi":{"user":{"id":"USER_123"}}}"#
+priv const GO_VERSION: str = "1.26.12"
+priv const SECOND: u64 = 1_000_000_000
+
+/// Checks this ESC evaluator against the pinned Go evaluator.
+@derive(cli.Command)
+pub enum Task {
+    /// Install the pinned Go toolchain under ~/.local
+    Setup,
+    /// Check, test, then run every comparison except fuzzing
+    Test {
+        @cli.Command(help: "Also require identical diagnostics") exact: bool,
+    },
+    /// Compare upstream's evaluator fixtures
+    Conformance {
+        @cli.Command(positional: true, help: "Fixture names (default: all)") fixtures: Vec<str>,
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+        @cli.Command(help: "Compare symbolic checks") check: bool,
+        @cli.Command(help: "Compare rotation") rotate: bool,
+        @cli.Command(help: "Compare whole environments with expected.json") golden: bool,
+        @cli.Command(help: "Also require identical diagnostics") exact: bool,
+        @cli.Command(help: "Differences to print per case", default: "10") diffs: u64,
+    },
+    /// Compare malformed and unusual definitions
+    Syntax {
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+        @cli.Command(help: "Also require identical diagnostics") exact: bool,
+        @cli.Command(help: "Differences to print per case", default: "4") diffs: u64,
+    },
+    /// Compare rewritten documents after go-yaml re-marshals both
+    Emit {
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+    },
+    /// Compare secret rewriting with upstream's crypt corpus
+    Crypt {
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+    },
+    /// Compare generated and mutated definitions, shrinking any failure
+    Fuzz {
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+        @cli.Command(help: "Definitions to try", default: "8000") count: u64,
+        @cli.Command(help: "Seed", default: "1") seed: u64,
+        @cli.Command(help: "Replay one bt1_ token", default: "") replay: str,
+        @cli.Command(help: "Also require identical diagnostics") exact: bool,
+    },
+    /// Time both engines on the same work
+    Bench {
+        @cli.Command(positional: true, help: "Fixture names or generated-N") workloads: Vec<str>,
+        @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
+        @cli.Command(help: "Processes per engine", default: "7") samples: u64,
+        @cli.Command(help: "Target milliseconds per sample", default: "1000") millis: u64,
+        @cli.Command(help: "Write benchmarks/results.json, results.svg and RESULTS.md") write: bool,
+    },
+}
+
+pub struct Trouble { message: str }
+
+struct Rig {
+    go: str,
+    // The SDK's eval package, holding its fixtures.
+    package: str,
+    blood: str,
+    // An empty directory, for definitions that import nothing.
+    empty: str,
+}
+
+struct Tally { passed: u64 = 0, failed: u64 = 0 }
+
+priv fn trouble(message: str) -> Trouble { Trouble { message: message.clone() } }
+
+priv fn one(message: str) -> Vec<str> { [message.clone()] }
+
+priv fn position(keys: buf<str>, key: str) -> Option<u64> {
+    for i in 0..keys.len() { if keys[i] == key { return .Some(i) } }
+    .None
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn setting(key: str, value: str) -> (str, str) { (key.clone(), value.clone()) }
+
+// Runs a program with `source` on standard input and `settings` added to the environment.
+priv fn run(program: str, args: Vec<str>, source: str, settings: Vec<(str, str)>, seconds: u64, cwd: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = cwd.clone()
+    command.timeout_ns = seconds * SECOND
+    let environment = Vec.new<str>()
+    for (key, value) in std.sys.Env.vars() {
+        let replaced = for (name, _) in settings { if name == key { break true } } else { false }
+        if !replaced { environment.push("$key=$value") }
+    }
+    for (key, value) in settings { environment.push("$key=$value") }
+    command.env = .Some(move environment)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    // A child may exit without reading all of its input.
+    let fed = try { child.write_all(std.bytes.of_str(source))? }
+    if fed is .Err(e) && !(e.kind is .BrokenPipe) {
+        std.sys.IoChild.abort(move child)
+        fail std.sys.io(e.kind, e.path)
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+priv fn succeeded(out: std.sys.Output) -> bool { out.status is .Code { code: 0 } }
+
+priv fn clipped(text: str, limit: u64) -> str {
+    if text.len() <= limit { text.clone() } else { text[0..text.floor_char_boundary(limit)].clone() }
+}
+
+// Runs a tool that has to succeed, returning what it printed.
+priv fn tool(program: str, args: Vec<str>, settings: Vec<(str, str)>, cwd: str) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let out = run(program, args, "", settings, 1800, cwd)?
+    if !succeeded(out) { fail trouble("$program ${std.text.join(args, " ")}: ${out.status}\n${out.stdout}${out.stderr}") }
+    out.stdout.clone()
+}
+
+// ---- Setup
+
+priv fn home() -> str needs { std.sys.Env } fails { Trouble } {
+    std.sys.Env.var("HOME") ?? { fail trouble("HOME is not set") }
+}
+
+priv fn setup() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let machine = tool("uname", ["-m"], [], "")?.trim().clone()
+    let (arch, sha) = match machine {
+        "x86_64" => ("amd64", "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"),
+        "aarch64" => ("arm64", "f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428"),
+        _ => fail trouble("unsupported Go architecture $machine"),
+    }
+    let prefix = "${home()?}/.local"
+    let share = "$prefix/share/escape"
+    let install = "$share/go-$GO_VERSION"
+    std.sys.Fs.make_dir_all("$prefix/bin")?
+    std.sys.Fs.make_dir_all(share)?
+    if !std.sys.Fs.exists("$install/bin/go")? {
+        let temp = std.r#test.TempDir.new_in(share, "go")?
+        let problem: Option<str> = try {
+            install_go(temp.path(), install, "go$GO_VERSION.linux-$arch.tar.gz", sha)?
+            .None
+        } catch {
+            Trouble { message } => .Some(message.clone()),
+            std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        }
+        std.r#test.TempDir.close(move temp)?
+        if problem is .Some(message) { fail trouble(message) }
+    }
+    let link = "$prefix/bin/go"
+    if std.sys.Fs.exists(link)? { std.sys.Fs.remove(link)? }
+    std.sys.Fs.symlink("$install/bin/go", link)?
+    say("go $GO_VERSION: $link")?
+}
+
+priv fn install_go(temp: str, install: str, archive: str, sha: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let file = "$temp/$archive"
+    let _ = tool("curl", ["--fail", "--silent", "--show-error", "--location", "--retry", "3", "https://go.dev/dl/$archive", "-o", file.clone()], [], "")?
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(file)?.view_of()))
+    if digest != sha { fail trouble("$archive has checksum $digest, expected $sha") }
+    let _ = tool("tar", ["-xzf", file.clone(), "-C", temp.clone()], [], "")?
+    std.sys.Fs.rename("$temp/go", install)?
+}
+
+// ---- Preparing both engines
+
+priv fn go_tool() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    if std.sys.Env.var("GO") is .Some(named) { return named.clone() }
+    let local = "${home()?}/.local/bin/go"
+    if std.sys.Fs.exists(local)? { return local }
+    "go"
+}
+
+priv fn go_settings() -> Vec<(str, str)> { [setting("GOWORK", "off"), setting("PULUMI_ACCEPT", "false")] }
+
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(.Str(text)) { text.clone() } else { "" }
+}
+
+// Go forbids overlays inside its module cache, so the verified download is copied first.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.fs_ops.walk_dir(from)? {
+        let target = "$to/${std.path.relative(from, entry.path)}"
+        if entry.is_dir { std.sys.Fs.make_dir_all(target)? }
+        else { let _ = std.sys.Fs.copy_file_with(entry.path, target, std.sys.CopyOptions {})? }
+    }
+}
+
+priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let repository = std.sys.Fs.resolve(".")?
+    let reference = "$repository/$TOOLS/reference_test.go"
+    if !std.sys.Fs.exists(reference)? { fail trouble("run this from the repository's root") }
+    let go = go_tool()?
+    let settings = go_settings()
+    let download = std.json.Value.parse(tool(go, ["mod", "download", "-json", "$MODULE@$VERSION"], settings, "")?)?
+    let origin = if download.get_view("Origin") is .Some(found) { text_at(found.to_owned(), "Hash") } else { "" }
+    if text_at(download, "Sum") != SUM || (!origin.is_empty() && origin != REVISION) {
+        fail trouble("the downloaded SDK does not match $MODULE@$VERSION ($REVISION)")
+    }
+    let module = "$temp/sdk"
+    copy_tree(text_at(download, "Dir"), module)?
+    let package = "$module/$PACKAGE"
+    let replace = std.json.object()
+    replace.push("$package/esc_reference_test.go", std.json.Value.Str(reference))
+    let overlay = std.json.object()
+    overlay.push("Replace", std.json.ObjectBuilder.finish(move replace))
+    std.sys.write_text("$temp/overlay.json", std.json.ObjectBuilder.finish(move overlay).encode())?
+    let binary = "$temp/esc-reference"
+    let _ = tool(go, ["test", "-mod=readonly", "-c", "-overlay", "$temp/overlay.json", "-o", binary.clone(), "./$PACKAGE"], settings, module)?
+    let blood = if blood_bin is .Some(path) { std.sys.Fs.resolve(path)? } else {
+        let built = "$temp/esc-blood"
+        let _ = tool(std.sys.Env.var("BLOOD") ?? "blood", ["build", "esc_fixture.main", "--release", "-o", built.clone()], [], "")?
+        built
+    }
+    let empty = "$temp/environments"
+    std.sys.Fs.make_dir_all(empty)?
+    Rig { go: move binary, package: move package, blood: move blood, empty: move empty }
+}
+
+// The definitions below `root`, by the name they are imported as.
+priv fn environments(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = std.json.object()
+    for entry in std.fs_ops.walk_dir(root)? {
+        if entry.is_dir || !entry.path.ends_with(".yaml") { continue }
+        let name = std.path.relative(root, entry.path)
+        let imported = name[0..name.len() - 5].clone()
+        out.push(imported, std.json.Value.Str(std.sys.Fs.read_text(entry.path)?))
+    }
+    std.json.ObjectBuilder.finish(move out).encode()
+}
+
+priv fn run_go(rig: Rig, name: str, root: str, repeats: u64, source: str, settings: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let all: Vec<(str, str)> = go_settings()
+    for pair in settings { all.push(pair.clone()) }
+    run(rig.go, ["--esc-reference", name.clone(), root.clone(), "$repeats"], source, all, 120, "")?
+}
+
+priv fn run_blood(rig: Rig, name: str, imports: str, repeats: u64, source: str, settings: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let all: Vec<(str, str)> = [setting("ESC_NAME", name), setting("ESC_ENVIRONMENTS", imports), setting("ESC_CONTEXT", CONTEXT)]
+    for pair in settings { all.push(pair.clone()) }
+    run(rig.blood, ["$repeats"], source, all, 120, "")?
+}
+
+// ---- Comparing documents
+
+// Members in key order. A repeated member is an error: neither engine may write one.
+priv fn canonical(value: std.json.Value) -> std.json.Value fails { Trouble } {
+    match value {
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(canonical(items[i])?) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { keys, values } => {
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
+            let out = std.json.object()
+            for i in 0..order.len() {
+                if i != 0 && keys[order[i]] == keys[order[i - 1]] { fail trouble("duplicate JSON key ${keys[order[i]]}") }
+                out.push(keys[order[i]], canonical(values[order[i]])?)
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn decode(text: str) -> std.json.Value fails { Trouble } {
+    let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(text), 1024)? } catch {
+        std.json.Bad { at, .. } => fail trouble("invalid JSON at byte $at: ${clipped(text, 200)}"),
+    }
+    canonical(parsed)?
+}
+
+// Drops fields Go decodes to their zero value whether or not they are present: `"value": null` beside
+// a trace, and empty `environment` and `type` strings. The golden files leave them out.
+priv fn without_absent(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List(items) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { out.push(without_absent(items[i])) }
+            std.json.Value.List(move out.items)
+        },
+        .Object { keys, values } => {
+            let traced = value.get_view("trace").is_some()
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] == "value" && traced && values[i].is_null() { continue }
+                if (keys[i] == "environment" || keys[i] == "type") && values[i] == std.json.Value.Str("") { continue }
+                out.push(keys[i], without_absent(values[i]))
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => value.clone(),
+    }
+}
+
+// Lists upstream orders arbitrarily are sorted by their text, which is canonical.
+priv fn sorted(items: buf<std.json.Value>) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering => std.text.cmp(a.encode(), b.encode()) }
+    std.json.Value.List(move out.items)
+}
+
+// What a diagnostic means: how severe it is and what it is about, but not how it is worded.
+priv fn plain_diagnostic(item: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("Severity", item.get("Severity") ?? std.json.Value.Null)
+    out.push("Path", item.get("Path") ?? std.json.Value.Null)
+    std.json.ObjectBuilder.finish(move out)
+}
+
+// Diagnostics as they compare when wording is not significant: which paths have errors and warnings.
+priv fn plain_diagnostics(items: buf<std.json.Value>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for i in 0..items.len() {
+        let plain = plain_diagnostic(items[i])
+        if !out.contains(plain) { out.push(move plain) }
+    }
+    sorted(out.items)
+}
+
+priv fn is_diagnostics(key: str) -> bool { key.ends_with("Diags") }
+
+// A whole environment, as expected.json holds it.
+priv fn golden(text: str, exact: bool) -> std.json.Value fails { Trouble } {
+    let whole = decode(text)?
+    let .Object { keys, values } = whole else { fail trouble("expected a JSON object") }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let field = match keys[i] {
+            "check" | "eval" | "rotate" => without_absent(values[i]),
+            "rotatePatches" => if without_absent(values[i]) is .List(items) { sorted(items) } else { std.json.Value.Null },
+            _ => if values[i] is .List(items) && is_diagnostics(keys[i]) {
+                if exact { sorted(items) } else { plain_diagnostics(items) }
+            } else {
+                values[i].clone()
+            },
+        }
+        out.push(keys[i], field)
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+// The compact projection of values that both engines print without ESC_GOLDEN.
+priv fn envelope(text: str, exact: bool) -> std.json.Value fails { Trouble } {
+    let whole = decode(text)?
+    let out = std.json.object()
+    let .Object { keys, values } = whole else { fail trouble("expected a JSON object") }
+    for wanted in ["diagnostics", "secrets", "unknowns", "values"] {
+        if position(keys, wanted).is_none() { fail trouble("the output has no $wanted") }
+    }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "values" => out.push("values", values[i]),
+            "diagnostics" => if values[i] is .List(items) {
+                if exact { out.push("diagnostics", sorted(items)) }
+                else { out.push("diagnostics", std.json.Value.Bool(items.len() != 0)) }
+            },
+            "secrets" | "unknowns" | "patches" => if values[i] is .List(items) { out.push(keys[i], sorted(items)) },
+            _ => fail trouble("unexpected field ${keys[i]}"),
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+// The deepest places where two documents differ.
+priv fn differences(expected: std.json.Value, actual: std.json.Value, path: str, mut out: Vec<str>) {
+    match (expected, actual) {
+        (.Object { keys, values }, .Object { keys: others, values: found }) => {
+            for i in 0..keys.len() {
+                let where_ = "$path[${std.json.encode(keys[i])}]"
+                if position(others, keys[i]) is .Some(j) { differences(values[i], found[j], where_, mut out) }
+                else { out.push("$where_: missing, expected ${clipped(values[i].encode(), 200)}") }
+            }
+            for j in 0..others.len() {
+                if position(keys, others[j]).is_none() {
+                    out.push("$path[${std.json.encode(others[j])}]: unexpected ${clipped(found[j].encode(), 200)}")
+                }
+            }
+        },
+        (.List(left), .List(right)) if left.len() == right.len() => {
+            for i in 0..left.len() { differences(left[i], right[i], "$path[$i]", mut out) }
+        },
+        _ => if expected != actual {
+            out.push("$path: expected ${clipped(expected.encode(), 200)}, got ${clipped(actual.encode(), 200)}")
+        },
+    }
+}
+
+priv fn compared(expected: std.json.Value, actual: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    differences(expected, actual, "$$", mut out)
+    out
+}
+
+priv fn verdict(mut tally: Tally, name: str, found: Vec<str>, limit: u64, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if found.is_empty() {
+        tally.passed += 1
+        if !quiet { say("PASS $name")? }
+        return
+    }
+    tally.failed += 1
+    say("FAIL $name: ${found.len()} differences")?
+    for i in 0..std.num.min(found.len(), limit) { say("  ${found[i]}")? }
+}
+
+priv fn summary(tally: Tally) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("${tally.passed} passed, ${tally.failed} failed")?
+    tally.failed == 0 && tally.passed != 0
+}
+
+// ---- Fixtures
+
+pub enum Mode { Open, Check, Rotate, Golden }
+
+priv fn fixture_names(rig: Rig) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    for entry in std.sys.Fs.list("${rig.package}/testdata/eval")? {
+        if std.sys.Fs.exists("${rig.package}/testdata/eval/${entry.name}/expected.json")? { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn overrides(directory: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let path = "$directory/overrides.json"
+    decode(if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "{}" })?
+}
+
+priv fn flag(settings: std.json.Value, key: str) -> bool { settings.get_view(key) is .Some(.Bool(true)) }
+
+priv fn digit(on: bool) -> str { if on { "1" } else { "0" } }
+
+priv fn rotate_paths(settings: std.json.Value) -> str {
+    if settings.get_view("rotatePaths") is .Some(paths) && !paths.is_null() { paths.to_owned().encode() } else { "[]" }
+}
+
+priv fn fixture_differences(rig: Rig, name: str, mode: Mode, exact: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let directory = "${rig.package}/testdata/eval/$name"
+    let source = std.sys.Fs.read_text("$directory/env.yaml")?
+    let options = overrides(directory)?
+    let root = text_at(options, "rootEnvironment")
+    if root.is_empty() { root = name.clone() }
+    let whole = mode is .Golden
+    let settings: Vec<(str, str)> = [
+        setting("ESC_CHECK", digit(mode is .Check)),
+        setting("ESC_SHOW_SECRETS", digit(flag(options, "showSecrets"))),
+        setting("ESC_ROTATE", digit((whole || mode is .Rotate) && flag(options, "rotate"))),
+        setting("ESC_ROTATE_PATHS", rotate_paths(options)),
+        setting("ESC_GOLDEN", digit(whole)),
+    ]
+    let reference = run_go(rig, root, directory, 1, source, settings)?
+    if !succeeded(reference) { fail trouble("Go: ${reference.stderr.trim()}") }
+    let result = run_blood(rig, root, environments(directory)?, 1, source, settings)?
+    if !succeeded(result) { return ["Blood ended with ${result.status}: ${clipped(result.stderr.trim(), 200)}"] }
+    if !whole { return compared(envelope(reference.stdout, exact)?, envelope(result.stdout, exact)?) }
+    let expected = std.sys.Fs.read_text("$directory/expected.json")?
+    let stale = compared(golden(expected, true)?, golden(reference.stdout, true)?)
+    if !stale.is_empty() { fail trouble("the Go reference does not reproduce expected.json: ${stale[0]}") }
+    compared(golden(expected, exact)?, golden(result.stdout, exact)?)
+}
+
+priv fn conformance(rig: Rig, requested: Vec<str>, mode: Mode, exact: bool, limit: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let available = fixture_names(rig)?
+    for name in requested { if !available.contains(name) { fail trouble("unknown fixture $name") } }
+    let tally = Tally {}
+    for name in if requested.is_empty() { available } else { requested.clone() } {
+        let found = fixture_differences(rig, name, mode, exact) catch {
+            Trouble { message } => one(message),
+            _ => ?,
+        }
+        verdict(mut tally, name, found, limit, false)?
+    }
+    summary(tally)?
+}
+
+// ---- Definitions
+
+// How one definition compares; `None` when upstream itself crashes on it.
+priv fn document_differences(rig: Rig, source: str, exact: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let settings: Vec<(str, str)> = [setting("ESC_GOLDEN", "1")]
+    let reference = run_go(rig, "syntax", rig.empty, 1, source, settings)?
+    let result = run_blood(rig, "syntax", "{}", 1, source, settings) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some(["Blood timed out"]),
+        _ => ?,
+    }
+    if !succeeded(reference) {
+        if result.status is .Code { code: 0 } | .Code { code: 1 } { return .None }
+        return .Some(["Blood ended with ${result.status} where Go fails"])
+    }
+    if !succeeded(result) { return .Some(["Blood ended with ${result.status}: ${clipped(result.stderr.trim(), 200)}"]) }
+    .Some(try { compared(golden(reference.stdout, exact)?, golden(result.stdout, exact)?) } catch {
+        Trouble { message } => one(message),
+    })
+}
+
+priv fn syntax_cases() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<str>>(std.sys.Fs.read_text("$TOOLS/syntax-cases.json")?)?
+}
+
+priv fn syntax(rig: Rig, exact: bool, limit: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tally = Tally {}
+    let crashes = 0u64
+    let cases = syntax_cases()?
+    for i in 0..cases.len() {
+        let found = document_differences(rig, cases[i], exact)? ?? { crashes += 1; continue }
+        verdict(mut tally, "case $i ${std.json.encode(cases[i])}", found, limit, true)?
+    }
+    if crashes != 0 { say("$crashes upstream crashes")? }
+    summary(tally)?
+}
+
+// ---- Written documents
+
+struct Written { label: str, name: str, root: str, source: str, settings: Vec<(str, str)> }
+
+priv fn remarshaled(rig: Rig, name: str, document: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let out = run_go(rig, name, rig.empty, 1, document, [setting("ESC_CANONICAL", "2")])?
+    if !succeeded(out) { fail trouble("go-yaml refuses the written document: ${out.stderr.trim()}") }
+    out.stdout.clone()
+}
+
+priv fn first_difference(expected: str, actual: str) -> Vec<str> {
+    if expected == actual { return [] }
+    let left = expected.lines()
+    let right = actual.lines()
+    for i in 0..std.num.min(left.len(), right.len()) {
+        if left[i] != right[i] { return ["line ${i + 1}: expected ${left[i]}", "line ${i + 1}: got ${right[i]}"] }
+    }
+    ["expected ${left.len()} lines, got ${right.len()}"]
+}
+
+priv fn compare_written(rig: Rig, case: Written, mut tally: Tally) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let reference = run_go(rig, case.name, case.root, 1, case.source, case.settings)?
+    // Documents upstream refuses have no expected output.
+    if !succeeded(reference) { return }
+    let result = run_blood(rig, case.name, environments(case.root)?, 1, case.source, case.settings)?
+    let found = if succeeded(result) {
+        try {
+            first_difference(remarshaled(rig, case.name, reference.stdout)?, remarshaled(rig, case.name, result.stdout)?)
+        } catch { Trouble { message } => one(message), _ => ? }
+    } else {
+        one("Blood ended with ${result.status}: ${clipped(result.stderr.trim(), 200)}")
+    }
+    verdict(mut tally, case.label, found, 10, true)?
+}
+
+priv fn emit(rig: Rig) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let tally = Tally {}
+    let cases = Vec.new<(str, str, str, bool)>()
+    for entry in std.sys.Fs.list("${rig.package}/testdata/eval")? {
+        let root = "${rig.package}/testdata/eval/${entry.name}"
+        if std.sys.Fs.exists("$root/env.yaml")? { cases.push((entry.name.clone(), root.clone(), "$root/env.yaml", true)) }
+    }
+    for entry in std.sys.Fs.list("$TOOLS/emit-cases")? {
+        if entry.name.ends_with(".yaml") {
+            let name = entry.name[0..entry.name.len() - 5].clone()
+            cases.push((name, "$TOOLS/emit-cases", "$TOOLS/emit-cases/${entry.name}", false))
+        }
+    }
+    for (name, root, path, upstream) in cases {
+        let source = std.sys.Fs.read_text(path)?
+        let case = Written { label: "$name encrypt", name: name.clone(), root: root.clone(), source: source.clone(), settings: [setting("ESC_REWRITE", "encrypt")] }
+        compare_written(rig, case, mut tally)?
+        let encrypted = run_go(rig, name, root, 1, source, case.settings)?
+        if succeeded(encrypted) {
+            case.label = "$name decrypt"
+            case.source = encrypted.stdout.clone()
+            case.settings = [setting("ESC_REWRITE", "decrypt")]
+            compare_written(rig, case, mut tally)?
+            case.source = source.clone()
+        }
+        let patches = "$root/$name.json"
+        if !upstream && std.sys.Fs.exists(patches)? {
+            case.label = "$name patch"
+            case.settings = [setting("ESC_APPLY", "1"), setting("ESC_PATCHES", std.sys.Fs.read_text(patches)?)]
+            compare_written(rig, case, mut tally)?
+            continue
+        }
+        let options = if upstream { overrides(root)? } else { std.json.Value.Null }
+        if !upstream || flag(options, "rotate") {
+            case.label = "$name rotate"
+            case.settings = [setting("ESC_APPLY", "1"), setting("ESC_ROTATE_PATHS", rotate_paths(options))]
+            compare_written(rig, case, mut tally)?
+        }
+    }
+    summary(tally)?
+}
+
+priv fn crypt(rig: Rig) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let tally = Tally {}
+    let corpus = "${rig.package}/testdata/crypt"
+    for entry in std.sys.Fs.list(corpus)? {
+        if !entry.name.ends_with(".plaintext.yaml") { continue }
+        let name = entry.name[0..entry.name.len() - 15].clone()
+        let plain = std.sys.Fs.read_text("$corpus/${entry.name}")?
+        let sealed = std.sys.Fs.read_text("$corpus/$name.ciphertext.yaml")?
+        for (direction, source, expected) in [("encrypt", plain.clone(), sealed.clone()), ("decrypt", sealed, plain)] {
+            let out = run_blood(rig, name, "{}", 1, source, [setting("ESC_REWRITE", direction)])?
+            let found = if succeeded(out) { first_difference(expected, out.stdout) } else { one("Blood ended with ${out.status}: ${out.stderr.trim()}") }
+            verdict(mut tally, "$name $direction", found, 4, false)?
+        }
+    }
+    summary(tally)?
+}
+
+// ---- Fuzzing
+
+priv const PIECES: [str; 45] = [
+    " ", "\n", "\t", ":", "-", "[", "]", "{", "}", ",", "'", "\"", "#", "&", "*", "!", "|", ">", "%", "@", "?", ".", "$$",
+    "\\", "a", "b", "c", "1", "2", "3", "~", "é", "fn::", "$${", "  ", "\n  ", "---\n", ": ", "- ", "environments.", "imports.",
+    "context.", "null", "0x1", "1e3",
+]
+
+priv fn boundary(text: str, at: u64) -> u64 { text.floor_char_boundary(std.num.min(at, text.len())) }
+
+// One to three small edits to a definition.
+priv fn mutated(mut t: std.Tape, move document: str) -> str {
+    for _ in 0..t.uint_span(1, 3) {
+        let at = boundary(document, t.pick(document.len() + 1))
+        let end = document.len()
+        document = match t.pick(4) {
+            0 => "${document[0..at]}${PIECES[t.pick(45)]}${document[at..end]}",
+            1 => "${document[0..at]}${document[boundary(document, at + t.uint_span(1, 4))..end]}",
+            2 => {
+                let next = boundary(document, at + 4)
+                for width in 1..4u64 { if document.is_char_boundary(std.num.min(at + width, end)) { next = std.num.min(at + width, end); break } }
+                "${document[0..at]}${PIECES[t.pick(45)]}${document[next..end]}"
+            },
+            _ => {
+                let lines = document.split("\n")
+                let line = lines[t.pick(lines.len())].clone()
+                lines.insert(t.pick(lines.len()), move line) ?? ()
+                std.text.join(lines, "\n")
+            },
+        }
+    }
+    document
+}
+
+priv fn fuzz(rig: Rig, seed: u64, count: u64, replay: str, exact: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let corpus = Vec.new<str>()
+    for name in fixture_names(rig)? {
+        let source = std.sys.Fs.read_text("${rig.package}/testdata/eval/$name/env.yaml")?
+        if !source.is_empty() { corpus.push(source) }
+    }
+    for case in syntax_cases()? { if !case.is_empty() { corpus.push(case.clone()) } }
+    let proof = verify.check(name: "esc_differential", seed: seed, trials: count, shrink_replays: 512, replay: replay.clone()) { mut t =>
+        // Half are valid by construction, so that evaluation is reached; half are damaged.
+        let document = esc_grammar.definition(mut t)
+        if t.bool() {
+            if t.bool() { document = corpus[t.pick(corpus.len())].clone() }
+            document = mutated(mut t, move document)
+        }
+        let outcome = document_differences(rig, document, exact) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match outcome {
+            .None => { t.reject(); true },
+            .Some(found) => {
+                if !found.is_empty() {
+                    t.show("definition", document)
+                    t.show("difference", found[0])
+                }
+                found.is_empty()
+            },
+        }
+    }
+    match proof {
+        .Sampled { accepted, rejected, .. } => { say("seed $seed: $accepted agreed, $rejected skipped")?; true },
+        .Violated { detail, .. } => { say("FAIL $detail")?; false },
+        .Unknown { detail, .. } => { say("inconclusive: $detail")?; false },
+        _ => { say("unexpected verdict")?; false },
+    }
+}
+
+// ---- Benchmark
+
+@derive(std.Json)
+struct Row {
+    name: str,
+    go_ns: f64, go_min_ns: f64, go_max_ns: f64, go_repeats: u64,
+    blood_ns: f64, blood_min_ns: f64, blood_max_ns: f64, blood_repeats: u64,
+}
+
+@derive(std.Json)
+struct Report {
+    revision: str, cpu: str, threads: u64, os: str, go: str, blood: str, reference: str, samples: u64,
+    workloads: Vec<Row>,
+}
+
+struct Timing { median: f64, least: f64, most: f64, repeats: u64 }
+
+// References, interpolation and builtins at a size upstream's fixtures do not reach.
+priv fn generated(keys: u64) -> str {
+    let out = "values:\n  k0:\n    name: service-0\n    port: 8000\n"
+    for i in 1..keys {
+        let below = i - 1
+        out.push("  k$i:\n    name: service-$i\n    port: ${8000 + i}\n    url: http://$${k$below.name}:$${k$below.port}/\n")
+        out.push("    tags: {fn::join: [\",\", [a, b, c]]}\n    token: {fn::secret: t$i}\n")
+    }
+    out
+}
+
+struct Workload { name: str, root: str, imports: str, source: str }
+
+priv fn timed(rig: Rig, work: Workload, go: bool, repeats: u64) -> (u64, str) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let settings: Vec<(str, str)> = [setting("ESC_BENCH", "1")]
+    let start = std.perf.now_ns()
+    let out = if go { run_go(rig, work.name, work.root, repeats, work.source, settings)? }
+        else { run_blood(rig, work.name, work.imports, repeats, work.source, settings)? }
+    let elapsed = std.perf.now_ns() - start
+    if !succeeded(out) { fail trouble("${work.name}: ${out.stderr.trim()}") }
+    (elapsed, out.stdout.clone())
+}
+
+priv fn measure(rig: Rig, work: Workload, go: bool, samples: u64, millis: u64) -> Timing needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+    // Enough repetitions that starting the process is a small part of each sample.
+    let (trial, _) = timed(rig, work, go, 20)?
+    let repeats = std.num.max(millis * 1_000_000 * 20 / std.num.max(trial, 1), 20u64)
+    let times = Vec.new<f64>()
+    for _ in 0..samples {
+        let (elapsed, _) = timed(rig, work, go, repeats)?
+        times.push(elapsed.to_f64() / repeats.to_f64())
+    }
+    times.sort_by { (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let middle = times.len() / 2
+    let median = if times.len() % 2 == 1 { times[middle] } else { (times[middle - 1] + times[middle]) / 2.0 }
+    Timing { median, least: times[0], most: times[times.len() - 1], repeats }
+}
+
+priv fn micros(ns: f64) -> str {
+    let plain = std.text.fmt_f64_fixed(ns / 1000.0, 1)
+    let whole = plain.len() - 2
+    let out = ""
+    for i in 0..whole {
+        if i != 0 && (whole - i) % 3 == 0 { out.push(",") }
+        out.push(plain[i..i + 1])
+    }
+    out.push(plain[whole..plain.len()])
+    out
+}
+
+priv fn ratio(row: Row) -> str { std.text.fmt_f64_fixed(row.blood_ns / row.go_ns, 2) }
+
+priv fn bench(rig: Rig, requested: Vec<str>, samples: u64, millis: u64, write: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
+    if samples == 0 { fail trouble("--samples must be positive") }
+    let names: Vec<str> = if requested.is_empty() {
+        ["literals", "interp", "builtin-concat", "builtin-toYAML", "secret-objects", "open", "import-merge", "omnibus", "generated-200"]
+    } else { requested.clone() }
+    let rows = Vec.new<Row>()
+    for name in names {
+        let work = Workload { name: name.clone(), root: rig.empty.clone(), imports: "{}", source: "" }
+        if name.starts_with("generated-") {
+            work.source = generated(std.num.parse_u64(name[10..name.len()])?)
+        } else {
+            work.root = "${rig.package}/testdata/eval/$name"
+            work.source = std.sys.Fs.read_text("${work.root}/env.yaml")?
+            work.imports = environments(work.root)?
+        }
+        let (_, expected) = timed(rig, work, true, 1)?
+        let (_, actual) = timed(rig, work, false, 1)?
+        let found = compared(golden(expected, false)?, golden(actual, false)?)
+        if !found.is_empty() { fail trouble("$name: the engines disagree: ${found[0]}") }
+        let go = measure(rig, work, true, samples, millis)?
+        let blood = measure(rig, work, false, samples, millis)?
+        let row = Row {
+            name: name.clone(),
+            go_ns: go.median, go_min_ns: go.least, go_max_ns: go.most, go_repeats: go.repeats,
+            blood_ns: blood.median, blood_min_ns: blood.least, blood_max_ns: blood.most, blood_repeats: blood.repeats,
+        }
+        say("$name: Go ${micros(row.go_ns)} µs/op; Blood ${micros(row.blood_ns)} µs/op; Blood/Go ${ratio(row)}x")?
+        rows.push(move row)
+    }
+    if write { publish(move rows, samples)? }
+}
+
+priv fn cpu_name() -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    for line in info.lines() {
+        if line.starts_with("model name") { return line[(line.find(":") ?? 0) + 1..line.len()].trim().clone() }
+    }
+    "unknown CPU"
+}
+
+priv fn publish(move rows: Vec<Row>, samples: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
+    let head = tool("git", ["rev-parse", "--short=12", "HEAD"], [], "")?
+    let dirty = tool("git", ["status", "--porcelain", "--untracked-files=no", "--", "*.blood", "tools"], [], "")?
+    let report = Report {
+        revision: "${head.trim()}${if dirty.trim().is_empty() { "" } else { "-dirty" }}",
+        cpu: cpu_name(),
+        threads: std.num.parse_u64(tool("nproc", [], [], "")?.trim())?,
+        os: tool("uname", ["-srm"], [], "")?.trim().clone(),
+        go: tool(go_tool()?, ["version"], [], "")?.trim().clone(),
+        blood: tool(std.sys.Env.var("BLOOD") ?? "blood", ["--version"], [], "")?.trim().clone(),
+        reference: "$MODULE@$VERSION ($REVISION)",
+        samples, workloads: move rows,
+    }
+    std.sys.Fs.make_dir_all("benchmarks")?
+    let text = std.json.format_pretty(std.json.encode(report)) ?? { fail trouble("cannot format the report") }
+    std.sys.write_text("benchmarks/results.json", "$text\n")?
+    std.sys.write_text("benchmarks/results.svg", chart(report))?
+    std.sys.write_text("benchmarks/RESULTS.md", results_table(report))?
+}
+
+priv fn escaped(text: str) -> str {
+    let amp = text.replace("&", "&amp;")
+    let less = amp.replace("<", "&lt;")
+    less.replace(">", "&gt;")
+}
+
+// Median time per operation, each workload scaled to its slower engine.
+priv fn chart(report: Report) -> str {
+    let height = 130 + 58 * report.workloads.len()
+    let out = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="900" height="$height" viewBox="0 0 900 $height" font-family="system-ui, sans-serif" font-size="13">
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <text x="20" y="28" font-size="18" font-weight="600" fill="#1f2328">ESC evaluation: median time per operation (lower is better)</text>
+        <text x="20" y="50" fill="#59636e">Parse, evaluate with full traces, serialize the whole environment. Bars are scaled per workload.</text>
+        <rect x="20" y="64" width="12" height="12" fill="#2f81f7"/><text x="38" y="75" fill="#1f2328">Go (pulumi/esc)</text>
+        <rect x="160" y="64" width="12" height="12" fill="#e8590c"/><text x="178" y="75" fill="#1f2328">Blood (this repo)</text>
+
+        """
+    for i in 0..report.workloads.len() {
+        let row = report.workloads[i]
+        let y = 96 + 58 * i
+        let slowest = std.num.max(row.go_ns, row.blood_ns)
+        out.push("<text x=\"20\" y=\"${y + 25}\" fill=\"#1f2328\">${escaped(row.name)}</text>\n")
+        for (top, ns, color, label) in [
+            (y, row.go_ns, "#2f81f7", "${micros(row.go_ns)} µs"),
+            (y + 20, row.blood_ns, "#e8590c", "${micros(row.blood_ns)} µs (${ratio(row)}× Go)"),
+        ] {
+            let width = 500.0 * ns / slowest
+            out.push("<rect x=\"200\" y=\"$top\" width=\"${std.text.fmt_f64_fixed(width, 1)}\" height=\"17\" fill=\"$color\"/>")
+            out.push("<text x=\"${std.text.fmt_f64_fixed(208.0 + width, 1)}\" y=\"${top + 13}\" fill=\"#1f2328\">$label</text>\n")
+        }
+    }
+    let y = height - 26
+    out.push("<text x=\"20\" y=\"$y\" fill=\"#59636e\">${escaped(report.cpu)} · revision ${report.revision} · <a href=\"../BENCHMARKS.md\"><tspan fill=\"#0969da\">method: BENCHMARKS.md</tspan></a></text>\n")
+    out.push("<text x=\"20\" y=\"${y + 18}\" fill=\"#59636e\">reproduce: blood run esc_harness.main -- bench · source: <a href=\"../esc_harness.blood\"><tspan fill=\"#0969da\">esc_harness.blood</tspan></a></text>\n</svg>\n")
+    out
+}
+
+priv fn results_table(report: Report) -> str {
+    let out = """
+        # Benchmark results
+
+        Generated by `blood run esc_harness.main -- bench --write`; do not edit. Method and caveats: [BENCHMARKS.md](../BENCHMARKS.md).
+
+        ![Median time per operation, Go and Blood](results.svg)
+
+        - Revision: `${report.revision}`
+        - CPU: ${report.cpu} (${report.threads} threads)
+        - OS: ${report.os}
+        - Go: `${report.go}`
+        - Blood: `${report.blood}`
+        - Reference: `${report.reference}`
+        - Samples per engine: ${report.samples}
+
+        | Workload | Go µs/op (min–max) | Blood µs/op (min–max) | Blood / Go |
+        |---|---:|---:|---:|
+
+        """
+    for row in report.workloads {
+        out.push("| ${row.name} | ${micros(row.go_ns)} (${micros(row.go_min_ns)}–${micros(row.go_max_ns)}) ")
+        out.push("| ${micros(row.blood_ns)} (${micros(row.blood_min_ns)}–${micros(row.blood_max_ns)}) | ${ratio(row)} |\n")
+    }
+    out
+}
+
+// ---- Entry
+
+priv fn everything(temp: str, exact: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let blood = std.sys.Env.var("BLOOD") ?? "blood"
+    for verb in ["check", "test"] {
+        say("== blood $verb")?
+        say(tool(blood, [verb.clone()], [], "")?.trim())?
+    }
+    let rig = prepare(temp, .None)?
+    let ok = true
+    for (label, mode) in [("open", Mode.Open), ("check", Mode.Check), ("rotate", Mode.Rotate), ("golden", Mode.Golden)] {
+        say("== $label")?
+        ok = conformance(rig, [], mode, exact, 10)? && ok
+    }
+    say("== syntax")?
+    ok = syntax(rig, exact, 4)? && ok
+    say("== emit")?
+    ok = emit(rig)? && ok
+    say("== crypt")?
+    crypt(rig)? && ok
+}
+
+priv fn perform(task: Task, temp: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, Trouble } {
+    match task {
+        .Setup => { setup()?; true },
+        .Test { exact } => everything(temp, exact)?,
+        .Conformance { fixtures, blood_bin, check, rotate, golden, exact, diffs } => {
+            let mode = if golden { Mode.Golden } else if check { Mode.Check } else if rotate { Mode.Rotate } else { Mode.Open }
+            conformance(prepare(temp, blood_bin)?, fixtures, mode, exact, diffs)?
+        },
+        .Syntax { blood_bin, exact, diffs } => syntax(prepare(temp, blood_bin)?, exact, diffs)?,
+        .Emit { blood_bin } => emit(prepare(temp, blood_bin)?)?,
+        .Crypt { blood_bin } => crypt(prepare(temp, blood_bin)?)?,
+        .Fuzz { blood_bin, count, seed, replay, exact } => fuzz(prepare(temp, blood_bin)?, seed, count, replay, exact)?,
+        .Bench { workloads, blood_bin, samples, millis, write } => {
+            bench(prepare(temp, blood_bin)?, workloads, samples, millis, write)?
+            true
+        },
+    }
+}
+
+// The exit status of a task, whose failures are reported here so that the caller can still clean up.
+priv fn status_of(task: Task, temp: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let why = try {
+        return if perform(task, temp)? { 0 } else { 1 }
+    } catch {
+        Trouble { message } => message.clone(),
+        std.sys.IoError { kind, path } => "$path: $kind",
+        std.json.Bad { at, .. } => "invalid JSON at byte $at",
+        std.Malformed { at } => "malformed input at byte $at",
+        std.Overflow {} => "number out of range",
+    }
+    std.sys.Stdio.eprintln("ESC harness: $why")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let task = cli.parse<Task>(std.os.args())?
+            let temp = std.r#test.TempDir.with_prefix("esc-harness")?
+            let status = status_of(task, temp.path())
+            std.r#test.TempDir.close(move temp)?
+            status
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("ESC harness: $path: $kind"); 1 },
+            usage => cli.report(usage),
+        }
+    }
+}

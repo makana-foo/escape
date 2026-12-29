@@ -1,4 +1,4 @@
-// This file is overlaid into the pinned SDK's eval test package by esc-harness.py.
+// This file is overlaid into the pinned SDK's eval test package by esc_harness.blood.
 // Sharing that package lets the reference use exactly the upstream fixture providers and loaders.
 package eval
 

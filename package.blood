@@ -2,5 +2,6 @@ Package {
     name: "escape"
     version: "0.1.0"
     entry: "escape.main"
-    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }, Dep { name: "verify", source: .Blood }]
+    toolchain: "0.0.26"
 }
