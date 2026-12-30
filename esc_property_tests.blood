@@ -344,3 +344,13 @@ test "every short document keeps the scanner consistent" {
     let explored = verify.spec<Documents, str, u64>(Documents { most: 4 }).explore(.{ name: "scanner" })
     assert explored.states_len() == 54241
 }
+
+test "rewriting secrets drops the documents that are not read" {
+    let later = "values: {a: 1}\n---\nvalues:\n  b: {fn::secret: hunter2}\n"
+    provide { esc_fixture.FixtureProviders } {
+        let .Ok(sealed) = (try encrypt_secrets(later, "test")) else { assert false; return }
+        assert sealed == "values: {a: 1}\n"
+        let .Ok(opened) = (try decrypt_secrets(later, "test")) else { assert false; return }
+        assert opened == "values: {a: 1}\n"
+    }
+}

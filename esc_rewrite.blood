@@ -57,6 +57,11 @@ priv fn apply_edits(source: str, edits: Vec<Edit>) -> str {
     out
 }
 
+// Later documents are not read, so their secrets would stay as written. Upstream drops them.
+priv fn first_document(source: str, tree: YamlTree) -> str {
+    if tree.rest is .Some(end) { source[0..end].clone() } else { source.clone() }
+}
+
 // The document with each ciphertext in `known` replaced by its plaintext.
 priv fn revealed(value: std.json.Value, known: Map<str, str>) -> std.json.Value {
     match value {
@@ -120,7 +125,7 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
         edits.push(Edit { start, end: content_end(source, argument), text: move text })
         known.insert(move cipher, tree.value(id).to_owned())
     }
-    checked(tree, apply_edits(source, edits), known)?
+    checked(tree, apply_edits(first_document(source, tree), edits), known)?
 }
 
 pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
@@ -157,5 +162,5 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
         edits.push(Edit { start, end: content_end(source, argument), text: move text })
         known.insert(move cipher, move plaintext)
     }
-    checked(tree, apply_edits(source, edits), known)?
+    checked(tree, apply_edits(first_document(source, tree), edits), known)?
 }
