@@ -950,7 +950,6 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
             pulumi_rest_bytes: theirs.at_rest, pulumi_instance_bytes: theirs.used,
             escape_rest_bytes: instance.at_rest, escape_instance_bytes: instance.used, escape_stack_bytes: instance.stack,
         }
-        let faster = esc_results.times(row.pulumi_ns / row.escape_ns)
         say("$name, native: Pulumi ESC ${esc_results.duration(row.pulumi_ns)}, ${esc_results.mebibytes(row.pulumi_bytes)}; escape ${esc_results.duration(row.escape_ns)}, ${esc_results.mebibytes(row.escape_bytes)}")?
         say("$name, WASM: Pulumi ESC ${esc_results.duration(row.pulumi_wasm_ns)}, ${esc_results.mebibytes(row.pulumi_instance_bytes)}; escape ${esc_results.duration(row.escape_wasm_ns)}, ${esc_results.mebibytes(row.escape_instance_bytes)}")?
         rows.push(move row)
