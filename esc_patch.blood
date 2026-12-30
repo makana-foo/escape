@@ -229,18 +229,18 @@ priv fn set_path(source: str, tree: YamlTree, path: Vec<Accessor>, value: std.js
     .Ok(replace_node(source, tree, id, key, flow, value))
 }
 
-/// The definition with each patch's state written at its path.
+/// The definition's first document with each patch's state written at its path.
 pub fn apply_patches(source: str, patches: Vec<Patch>) -> str fails { RewriteError } {
-    let out = source.clone()
+    let out = first_document(source, parsed(source)?)
     for patch in patches {
         let parsed_path = parse_access("${patch.path}}", 0)
-        if !parsed_path.errors.is_empty() { fail RewriteError { message: "invalid patch path ${patch.path}" } }
+        if !parsed_path.errors.is_empty() { fail RewriteError.Path { path: patch.path.clone(), message: "invalid path" } }
         // Read again each time: an earlier patch may have moved this one.
         let tree = parsed(out)?
         let value = wrapped(patch.state.value, patch.state, "")
         match set_path(out, tree, parsed_path.accessors, value) {
             .Ok(edit) => { out = spliced(out, edit) },
-            .Err(why) => fail RewriteError { message: "${patch.path}: $why" },
+            .Err(why) => fail RewriteError.Path { path: patch.path.clone(), message: why.clone() },
         }
     }
     let _ = parsed(out)?

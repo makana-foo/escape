@@ -23,6 +23,8 @@ pub struct YamlNode {
     // Where the node starts, counted from one.
     line: u32,
     column: u32,
+    // The byte it starts at, with any anchor or tag.
+    start: u32,
     // The bytes of the value itself, after any anchor or tag.
     content: u32,
     end: u32,
@@ -252,7 +254,9 @@ priv fn add_node(mut p: YamlParser, node: YamlNode) -> u64 {
 
 // The null a missing key, value or element stands for.
 priv fn missing_node(mut p: YamlParser, at: Mark) -> u64 {
-    add_node(mut p, YamlNode { kind: .Null, style: .Plain, line: at.line + 1, column: at.column + 1, content: at.pos, end: at.pos })
+    add_node(mut p, YamlNode {
+        kind: .Null, style: .Plain, line: at.line + 1, column: at.column + 1, start: at.pos, content: at.pos, end: at.pos,
+    })
 }
 
 // Gives collection `id` the children gathered since `base`. A block collection ends where its last
@@ -305,7 +309,8 @@ priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, 
     let token = next_token(mut p, src)?
     let start = token.start
     let node = YamlNode {
-        kind: .Str, style: token.style, line: start.line + 1, column: start.column + 1, content: start.pos, end: start.pos,
+        kind: .Str, style: token.style, line: start.line + 1, column: start.column + 1,
+        start: start.pos, content: start.pos, end: start.pos,
     }
     if token.kind == .Alias {
         let name = owned_text(p, src, token.value)?
@@ -325,6 +330,8 @@ priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, 
         } else if token.kind == .Tag && tag.is_none() {
             tag = .Some(resolve_tag(p, src, token)? ?? { fail parse_fault(start, token.start, "found undefined tag handle") })
         } else { break }
+        // Where a node that is only an anchor or tag ends.
+        node.end = token.end.pos
         skip_token(mut p)
         token = next_token(mut p, src)?
     }
@@ -501,7 +508,8 @@ priv fn flow_sequence(mut p: YamlParser, src: [u8], node: YamlNode, depth: u64) 
 priv fn flow_pair(mut p: YamlParser, src: [u8], start: Mark, depth: u64) -> u64 fails { YamlFault } {
     if depth >= MAX_YAML_DEPTH { fail YamlFault { message: "yaml: exceeded max depth of 1000" } }
     let id = add_node(mut p, YamlNode {
-        kind: .Map, style: .Flow, line: start.line + 1, column: start.column + 1, content: start.pos, end: start.pos,
+        kind: .Map, style: .Flow, line: start.line + 1, column: start.column + 1,
+        start: start.pos, content: start.pos, end: start.pos,
     })
     let base = p.pending.len()
     skip_token(mut p)
@@ -564,7 +572,7 @@ pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
     let root = 0u64
     let rest: Option<u64> = .None
     if empty {
-        root = add_node(mut p, YamlNode { kind: .Map, style: .Flow, line: 1, column: 1, content: 0, end: 0 })
+        root = add_node(mut p, YamlNode { kind: .Map, style: .Flow, line: 1, column: 1, start: 0, content: 0, end: 0 })
     } else {
         let explicit = token.kind is .VersionDirective | .TagDirective | .DocumentStart
         if explicit {

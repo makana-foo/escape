@@ -16,7 +16,8 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
   expressions, schemas, execution context and diagnostics with source ranges.
 - Reads YAML with a port of go-yaml's scanner and parser, so it accepts and refuses the same documents.
 - Encrypts and decrypts `fn::secret` values and writes rotation patches. Unlike upstream, which re-marshals the
-  whole document, only the changed bytes are edited: your layout and comments stay.
+  whole document, only the changed bytes are edited: your layout and comments stay. As upstream, only the first document is
+  kept, and aliases are refused.
 
 ## Build and test
 

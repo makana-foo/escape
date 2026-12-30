@@ -2,16 +2,38 @@ namespace esc
 
 // EncryptSecrets and DecryptSecrets of eval/crypt.go. Only the argument of each
 // `fn::secret` is replaced. The result is parsed again and compared with the
-// source, and refused if anything but the secrets changed.
+// source, and refused if anything but the secrets changed. As upstream, only
+// the first document is kept.
 
 @derive(Show)
-pub struct RewriteError { message: str }
+pub enum RewriteError {
+    /// The definition cannot be read. Spans refer to it as file 0.
+    Invalid { diags: Vec<Diag> },
+    /// The host could not encrypt or decrypt a secret.
+    Crypter { message: str },
+    /// The secrets cannot be replaced without changing something else.
+    Layout,
+    /// A patch cannot be written at its path.
+    Path { path: str, message: str },
+}
 
 priv fn parsed(source: str) -> YamlTree fails { RewriteError } {
-    match try { parse_yaml(source)? } {
-        .Ok(tree) => tree.clone(),
-        .Err(e) => fail RewriteError { message: "invalid environment YAML: ${e.message}" },
+    parse_yaml(source) catch {
+        YamlFault { message } => fail RewriteError.Invalid { diags: [Diag { summary: message.clone() }] },
     }
+}
+
+// A definition whose secrets can all be seen. The secret an alias stands for is
+// at its anchor, so aliases are refused, as in evaluation.
+priv fn parsed_secrets(source: str) -> YamlTree fails { RewriteError } {
+    let tree = parsed(source)?
+    for node in tree.nodes {
+        if node.kind != .Alias { continue }
+        let r = Reader { lines: lines_of(source), file: 0, diags: [] }
+        decode_errors(mut r, tree, tree.root, "", 0)
+        fail RewriteError.Invalid { diags: std.mem.take(mut r.diags) }
+    }
+    tree
 }
 
 // The value of a mapping whose only key is `name`.
@@ -85,18 +107,18 @@ priv fn revealed(value: std.json.Value, known: Map<str, str>) -> std.json.Value 
 }
 
 priv fn json_of(tree: YamlTree) -> std.json.Value fails { RewriteError } {
-    std.json.Value.parse(tree.json()) ?? { fail RewriteError { message: "invalid environment YAML" } }
+    std.json.Value.parse(tree.json()) ?? { fail RewriteError.Layout }
 }
 
 priv fn checked(tree: YamlTree, move rewritten: str, known: Map<str, str>) -> str fails { RewriteError } {
     if revealed(json_of(tree)?, known) != revealed(json_of(parsed(rewritten)?)?, known) {
-        fail RewriteError { message: "cannot rewrite the secrets of this layout" }
+        fail RewriteError.Layout
     }
     rewritten
 }
 
 pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
-    let tree = parsed(source)?
+    let tree = parsed_secrets(source)?
     let calls = Vec.new<SecretCall>()
     secret_calls(tree, tree.root, false, false, mut calls)
     let edits = Vec.new<Edit>()
@@ -106,10 +128,11 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
         let argument = tree.nodes[id]
         if argument.kind != .Str { continue }
         let sealed = try { Providers.encrypt(environment, std.bytes.of_str(tree.value(id)))? } catch {
-            SecretHostError { message } => fail RewriteError { message: "encrypting: $message" },
+            SecretHostError { message } => fail RewriteError.Crypter { message: "encrypting: $message" },
         }
         let cipher = encode_ciphertext(sealed.view_of())
-        let start = argument.content.to_u64()
+        // A tag or anchor describes the plaintext, so it goes too.
+        let start = argument.start.to_u64()
         let text = "ciphertext: $cipher"
         if call.flow {
             text = "{$text}"
@@ -129,7 +152,7 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
 }
 
 pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
-    let tree = parsed(source)?
+    let tree = parsed_secrets(source)?
     let calls = Vec.new<SecretCall>()
     secret_calls(tree, tree.root, false, false, mut calls)
     let edits = Vec.new<Edit>()
@@ -142,14 +165,17 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
         if tree.nodes[field].kind != .Str { continue }
         let cipher = tree.value(field).to_owned()
         let payload = try { decode_ciphertext(cipher)? } catch {
-            e => fail RewriteError { message: e.message() },
+            e => {
+                let r = Reader { lines: lines_of(source), file: 0, diags: [] }
+                fail RewriteError.Invalid { diags: [Diag { summary: e.message(), span: node_span(r, tree, field) }] }
+            },
         }
         let opened = try { Providers.decrypt(environment, payload.view_of())? } catch {
-            SecretHostError { message } => fail RewriteError { message: "decrypting: $message" },
+            SecretHostError { message } => fail RewriteError.Crypter { message: "decrypting: $message" },
         }
-        let plaintext = opened.to_str() ?? { fail RewriteError { message: "decrypted secret is not UTF-8" } }
+        let plaintext = opened.to_str() ?? { fail RewriteError.Crypter { message: "decrypting: plaintext is not UTF-8" } }
         let argument = tree.nodes[id]
-        let start = argument.content.to_u64()
+        let start = argument.start.to_u64()
         let text = string_scalar(plaintext, call.flow)
         if !call.flow {
             let after = colon_after(source, tree.nodes[tree.child(call.mapping, 0)]) + 1

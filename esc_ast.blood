@@ -3,10 +3,10 @@ namespace esc
 // Source positions, diagnostics and the typed syntax tree of an environment,
 // after syntax/encoding/yaml.go and ast/*.go in the pinned SDK.
 
-@derive(Copy)
+@derive(Copy, Show)
 pub struct Pos { line: u64 = 0, column: u64 = 0, byte: u64 = 0 }
 
-@derive(Copy)
+@derive(Copy, Show)
 pub struct Span {
     // Index into `Ast.files`.
     file: u64,
@@ -14,6 +14,7 @@ pub struct Span {
     end: Pos,
 }
 
+@derive(Show)
 pub struct Diag {
     // 1 for an error, 2 for a warning, as hcl numbers them.
     severity: u64 = 1,

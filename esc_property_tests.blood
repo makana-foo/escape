@@ -101,12 +101,16 @@ test "written YAML reads back as the same value" (seed: u64, mut t: std.Tape) {
     assert canonical_json(document_value(flow)?) == canonical_json(value)
 }
 
+// What is not YAML, or has an alias, is refused.
+priv fn may_be_refused(source: str) -> bool {
+    if (try parse_yaml(source)) is .Ok(tree) { for node in tree.nodes { if node.kind == .Alias { break true } } else { false } } else { true }
+}
+
 test "encrypting and then decrypting secrets changes nothing else" (seed: u64, mut t: std.Tape) {
     let source = esc_grammar.definition(mut t)
     provide { esc_fixture.FixtureProviders } {
         let .Ok(sealed) = (try encrypt_secrets(source, "drawn")) else {
-            // Only a document that is not YAML may be refused.
-            assert (try parse_yaml(source)).is_err()
+            assert may_be_refused(source)
             return
         }
         let .Ok(opened) = (try decrypt_secrets(sealed, "drawn")) else { t.reject(); return }
