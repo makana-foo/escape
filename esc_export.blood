@@ -756,6 +756,41 @@ test "references detect cycles" {
     assert result.unknowns.contains("b")
 }
 
+// Resolves `p/a@2` to `p/a`, and keeps `p/b` from importing `p/shared`.
+priv layer Versioned: Environments {
+    fn authorize_import(importer: str, name: str, is_root: bool) -> () fails { LoadError } {
+        if importer == "p/b" && name == "p/shared" { fail LoadError { message: "$importer may not import $name" } }
+        if is_root != (importer == "root") { fail LoadError { message: "$importer is wrongly marked" } }
+    }
+
+    fn load_environment(name: str) -> Definition fails { LoadError } {
+        match name {
+            "p/a@2" => Definition { name: "p/a", source: "values: {from: \"$${context.currentEnvironment.name}\"}" },
+            "p/b" => Definition { name: "p/b", source: "imports: [p/shared]" },
+            "p/shared" => Definition { name: "p/shared", source: "values: {shared: 1}" },
+            "p/self@1" => Definition { name: "p/self", source: "imports: [p/self@1]" },
+            _ => fail LoadError { message: "no $name" },
+        }
+    }
+}
+
+priv fn loaded(source: str) -> str {
+    let none = no_environments()
+    provide { NoProviders, Versioned } { environment_json(evaluate_with_loader(source, "root", none, EvalMode {})) }
+}
+
+test "imports are authorized edge by edge and loaded under their resolved names" {
+    let out = loaded("imports: [p/shared, p/b, p/a@2, p/missing]")
+    assert out.contains("p/b may not import p/shared") && !out.contains("wrongly marked")
+    assert out.contains("\"shared\":{\"value\":1,") && out.contains("\"from\":{\"value\":\"p/a\",")
+    assert out.contains("\"environment\":\"p/a\"") && !out.contains("\"environment\":\"p/a@2\"")
+    assert out.contains("no p/missing")
+}
+
+test "a cycle through a resolved name is found" {
+    assert loaded("imports: [p/self@1]").contains("cyclic import of p/self@1")
+}
+
 // Each value holds the one before it twice.
 priv fn doubled(levels: u64) -> str {
     let document = "values:\n  v0: [x]\n"

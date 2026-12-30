@@ -74,6 +74,8 @@ struct Context {
     my_imports: u64 = 0,
     is_root: bool,
     rotating: bool,
+    // The name it was imported as, which `name` may resolve differently.
+    imported_as: str,
     // The `${context.rootEnvironment.name}` this environment sees.
     exec_root: str,
     context_json: std.json.Value,
@@ -95,7 +97,6 @@ struct Run {
     contexts: Vec<Context>,
     diags: Vec<Diag>,
     imports: Map<str, Imported>,
-    environments: std.json.Value,
     context: std.json.Value,
     validating: bool,
     show_secrets: bool,
@@ -675,7 +676,7 @@ priv fn member_accept(accept: std.json.Value, rotate_only: bool, key: str) -> (s
     (move schema, only)
 }
 
-priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers, Environments } {
     match r.g.exprs[x].state {
         .Done => { return r.g.exprs[x].value ?? unknown_value(mut r, x) },
         .Evaluating => {
@@ -701,7 +702,7 @@ priv fn unknown_value(mut r: Run, def: u64) -> u64 {
     new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
 }
 
-priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers, Environments } {
     // Outside rotation and checking of the root, rotate-only inputs are not evaluated.
     let rotating = r.contexts[ctx].rotating
     if rotate_only && ((!rotating && !r.validating) || !r.contexts[ctx].is_root) {
@@ -748,13 +749,13 @@ priv fn node_kind(g: Graph, x: u64) -> NodeKind {
 }
 
 // Evaluates an expression and checks it against `accept`.
-priv fn typed(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> (u64, bool) needs { Providers } {
+priv fn typed(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> (u64, bool) needs { Providers, Environments } {
     let out = evaluate(mut r, ctx, x, accept, rotate_only)
     let ok = validate(r.g, out, accept, mut r.diags)
     (out, ok)
 }
 
-priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
+priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers, Environments } {
     let kind = node_kind(r.g, x)
     match kind {
         .Interpolate => interpolate(mut r, ctx, x),
@@ -819,7 +820,7 @@ priv fn unknown_result(mut r: Run, value: u64) -> u64 {
     value
 }
 
-priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let node = r.g.exprs[x].node ?? { return unknown_result(mut r, out) }
     let count = r.g.ast.count(node)
@@ -842,7 +843,7 @@ priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
 }
 
 // Resolves one property access of `x` to a private copy of the value.
-priv fn access_value(mut r: Run, ctx: u64, x: u64, part: u64, accept: std.json.Value) -> u64 needs { Providers } {
+priv fn access_value(mut r: Run, ctx: u64, x: u64, part: u64, accept: std.json.Value) -> u64 needs { Providers, Environments } {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
     // Copied because following it can import, which adds to the syntax tree.
     let accessors = r.g.ast.part(node, part).access.clone()
@@ -947,7 +948,7 @@ priv fn is_object_value(g: Graph, value: u64) -> bool {
 
 // Walks the definition while it is literal structure, so that siblings are not
 // evaluated, and the value once it is not.
-priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs { Providers } {
+priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs { Providers, Environments } {
     if walk.accessors[0] is .Key(first) {
         if first == "imports" {
             let imports = r.contexts[walk.ctx].my_imports
@@ -1012,7 +1013,7 @@ priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs
 }
 
 // `${environments.project.name…}` imports `project/name` where it is used.
-priv fn environment_access(mut r: Run, walk: Walk) -> u64 needs { Providers } {
+priv fn environment_access(mut r: Run, walk: Walk) -> u64 needs { Providers, Environments } {
     if walk.accessors.len() < 3 { return invalid(mut r, walk, 0) }
     let project = object_key(mut r, walk, 1)
     let environment = object_key(mut r, walk, 2)
@@ -1102,7 +1103,7 @@ priv fn walk_unknown(mut r: Run, walk: Walk, move schema: std.json.Value, from: 
     out
 }
 
-priv fn secret(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn secret(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
     if r.g.ast.operand(node, 0).is_some() {
         let inner = r.g.exprs[x].items[0]
@@ -1138,7 +1139,7 @@ priv fn operand_text(g: Graph, x: u64, at: u64) -> Option<str> {
     .Some(g.ast.text_of(id).to_owned())
 }
 
-priv fn open(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn open(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = new_value(mut r, Value { def: x, schema: ALWAYS })
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let loaded = true
@@ -1175,7 +1176,7 @@ priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
     r.contexts[ctx].rotating && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
 }
 
-priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = new_value(mut r, Value { def: x, schema: ALWAYS })
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let loaded = true
@@ -1234,7 +1235,7 @@ priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
     unexport(mut r, output.value, x, "", output, output.secret)
 }
 
-priv fn concat(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn concat(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let operand = r.g.exprs[x].items[0]
     let (arrays, ok) = typed(mut r, ctx, operand, s_array(s_array(s_always())), false)
@@ -1261,7 +1262,7 @@ priv fn string_of(g: Graph, value: u64) -> str {
     ""
 }
 
-priv fn join(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn join(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let first = r.g.exprs[x].items[0]
     let second = r.g.exprs[x].items[1]
@@ -1280,7 +1281,7 @@ priv fn join(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
     out
 }
 
-priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let first = r.g.exprs[x].items[0]
     let second = r.g.exprs[x].items[1]
@@ -1312,7 +1313,7 @@ priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
     out
 }
 
-priv fn final_value(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn final_value(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let operand = r.g.exprs[x].items[0]
     let inner = evaluate(mut r, ctx, operand, s_always(), false)
     let out = adopt(mut r, x, inner)
@@ -1334,7 +1335,7 @@ priv fn adopt(mut r: Run, x: u64, inner: u64) -> u64 {
     new_value(mut r, Value { def: x, schema: r.g.values[inner].schema, data: move data })
 }
 
-priv fn validate_builtin(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
+priv fn validate_builtin(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environments } {
     let schema_expr = r.g.exprs[x].items[0]
     let value_expr = r.g.exprs[x].items[1]
     let (schema_value, schema_ok) = typed(mut r, ctx, schema_expr, json_schema_schema(), false)
@@ -1360,7 +1361,7 @@ priv fn validate_builtin(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers 
     out
 }
 
-priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers } {
+priv fn from_string(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let operand = r.g.exprs[x].items[0]
     let (arg, ok) = typed(mut r, ctx, operand, s_type("string"), false)
@@ -1409,7 +1410,7 @@ priv fn unspeakable(g: Graph, value: u64) -> Option<str> {
     .None
 }
 
-priv fn encode_value(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers } {
+priv fn encode_value(mut r: Run, ctx: u64, x: u64, kind: NodeKind) -> u64 needs { Providers, Environments } {
     let out = result(mut r, x)
     let operand = r.g.exprs[x].items[0]
     let arg = evaluate(mut r, ctx, operand, s_always(), false)
@@ -1445,7 +1446,13 @@ pub fn export_marks(mut g: Graph, value: u64, environment: str) {
 }
 
 // Loads and evaluates an imported environment once.
-priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Option<u64> needs { Providers } {
+priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Option<u64> needs { Providers, Environments } {
+    try { Environments.authorize_import(r.contexts[ctx].name, name, r.contexts[ctx].is_root)? } catch {
+        LoadError { message } => {
+            node_error(mut r, at, message.clone())
+            return .None
+        },
+    }
     if r.imports.get_view(name) is .Some(existing) {
         if existing.evaluating {
             node_error(mut r, at, "cyclic import of $name")
@@ -1458,18 +1465,19 @@ priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Opt
         node_error(mut r, at, "evaluation depth exceeded")
         return .None
     }
-    let found = r.environments.get(name) ?? {
-        node_error(mut r, at, "environment ${go_quoted(name)} not found")
-        return .None
+    let found = try { Environments.load_environment(name)? } catch {
+        LoadError { message } => {
+            node_error(mut r, at, message.clone())
+            return .None
+        },
     }
-    let source = if found.as_str() is .Some(text) { text.clone() } else { found.encode() }
     let before = r.diags.len()
-    let decl = load(source, name, mut r.g.ast, mut r.diags) ?? { return .None }
+    let decl = load(found.source, found.name, mut r.g.ast, mut r.diags) ?? { return .None }
     for i in before..r.diags.len() {
         if r.diags[i].severity == 1 { return .None }
     }
     let parent_root = r.contexts[ctx].exec_root.clone()
-    let child = new_context(mut r, move decl, name, parent_root, false, false)
+    let child = new_context(mut r, move decl, found.name, name, parent_root, false, false)
     r.depth = r.depth + 8
     let value = evaluate_context(mut r, child)
     r.depth = r.depth - 8
@@ -1483,7 +1491,7 @@ priv fn named(name: str) -> std.json.Value {
     std.json.ObjectBuilder.finish(move object)
 }
 
-priv fn new_context(mut r: Run, move decl: Decl, name: str, parent_root: str, is_root: bool, rotating: bool) -> u64 {
+priv fn new_context(mut r: Run, move decl: Decl, name: str, imported_as: str, parent_root: str, is_root: bool, rotating: bool) -> u64 {
     let exec_root = if parent_root.is_empty() || parent_root == "<yaml>" { name.clone() } else { parent_root.clone() }
     let out = std.json.object()
     if r.context is .Object { keys, values } {
@@ -1496,7 +1504,8 @@ priv fn new_context(mut r: Run, move decl: Decl, name: str, parent_root: str, is
     let context_json = std.json.ObjectBuilder.finish(move out)
     r.contexts.push(Context {
         name: name.clone(), decl_keys: decl.keys.clone(), decl_values: decl.values.clone(),
-        imports: decl.imports.clone(), is_root, rotating, exec_root: move exec_root, context_json: move context_json,
+        imports: decl.imports.clone(), is_root, rotating, imported_as: imported_as.clone(), exec_root: move exec_root,
+        context_json: move context_json,
     })
     r.contexts.len() - 1
 }
@@ -1515,7 +1524,7 @@ priv fn named_def(mut r: Run, name: str) -> u64 {
     })
 }
 
-priv fn evaluate_imports(mut r: Run, ctx: u64) needs { Providers } {
+priv fn evaluate_imports(mut r: Run, ctx: u64) needs { Providers, Environments } {
     let imports = r.contexts[ctx].imports.clone()
     let mine = Map.new<str, u64>()
     let names = Vec.new<str>()
@@ -1552,9 +1561,10 @@ priv fn reserved_key(key: str) -> bool {
     key == "imports" || key == "context" || key == "environments"
 }
 
-priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
+priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers, Environments } {
     let name = r.contexts[ctx].name.clone()
-    r.imports.insert(name.clone(), Imported { evaluating: true, value: .None })
+    let imported_as = r.contexts[ctx].imported_as.clone()
+    r.imports.insert(move imported_as, Imported { evaluating: true, value: .None })
     let context_def = named_def(mut r, "context")
     let context_json = r.contexts[ctx].context_json.clone()
     let context_value = unexport(mut r, context_json, context_def, "", nothing_marked(), false)
@@ -1641,12 +1651,17 @@ priv fn canonical_path(requested: str) -> str {
 /// Evaluates, checks or rotates the environment `source` defines. Imports are
 /// looked up in `environments`, a map of name to definition.
 pub fn evaluate_environment(source: str, name: str, environments: std.json.Value, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers } {
+    provide { EnvironmentMap(environments.clone()) } { evaluate_with_loader(source, name, context, mode) }
+}
+
+/// `evaluate_environment` with imports from the host's `Environments`.
+pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers, Environments } {
     let schemas = Vec.new<SchemaNode>()
     schemas.push(.Json(s_always()))
     let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>(), schemas: move schemas }
     let r = Run {
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
-        environments: environments.clone(), context: context.clone(), validating: mode.checking,
+        context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
         patches: Vec.new<Patch>(), budget: mode.budget, depth: 0, max_depth: mode.max_depth,
     }
@@ -1660,7 +1675,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
         for d in load_diags { if d.severity == 1 { failed = true } }
     }
     if loaded is .Some(decl) && !failed && (!decl.values.is_empty() || decl.import_entries != 0) {
-        ctx = new_context(mut r, decl.clone(), name, "", true, mode.rotate)
+        ctx = new_context(mut r, decl.clone(), name, name, "", true, mode.rotate)
         value = .Some(evaluate_context(mut r, ctx))
     }
     let root = 0u64

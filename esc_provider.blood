@@ -95,6 +95,32 @@ pub service Providers default NoProviders {
     fn rotate(name: str, inputs: ProviderValue, state: ProviderValue) -> ProviderValue fails { ProviderError }
 }
 
+/// An environment's definition, under the name the host resolved it to, such as
+/// `p/a` for `p/a@2`. That name is what its ranges, `currentEnvironment` and
+/// decryption use.
+pub struct Definition { name: str, source: str }
+
+@derive(Show)
+pub struct LoadError { message: str }
+
+/// Where imports come from, after upstream's `EnvironmentLoader`.
+pub service Environments {
+    // Asked for every import, also of an environment that is already loaded.
+    fn authorize_import(importer: str, name: str, is_root: bool) -> () fails { LoadError }
+    fn load_environment(name: str) -> Definition fails { LoadError }
+}
+
+/// Environments from a map of name to definition, which any may import.
+pub layer EnvironmentMap(move definitions: std.json.Value): Environments {
+    fn authorize_import(_importer: str, _name: str, _is_root: bool) -> () fails { LoadError } { () }
+
+    fn load_environment(name: str) -> Definition fails { LoadError } {
+        let found = definitions.get_view(name) ?? { fail LoadError { message: "environment ${go_quoted(name)} not found" } }
+        let source = if found is .Str(text) { text.clone() } else { found.to_owned().encode() }
+        Definition { name: name.clone(), source: move source }
+    }
+}
+
 pub layer NoProviders: Providers {
     fn schema(name: str) -> ProviderSchema fails { ProviderError } {
         fail ProviderError { message: "unknown provider ${std.json.encode(name)}" }

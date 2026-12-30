@@ -34,7 +34,8 @@ As a library, `namespace esc` offers:
 
 | Function | Does |
 |---|---|
-| `evaluate_environment` | evaluate, check or rotate; returns the evaluation graph |
+| `evaluate_environment` | evaluate, check or rotate, with imports from a map; returns the evaluation graph |
+| `evaluate_with_loader` | the same, with imports from the host's `Environments` |
 | `environment_json` | serialize that result as an `esc.Environment` |
 | `evaluate_with_host` | values, secret and unknown paths, diagnostics and patches only |
 | `encrypt_secrets`, `decrypt_secrets` | rewrite `fn::secret` arguments |
@@ -43,6 +44,9 @@ As a library, `namespace esc` offers:
 
 Providers, rotators and the crypter come from the `Providers` service in
 [esc_provider.blood](esc_provider.blood). The default, `NoProviders`, has none.
+
+`Environments` authorizes each import, then loads it once and may resolve its name, such as `p/a@2` to `p/a`. The
+resolved name appears in ranges and `currentEnvironment` and is the one decryption is asked for.
 
 `EvalMode` also sets:
 
@@ -97,8 +101,7 @@ with `blood test -k 'a patch' --fuzz 60s`.
 - Strings are UTF-8. Bytes from `fn::fromBase64` that are not become replacement characters, where upstream keeps
   them for `fn::toBase64` and writes them as `!!binary` in `fn::toYAML`. Pass binary data through still encoded.
 - `.inf` and `.nan` are exported as strings; upstream fails to export an environment that holds one.
-- Imports are given as a map. There is no environment loader service, so no import authorization, name
-  resolution or per-environment decrypter.
+- YAML may nest 125 levels deep, and an evaluation may import 255 environments. Neither limit is configurable.
 - Providers are tested only with upstream's test doubles. No real provider is implemented.
 - Edited documents keep their layout, so their bytes differ from upstream's unless the source was already in
   go-yaml's layout.
