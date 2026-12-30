@@ -211,7 +211,7 @@ priv fn round_label(text: str) -> str {
 }
 
 priv fn footer(report: Report, of: str) -> str {
-    "Ratios above are medians · logarithmic scale · $of · ${report.cpu} · revision ${report.revision}"
+    "Workload ratios above are medians · logarithmic scale · $of · ${report.cpu} · revision ${report.revision}"
 }
 
 priv fn time_marks(report: Report, wasm: bool) -> Vec<Mark> {
@@ -248,7 +248,9 @@ priv fn speed_tile(report: Report, wasm: bool) -> Tile { tile(median_ratio(time_
 
 priv fn memory_tile(report: Report, wasm: bool) -> Tile { tile(median_ratio(memory_marks(report, wasm)), MEMORY, "less memory", "more memory", "than Pulumi ESC") }
 
-priv fn size_tile(report: Report) -> Tile { tile(median_ratio(size_marks(report)), BRIGHT, "smaller", "larger", "module") }
+priv fn size_ratio(report: Report) -> f64 { report.pulumi_wasm_size.to_f64() / report.escape_wasm_size.to_f64() }
+
+priv fn size_tile(report: Report) -> Tile { tile(size_ratio(report), BRIGHT, "smaller", "larger", "module") }
 
 priv fn bytes_label(bytes: f64) -> str { mebibytes(bytes.to_u64()) }
 
@@ -302,7 +304,10 @@ pub fn wasm_size_chart(report: Report) -> str {
         title: "module size, WASM",
         subtitle: "The module as built, and compressed for transfer. Further left is smaller.",
         better: "times smaller than Pulumi ESC", worse: "larger", grouped: false,
-        tiles: [size_tile(report)],
+        tiles: [
+            tile(size_ratio(report), BRIGHT, "smaller", "larger", "uncompressed"),
+            tile(report.pulumi_wasm_gzip_size.to_f64() / report.escape_wasm_gzip_size.to_f64(), BRIGHT, "smaller", "larger", "gzip'd"),
+        ],
         marks: size_marks(report), label: bytes_label, unit: 1048576.0, footer: "Logarithmic scale · revision ${report.revision}",
     })
 }
@@ -328,7 +333,7 @@ priv fn summary(report: Report, wasm: bool) -> str {
 pub fn page(report: Report) -> str {
     let native = summary(report, false)
     let wasm = summary(report, true)
-    let (smaller, size) = versus(median_ratio(size_marks(report)), "smaller", "larger")
+    let (smaller, size) = versus(size_ratio(report), "smaller", "larger")
     let out = """
         # escape vs Pulumi ESC
 
