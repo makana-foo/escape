@@ -54,13 +54,15 @@ resolved name appears in ranges and `currentEnvironment` and is the one decrypti
 | Field | Default | Does |
 |---|---|---|
 | `budget` | 192 MiB | bounds the memory of an evaluation, roughly: 192 bytes a value and 640 a node of a definition, plus strings and keys |
+| `max_output` | 512 MiB | bounds the JSON of `environment_json`; more is left out, with a diagnostic |
 | `max_depth` | 256 | bounds chains of references and imports; much higher can overflow the stack |
 | `traces` | `true` | `false` exports empty traces, as upstream's `TraceModeNone` does |
 | `stop_on_load_errors` | `false` | evaluate nothing if the definition has errors, as upstream does |
 
 The budget estimates memory as measured in WebAssembly. It does not cover serializing the result, whose JSON with
 traces can be many times larger than the values, nor parsing a definition before its size is known, about 320 bytes a
-node. A host that runs definitions it did not write should lower the budget and limit their length.
+node, nor decoding the text given to `fn::fromJSON`. A host that runs definitions it did not write should lower
+`budget` and `max_output` and limit the length of a definition.
 
 The `escape_cli.main` program, in [programs](programs), reads a definition from standard input and prints its values as JSON. It has no
 providers, so `fn::open` and `fn::rotate` report an unknown provider:
@@ -104,6 +106,8 @@ with `blood test -k 'a patch' --fuzz 60s`.
   them for `fn::toBase64` and writes them as `!!binary` in `fn::toYAML`. Pass binary data through still encoded.
 - `.inf` and `.nan` are exported as strings; upstream fails to export an environment that holds one.
 - YAML may nest 125 levels deep, and an evaluation may import 255 environments. Neither limit is configurable.
+- The text of a list or an object, as interpolated or given to `fn::toString`, may take an eighth of the budget. Every
+  level quotes the one below, so 20 levels can take megabytes.
 - Providers are tested only with upstream's test doubles. No real provider is implemented.
 - Edited documents keep their layout, so their bytes differ from upstream's unless the source was already in
   go-yaml's layout.

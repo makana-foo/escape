@@ -1,0 +1,51 @@
+namespace escape
+
+// Definitions that nest deeply, wait for long chains, or grow quickly, up to and past their limits.
+
+priv fn nesting_times(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+priv fn leveled(open: str, inner: str, close: str, levels: u64) -> str {
+    "values:\n  a: ${nesting_times(open, levels)}$inner${nesting_times(close, levels)}\n"
+}
+
+priv fn projected(source: str, environments: std.json.Value) -> Evaluation {
+    let none = no_environments()
+    provide { NoProviders } { evaluate_with_host(source, "root", environments, none, EvalMode {}) }
+}
+
+priv fn projected_alone(source: str) -> Evaluation { projected(source, no_environments()) }
+
+test "text that doubles at every level is stopped before it is built" {
+    let quoted = "${leveled("{k: ", "1", "}", 10)}  b: \"x$${a}\"\n"
+    assert projected_alone(quoted).diagnostics.is_empty()
+    for call in ["\"x$${a}\"", "{fn::toString: \"$${a}\"}"] {
+        let source = "${leveled("{k: ", "1", "}", 100)}  b: $call\n"
+        assert exported(source, EvalMode {}).contains("exceeds its size limit")
+    }
+}
+
+test "what a builtin makes counts against the budget" {
+    let joined = "values:\n  d: ${nesting_times("d", 4000)}\n  a: {fn::join: [\"$${d}\", [${nesting_times("\"\", ", 200)}\"\"]]}\n"
+    assert exported(joined, EvalMode { budget: 512 * 1024 }).contains("exceeds its size limit")
+    assert !exported(joined, EvalMode { budget: 4 * 1024 * 1024 }).contains("exceeds its size limit")
+    let split = "values:\n  a: {fn::split: [\"\", ${nesting_times("s", 4000)}]}\n"
+    assert exported(split, EvalMode { budget: 512 * 1024 }).contains("exceeds its size limit")
+    assert !exported(split, EvalMode { budget: 4 * 1024 * 1024 }).contains("exceeds its size limit")
+}
+
+test "what is serialized is limited on its own" {
+    let source = leveled("[", "1", "]", 100)
+    let whole = exported(source, EvalMode {})
+    assert exported(source, EvalMode { max_output: whole.len() }) == whole
+    let refused = exported(source, EvalMode { max_output: whole.len() / 2 })
+    assert refused.starts_with("{\"evalDiags\":[") && refused.contains("exceeds its size limit") && !refused.contains("\"eval\":")
+    let none = no_environments()
+    provide { NoProviders } {
+        let run = evaluate_environment(source, "test", none, none, EvalMode { max_output: 1024 })
+        assert evaluated_environment_json(move run) is .None
+    }
+}

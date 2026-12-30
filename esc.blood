@@ -61,6 +61,8 @@ pub struct Graph {
     exprs: Vec<Expr>,
     values: Vec<Value>,
     schemas: Vec<SchemaNode>,
+    // The bytes it may be serialized to.
+    output: u64,
 }
 
 struct Context {
@@ -120,10 +122,12 @@ priv fn charge(mut r: Run, size: u64) -> bool {
         r.budget = r.budget - size
         return true
     }
-    if !r.exhausted { r.diags.push(Diag { summary: "evaluation output exceeds its size limit" }) }
+    if !r.exhausted { r.diags.push(too_large()) }
     r.exhausted = true
     false
 }
+
+priv fn too_large() -> Diag { Diag { summary: "evaluation output exceeds its size limit" } }
 
 priv fn new_value(mut r: Run, move value: Value) -> u64 {
     let size = VALUE_COST + match value.data {
@@ -316,10 +320,13 @@ struct Text {
     text: str,
     unknown: bool,
     secret: bool,
+    // Not finished, because it is too long.
+    cut: bool = false,
 }
 
-// value.toString. An object's inherited members are left out, as upstream does.
-priv fn text_of(g: Graph, value: u64) -> Text {
+// value.toString. An object's inherited members are left out, as upstream does. Every level quotes
+// the text of the one below again, which can double it, so no level may be longer than `most`.
+priv fn text_of(g: Graph, value: u64, most: u64) -> Text {
     let secret = g.values[value].secret
     if g.values[value].unknown { return Text { text: "[unknown]", unknown: true, secret } }
     match g.values[value].data {
@@ -331,7 +338,8 @@ priv fn text_of(g: Graph, value: u64) -> Text {
             let out = std.bytes.Bytes.new()
             let unknown = false
             for i in 0..items.len() {
-                let part = text_of(g, items[i])
+                let part = text_of(g, items[i], most)
+                if part.cut || out.len() + part.text.len() > most { return Text { text: "", unknown, secret, cut: true } }
                 if i != 0 { out.push_byte(44) }
                 go_quote(mut out, part.text)
                 unknown = unknown || part.unknown
@@ -343,7 +351,8 @@ priv fn text_of(g: Graph, value: u64) -> Text {
             let out = std.bytes.Bytes.new()
             let unknown = false
             for i in 0..keys.len() {
-                let part = text_of(g, ids[i])
+                let part = text_of(g, ids[i], most)
+                if part.cut || out.len() + keys[i].len() + part.text.len() > most { return Text { text: "", unknown, secret, cut: true } }
                 if i != 0 { out.push_byte(44) }
                 go_quote(mut out, keys[i])
                 out.push_byte(61)
@@ -354,6 +363,14 @@ priv fn text_of(g: Graph, value: u64) -> Text {
             Text { text: out.to_str() ?? "", unknown, secret }
         },
     }
+}
+
+// The text of a value, charged for; none when that is too much.
+priv fn charged_text(mut r: Run, value: u64) -> Option<Text> {
+    // Quoting it, and growing the buffer it goes to, take several times its size.
+    let text = text_of(r.g, value, r.budget / 8)
+    if !charge(mut r, if text.cut { std.u64.MAX } else { text.text.len() }) { return .None }
+    .Some(move text)
 }
 
 /// `esc.Value.ToJSON`: the plain JSON a value stands for.
@@ -406,6 +423,7 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
             let ids = Vec.with_capacity<u64>(items.len())
             let schemas = Vec.with_capacity<u64>(items.len())
             for i in 0..items.len() {
+                if r.exhausted { break }
                 let child = unexport(mut r, items[i], def, "$path[$i]", source, all)
                 schemas.push(r.g.values[child].schema)
                 ids.push(child)
@@ -421,6 +439,7 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
             let ids = Vec.with_capacity<u64>(keys.len())
             let schemas = Vec.with_capacity<u64>(keys.len())
             for i in order {
+                if r.exhausted { break }
                 // A repeated member keeps its last value.
                 if !names.is_empty() && names[names.len() - 1] == keys[i] {
                     let _ = names.pop() ?? ""
@@ -804,7 +823,7 @@ priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_onl
             let out = result(mut r, x)
             let operand = r.g.exprs[x].items[0]
             let arg = evaluate(mut r, ctx, operand, s_always(), false)
-            let text = text_of(r.g, arg)
+            let text = charged_text(mut r, arg) ?? { return unknown_result(mut r, out) }
             r.g.values[out].unknown = text.unknown
             r.g.values[out].secret = text.secret
             if !text.unknown { r.g.values[out].data = .Str(text.text.clone()) }
@@ -833,14 +852,11 @@ priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Envi
         text.push(r.g.ast.part(node, i).text)
         if r.g.ast.part(node, i).access.is_empty() { continue }
         let found = access_value(mut r, ctx, x, i, s_always())
-        let part = text_of(r.g, found)
+        // Repeated interpolation can double a string at every step.
+        let part = charged_text(mut r, found) ?? { return unknown_result(mut r, out) }
         r.g.values[out].unknown = contains_unknowns(r.g, out) || part.unknown
         r.g.values[out].secret = contains_secrets(r.g, out) || part.secret
-        if !part.unknown {
-            // Repeated interpolation can double a string at every step.
-            if !charge(mut r, part.text.len()) { return unknown_result(mut r, out) }
-            text.push(part.text)
-        }
+        if !part.unknown { text.push(part.text) }
     }
     r.g.values[out].data = .Str(if r.g.values[out].unknown { "[unknown]" } else { move text })
     out
@@ -1280,7 +1296,11 @@ priv fn join(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environment
         if r.g.values[values].data is .List(items) {
             for i in 0..items.len() { parts.push(string_of(r.g, items[i])) }
         }
-        r.g.values[out].data = .Str(std.text.join(parts, string_of(r.g, delimiter)))
+        let between = string_of(r.g, delimiter)
+        let length = between.len() * parts.len()
+        for part in parts { length += part.len() }
+        if !charge(mut r, length) { return unknown_result(mut r, out) }
+        r.g.values[out].data = .Str(std.text.join(parts, between))
     }
     out
 }
@@ -1310,6 +1330,7 @@ priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers, Environmen
         let ids = Vec.with_capacity<u64>(parts.len())
         let schema = new_schema(mut r, .Type("string"))
         for part in move parts {
+            if r.exhausted { break }
             ids.push(new_value(mut r, Value { def: x, schema, data: .Str(move part) }))
         }
         r.g.values[out].data = .List(move ids)
@@ -1621,6 +1642,9 @@ pub struct EvalMode {
     rotate_paths: Vec<str> = [],
     /// Roughly the bytes of memory an evaluation may take, not counting what it is serialized to.
     budget: u64 = 201326592,
+    /// The most bytes `environment_json` may write. Nesting makes that grow with the square of its depth,
+    /// so it is not bounded by the budget. What would take more is left out, with a diagnostic.
+    max_output: u64 = 536870912,
     /// How deeply references and imports may nest. Much more than the default can overflow the stack.
     max_depth: u64 = 256,
     /// Whether exported values say where they came from, as upstream's `TraceModeFull` does.
@@ -1665,7 +1689,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
 pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers, Environments } {
     let schemas = Vec.new<SchemaNode>()
     schemas.push(.Json(s_always()))
-    let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>(), schemas: move schemas }
+    let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>(), schemas: move schemas, output: mode.max_output }
     let r = Run {
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         context: context.clone(), validating: mode.checking,
@@ -1701,6 +1725,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
             exprs: std.mem.take(mut r.g.exprs),
             values: std.mem.take(mut r.g.values),
             schemas: std.mem.take(mut r.g.schemas),
+            output: mode.max_output,
         },
         name: name.clone(), value, context: my_context, root,
         diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),
