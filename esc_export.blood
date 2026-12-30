@@ -41,7 +41,7 @@ priv fn write_number(mut out: JsonText, text: str) {
 
 // Values and expressions are left out once there is more than `Graph.output`, as what has been written
 // is then going to be discarded.
-priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: str, depth: u64, traced: bool) {
+priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: str, traced: bool) {
     if out.len() > g.output {
         out.null()
         return
@@ -53,16 +53,14 @@ priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: st
     let kind = 0u64
     if g.values[value].data is .List(_) { kind = 1 }
     if g.values[value].data is .Object { .. } { kind = 2 }
-    if depth >= 128 {
-        out.null()
-    } else if kind == 1 {
+    if kind == 1 {
         let count = 0u64
         if g.values[value].data is .List(items) { count = items.len() }
         out.begin_array()
         for i in 0..count {
             let child = 0u64
             if g.values[value].data is .List(items) { child = items[i] }
-            write_value(mut out, mut g, child, at, depth + 1, traced)
+            write_value(mut out, mut g, child, at, traced)
         }
         out.end_array()
     } else if kind == 2 {
@@ -70,7 +68,7 @@ priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: st
         for key in merged_keys(g, value) {
             if member(g, value, key) is .Some(child) {
                 out.key(key)
-                write_value(mut out, mut g, child, at, depth + 1, traced)
+                write_value(mut out, mut g, child, at, traced)
             }
         }
         out.end_object()
@@ -89,9 +87,9 @@ priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: st
         out.begin_object()
         out.member("def")
         write_range(mut out, g, expr_span(g, g.values[value].def), at)
-        if g.values[value].base is .Some(below) && depth < 128 {
+        if g.values[value].base is .Some(below) {
             out.member("base")
-            write_value(mut out, mut g, below, "<import>", depth + 1, true)
+            write_value(mut out, mut g, below, "<import>", true)
         }
         out.end_object()
     } else {
@@ -111,11 +109,7 @@ priv fn write_no_trace(mut out: JsonText) {
     out.end_object()
 }
 
-priv fn write_schema(mut out: JsonText, key: str, schema: std.json.Value) {
-    out.key(key)
-    out.value(schema)
-}
-
+@inline(never)
 priv fn write_access_parts(mut out: JsonText, g: Graph, x: u64, node: u64, part: u64, environment: str) {
     let count = g.ast.part(node, part).access.len()
     out.begin_array()
@@ -149,139 +143,142 @@ priv fn write_operand(mut out: JsonText, g: Graph, key: str, x: u64, at: u64, en
     write_expr(mut out, g, g.exprs[x].items[at], environment, depth + 1)
 }
 
-// An argument upstream synthesizes, with no schema of its own.
-priv fn open_argument(mut out: JsonText, g: Graph, span: Option<Span>, environment: str) {
-    out.begin_object()
-    out.member("range")
-    write_range(mut out, g, span, environment)
+// How a builtin's operands are written.
+@derive(Copy, Eq)
+enum CallForm { Argument, List, Object }
+
+priv fn call_form(g: Graph, node: u64) -> CallForm {
+    match g.ast.nodes[node].kind {
+        .Validate | .Rotate => .Object,
+        .Join | .Split => .List,
+        .Open => if names_provider(g, node) { .Object } else { .Argument },
+        .Secret => if g.ast.operand(node, 0).is_some() { .Argument } else { .Object },
+        _ => .Argument,
+    }
 }
 
-priv fn arg_record(names: Vec<str>, schemas: Vec<std.json.Value>) -> std.json.Value {
-    s_record(names, schemas, .None)
+// Whether the provider is a member of the argument and not part of the builtin's name.
+priv fn names_provider(g: Graph, node: u64) -> bool {
+    let name = g.ast.name(node) ?? { return false }
+    g.ast.text_of(name) is "fn::open" | "fn::rotate"
 }
 
-priv fn write_builtin(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
+// Member `i` of the argument, in key order, and the operand it is.
+priv fn call_member(g: Graph, node: u64, i: u64) -> Option<(str, u64)> {
     let kind = g.ast.nodes[node].kind
-    let name = g.ast.name(node) ?? return
-    let args = g.ast.nodes[node].argument.to_u64()
-    let call = g.ast.text_of(name).to_owned()
+    match (kind, i) {
+        (.Validate, 0) => .Some(("schema", 0)),
+        (.Validate, 1) => .Some(("value", 1)),
+        (.Secret, 0) => .Some(("ciphertext", 0)),
+        (.Open | .Rotate, 0) => .Some(("inputs", 1)),
+        (.Open | .Rotate, 1) => if names_provider(g, node) { .Some(("provider", 0)) } else { .None },
+        (.Rotate, 2) => .Some(("state", 2)),
+        _ => .None,
+    }
+}
+
+// The frames of `write_builtin` and `write_expr` are on the stack once for each level, so what does
+// not recurse is kept out of them.
+priv fn write_builtin(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
     out.member("builtin")
     out.begin_object()
-    out.field_str("name", call)
-    out.member("nameRange")
-    write_range(mut out, g, g.ast.nodes[name].span, environment)
-    match kind {
-        .FromBase64 | .ToBase64 => {
-            write_schema(mut out, "argSchema", s_type("string"))
-            write_operand(mut out, g, "arg", x, 0, environment, depth)
-        },
-        .Concat => {
-            write_schema(mut out, "argSchema", s_array(s_array(s_always())))
-            write_operand(mut out, g, "arg", x, 0, environment, depth)
-        },
-        .Validate => {
-            let names = Vec.new<str>()
-            names.push("schema")
-            names.push("value")
-            let schemas = Vec.new<std.json.Value>()
-            schemas.push(json_schema_schema())
-            schemas.push(s_always())
-            write_schema(mut out, "argSchema", arg_record(names, schemas))
-            out.member("arg")
-            open_argument(mut out, g, g.ast.nodes[args].span, environment)
-            out.member("object")
-            out.begin_object()
-            write_operand(mut out, g, "schema", x, 0, environment, depth)
-            write_operand(mut out, g, "value", x, 1, environment, depth)
-            out.end_object()
-            out.end_object()
-        },
-        .Join | .Split => {
-            let prefix = Vec.new<std.json.Value>()
-            prefix.push(s_type("string"))
-            prefix.push(if kind == .Join { s_array(s_type("string")) } else { s_type("string") })
-            write_schema(mut out, "argSchema", s_tuple(move prefix))
-            out.member("arg")
-            open_argument(mut out, g, g.ast.nodes[args].span, environment)
-            out.member("list")
-            out.begin_array()
-            write_expr(mut out, g, g.exprs[x].items[0], environment, depth + 1)
-            write_expr(mut out, g, g.exprs[x].items[1], environment, depth + 1)
-            out.end_array()
-            out.end_object()
-        },
-        .Open | .Rotate => {
-            let rotating = kind == .Rotate
-            let long = call == "fn::open" || call == "fn::rotate"
-            let names = Vec.new<str>()
-            names.push("inputs")
-            let schemas = Vec.new<std.json.Value>()
-            schemas.push(g.exprs[x].input_schema.clone())
-            if long {
-                names.push("provider")
-                schemas.push(s_type("string"))
-            }
-            if rotating {
-                names.push("state")
-                schemas.push(g.exprs[x].state_schema.clone())
-            }
-            if long || rotating {
-                write_schema(mut out, "argSchema", arg_record(names, schemas))
-                out.member("arg")
-                open_argument(mut out, g, .None, "")
-                out.member("object")
-                out.begin_object()
-                write_operand(mut out, g, "inputs", x, 1, environment, depth)
-                if long { write_operand(mut out, g, "provider", x, 0, environment, depth) }
-                if rotating { write_operand(mut out, g, "state", x, 2, environment, depth) }
-                out.end_object()
-                out.end_object()
-            } else {
-                write_schema(mut out, "argSchema", g.exprs[x].input_schema)
-                write_operand(mut out, g, "arg", x, 1, environment, depth)
-            }
-        },
-        .Secret => {
-            write_schema(mut out, "argSchema", s_always())
-            if g.ast.operand(node, 0).is_some() {
-                write_operand(mut out, g, "arg", x, 0, environment, depth)
-            } else {
-                out.member("arg")
-                open_argument(mut out, g, g.ast.nodes[args].span, environment)
-                out.member("object")
-                out.begin_object()
-                write_operand(mut out, g, "ciphertext", x, 0, environment, depth)
-                out.end_object()
-                out.end_object()
-            }
-        },
-        _ => {
-            write_schema(mut out, "argSchema", s_always())
-            write_operand(mut out, g, "arg", x, 0, environment, depth)
-        },
+    write_call(mut out, g, x, node, environment)
+    let form = call_form(g, node)
+    if form == .Argument {
+        write_operand(mut out, g, "arg", x, if g.ast.nodes[node].kind == .Open { 1 } else { 0 }, environment, depth)
+        out.end_object()
+        return
     }
+    open_argument(mut out, g, node, environment)
+    if form == .List {
+        out.member("list")
+        out.begin_array()
+        for i in 0..2u64 { write_expr(mut out, g, g.exprs[x].items[i], environment, depth + 1) }
+        out.end_array()
+    } else {
+        out.member("object")
+        out.begin_object()
+        for i in 0..3u64 {
+            if call_member(g, node, i) is .Some((key, at)) { write_operand(mut out, g, key, x, at, environment, depth) }
+        }
+        out.end_object()
+    }
+    out.end_object()
     out.end_object()
 }
 
+// An argument that is not an expression of its own. Upstream synthesizes the one of a provider.
+@inline(never)
+priv fn open_argument(mut out: JsonText, g: Graph, node: u64, environment: str) {
+    let synthesized = g.ast.nodes[node].kind is .Open | .Rotate
+    out.member("arg")
+    out.begin_object()
+    out.member("range")
+    if synthesized { write_range(mut out, g, .None, "") }
+    else { write_range(mut out, g, g.ast.nodes[g.ast.nodes[node].argument.to_u64()].span, environment) }
+}
+
+// A builtin's name, and the schema of its argument.
+@inline(never)
+priv fn write_call(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str) {
+    let name = g.ast.name(node) ?? return
+    out.field_str("name", g.ast.text_of(name))
+    out.member("nameRange")
+    write_range(mut out, g, g.ast.nodes[name].span, environment)
+    let kind = g.ast.nodes[node].kind
+    let schema = match kind {
+        .FromBase64 | .ToBase64 => s_type("string"),
+        .Concat => s_array(s_array(s_always())),
+        .Validate => s_record(["schema", "value"], [json_schema_schema(), s_always()], .None),
+        .Join => s_tuple([s_type("string"), s_array(s_type("string"))]),
+        .Split => s_tuple([s_type("string"), s_type("string")]),
+        .Open | .Rotate => provider_schema(g, x, node),
+        _ => s_always(),
+    }
+    out.member("argSchema")
+    out.value(schema)
+}
+
+priv fn provider_schema(g: Graph, x: u64, node: u64) -> std.json.Value {
+    let rotating = g.ast.nodes[node].kind == .Rotate
+    let long = names_provider(g, node)
+    if !long && !rotating { return provider_inputs(g, x) }
+    let names = Vec.new<str>()
+    names.push("inputs")
+    let schemas = Vec.new<std.json.Value>()
+    schemas.push(provider_inputs(g, x))
+    if long {
+        names.push("provider")
+        schemas.push(s_type("string"))
+    }
+    if rotating {
+        names.push("state")
+        schemas.push(provider_state(g, x))
+    }
+    s_record(names, schemas, .None)
+}
+
+@inline(never)
 priv fn write_expr_head(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
     out.member("range")
     write_range(mut out, g, expr_span(g, x), environment)
     out.member("schema")
     write_schema_node(mut out, g.schemas, g.exprs[x].schema)
-    if g.exprs[x].base is .Some(below) && depth < 128 {
+    if g.exprs[x].base is .Some(below) && depth < MAX_HEIGHT {
         out.member("base")
         write_expr(mut out, g, g.values[below].def, environment, depth + 1)
     }
 }
 
 // Accesses of unknown values chain through their receivers' definitions.
+@inline(never)
 priv fn write_late_access(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
     let keys = Vec.new<str>()
     let inner = x
     loop {
         keys.push(g.exprs[inner].path.clone())
         let receiver = g.values[g.exprs[inner].receiver].def
-        if g.exprs[receiver].kind != .Access || keys.len() >= 128 { break }
+        if g.exprs[receiver].kind != .Access { break }
         inner = receiver
     }
     write_expr_head(mut out, g, inner, environment, depth)
@@ -310,7 +307,7 @@ priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth:
         return
     }
     out.begin_object()
-    if depth >= 128 {
+    if depth >= MAX_HEIGHT {
         out.member("range")
         write_range(mut out, g, .None, environment)
         out.end_object()
@@ -327,15 +324,7 @@ priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth:
         return
     }
     if g.exprs[x].kind == .Literal {
-        match g.ast.nodes[node].kind {
-            .Bool => { out.field_bool("literal", g.ast.text_of(node) == "true") },
-            .Number => {
-                out.member("literal")
-                write_number(mut out, g.ast.text_of(node))
-            },
-            .Str => { out.field_str("literal", g.ast.text_of(node)) },
-            _ => (),
-        }
+        write_literal(mut out, g, node)
         out.end_object()
         return
     }
@@ -371,30 +360,42 @@ priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth:
             }
         },
         .Object => {
-            let spans = Map.new<str, Option<Span>>()
-            let names = Vec.new<str>()
-            for i in 0..g.ast.count(node) {
-                let key = g.ast.key(node, i) ?? continue
-                let name = g.ast.text_of(key).to_owned()
-                if !spans.contains(name) { names.push(name.clone()) }
-                spans.insert(name.clone(), g.ast.nodes[key].span)
-            }
-            if !names.is_empty() {
-                names.sort()
-                out.member("keyRanges")
-                out.begin_object()
-                for name in names {
-                    out.key(name)
-                    write_range(mut out, g, spans.lookup(name.clone()) ?? .None, environment)
-                }
-                out.end_object()
-            }
+            write_key_ranges(mut out, g, node, environment)
             if !g.exprs[x].keys.is_empty() {
                 out.member("object")
                 write_members(mut out, g, x, environment, depth)
             }
         },
         _ => write_builtin(mut out, g, x, node, environment, depth),
+    }
+    out.end_object()
+}
+
+@inline(never)
+priv fn write_literal(mut out: JsonText, g: Graph, node: u64) {
+    match g.ast.nodes[node].kind {
+        .Bool => { out.field_bool("literal", g.ast.text_of(node) == "true") },
+        .Number => {
+            out.member("literal")
+            write_number(mut out, g.ast.text_of(node))
+        },
+        .Str => { out.field_str("literal", g.ast.text_of(node)) },
+        _ => (),
+    }
+}
+
+// Where each key of an object is; the last one, if it is repeated.
+@inline(never)
+priv fn write_key_ranges(mut out: JsonText, g: Graph, node: u64, environment: str) {
+    let order = key_order(g.ast, node)
+    if order.is_empty() { return }
+    out.member("keyRanges")
+    out.begin_object()
+    for i in 0..order.len() {
+        let key = g.ast.key(node, order[i]) ?? 0u64
+        if i + 1 < order.len() && g.ast.text_of(g.ast.key(node, order[i + 1]) ?? 0u64) == g.ast.text_of(key) { continue }
+        out.key(g.ast.text_of(key))
+        write_range(mut out, g, g.ast.nodes[key].span, environment)
     }
     out.end_object()
 }
@@ -413,7 +414,7 @@ priv fn write_properties(mut out: JsonText, mut g: Graph, value: u64, environmen
     for key in merged_keys(g, value) {
         if member(g, value, key) is .Some(child) {
             out.key(key)
-            write_value(mut out, mut g, child, environment, 1, traced)
+            write_value(mut out, mut g, child, environment, traced)
         }
     }
     out.end_object()
@@ -515,10 +516,10 @@ priv fn collect_traces(exported: std.json.Value, path: str, mut out: Vec<(str, s
 // keeps the traces of whatever it copies.
 pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
     let writer = JsonText.new()
-    write_value(mut writer, mut g, value, environment, 0, true)
+    write_value(mut writer, mut g, value, environment, true)
     let out = provider_value(g, value)
     let text = JsonText.finish(move writer)
-    if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 1024)? }) is .Ok(exported) {
+    if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 2 * MAX_HEIGHT + 8)? }) is .Ok(exported) {
         collect_traces(exported, "", mut out.traces)
     }
     out

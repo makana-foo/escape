@@ -343,6 +343,28 @@ priv fn json_number_end(text: [u8], from: u64) -> u64 {
     at
 }
 
+// Where the JSON array or object at `from` ends, going by its brackets; all of `text` if it does not.
+priv fn json_collection_end(text: [u8], from: u64) -> u64 {
+    let open = 0u64
+    let at = from
+    while at < text.len() {
+        match text[at] {
+            '"' => {
+                at = if std.json.scan_string_span(text, at, .Replace) is .Some(span) { span.end } else { text.len() }
+                continue
+            },
+            '[' | '{' => { open += 1 },
+            ']' | '}' => {
+                open -= 1
+                if open == 0 { return at + 1 }
+            },
+            _ => (),
+        }
+        at += 1
+    }
+    text.len()
+}
+
 /// The first JSON value in `text`, as `json.Decoder.Decode` reads it: what follows it is ignored,
 /// even right after a scalar.
 pub fn decode_json_value(text: str) -> std.json.Value fails { std.json.Bad } {
@@ -354,9 +376,10 @@ pub fn decode_json_value(text: str) -> std.json.Value fails { std.json.Bad } {
         't' | 'n' => { end = std.num.min(start + 4, bytes.len()) },
         'f' => { end = std.num.min(start + 5, bytes.len()) },
         '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { end = json_number_end(bytes, start) },
-        _ => std.json.skip_value_at(bytes, mut end, 0)?,
+        '[' | '{' => { end = json_collection_end(bytes, start) },
+        _ => { end = bytes.len() },
     }
-    std.json.Value.parse_bytes(bytes[start..end])?
+    std.json.decode_value_bytes(bytes[start..end], MAX_HEIGHT)?
 }
 
 test "the first JSON value is read whatever follows it" {

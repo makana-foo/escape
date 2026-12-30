@@ -8,8 +8,26 @@ priv fn nesting_times(text: str, count: u64) -> str {
     out
 }
 
+// `k1000` refers to `k1001` and so on up to the last, each within `open` and `close`.
+priv fn linked(links: u64, open: str, close: str, last: str) -> str {
+    let out = "values:\n"
+    for i in 0..links { out.push("  k${100000 + i}: $open\"$${k${100001 + i}}\"$close\n") }
+    out.push("  k${100000 + links}: $last\n")
+    out
+}
+
 priv fn leveled(open: str, inner: str, close: str, levels: u64) -> str {
     "values:\n  a: ${nesting_times(open, levels)}$inner${nesting_times(close, levels)}\n"
+}
+
+// `p/e0` imports `p/e1` and so on; the last one is `last`.
+priv fn import_chain(count: u64, last: str) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..count {
+        let source = if i + 1 == count { last.clone() } else { "imports: [p/e${i + 1}]\nvalues: {v$i: $i}" }
+        out.push("p/e$i", std.json.Value.Str(source))
+    }
+    std.json.ObjectBuilder.finish(move out)
 }
 
 priv fn projected(source: str, environments: std.json.Value) -> Evaluation {
@@ -18,6 +36,113 @@ priv fn projected(source: str, environments: std.json.Value) -> Evaluation {
 }
 
 priv fn projected_alone(source: str) -> Evaluation { projected(source, no_environments()) }
+
+// The innermost value of nested one-element lists, and how many there are.
+priv fn innermost(evaluation: Evaluation, key: str) -> (std.json.Value, u64) {
+    let at = evaluation.values.get(key) ?? std.json.Value.Null
+    let levels = 0u64
+    while at.is_array() {
+        at = at.at(0) ?? std.json.Value.Null
+        levels += 1
+    }
+    (move at, levels)
+}
+
+test "a chain of references is not limited by the stack" {
+    let result = projected_alone(linked(10000, "", "", "end"))
+    assert result.diagnostics.is_empty()
+    assert result.values.get("k100000")?.as_str() == .Some("end")
+    assert result.values.get("k109999")?.as_str() == .Some("end")
+}
+
+test "chains through every builtin wait and resume in place" {
+    for (open, close) in [
+        ("{fn::final: ", "}"), ("{fn::toString: ", "}"), ("{fn::join: [\"\", [", "]]}"),
+        ("{fn::validate: {schema: {type: string}, value: ", "}}"), ("{fn::fromBase64: {fn::toBase64: ", "}}"),
+        ("{fn::fromJSON: {fn::toJSON: ", "}}"), ("{fn::join: [\"\", {fn::split: [\",\", ", "]}]}"),
+    ] {
+        let result = projected_alone(linked(300, open, close, "end"))
+        assert result.diagnostics.is_empty()
+        assert result.values.get("k100000")?.as_str() == .Some("end")
+    }
+}
+
+test "every reference on a long cycle is unknown, and the cycle is reported once" {
+    for length in [1u64, 2, 1000] {
+        let result = projected_alone(linked(length - 1, "", "", "$${k100000}"))
+        assert result.unknowns.len() == length
+        assert result.diagnostics.len() == 1 && result.diagnostics[0].contains("cyclic reference to k100000")
+    }
+}
+
+test "interpolation goes on after each part it waited for" {
+    let source = "values:\n  a: \"1$${c}2$${d}3$${c}4\"\n  c: \"<$${d}>\"\n  d: {fn::secret: x}\n"
+    let result = projected_alone(source)
+    assert result.diagnostics.is_empty()
+    assert result.values.get("a")?.as_str() == .Some("1<x>2x3<x>4")
+    assert result.secrets.len() == 3
+}
+
+test "environments import each other in long chains" {
+    let result = projected("imports: [p/e0]\nvalues: {copy: \"$${z}\"}", import_chain(400, "values: {z: 7}"))
+    assert result.diagnostics.is_empty()
+    assert result.values.get("copy")?.as_u64() == .Some(7)
+    assert result.values.get("v398")?.as_u64() == .Some(398)
+}
+
+test "a long cycle of imports is reported where it closes" {
+    let result = projected("imports: [p/e0]\nvalues: {}", import_chain(300, "imports: [p/e0]\nvalues: {z: 7}"))
+    assert result.diagnostics.len() == 1 && result.diagnostics[0].contains("cyclic import of p/e0")
+    assert result.values.get("z")?.as_u64() == .Some(7)
+}
+
+test "an environment used in place is evaluated where it is waited for" {
+    let source = "values: {a: \"$${environments.p.e0.z}-$${b}\", b: \"$${environments.p.e0.v0}\"}"
+    let result = projected(source, import_chain(200, "values: {z: 7}"))
+    assert result.diagnostics.is_empty()
+    assert result.values.get("a")?.as_str() == .Some("7-0")
+}
+
+test "imports that fail are left out, and one imported twice is there once" {
+    let source = "imports: [p/e1, p/missing, p/e0, p/e1]\nvalues: {n: {fn::toJSON: \"$${imports}\"}}"
+    let result = projected(source, import_chain(2, "values: {z: 7}"))
+    assert result.diagnostics.len() == 1
+    assert result.values.get("n")?.as_str() == .Some(r#"{"p/e0":{"v0":0,"z":7},"p/e1":{"z":7}}"#)
+}
+
+test "literals nest up to the limit and are refused past it" {
+    for (open, close) in [("[", "]"), ("{k: ", "}"), ("{fn::final: ", "}")] {
+        // The document and `values` are the first two levels.
+        assert projected_alone(leveled(open, "1", close, MAX_HEIGHT - 2)).diagnostics.is_empty()
+        for past in [MAX_HEIGHT - 1, 2 * MAX_HEIGHT, 9000] {
+            let refused = projected_alone(leveled(open, "1", close, past))
+            assert refused.diagnostics.len() == 1 && refused.diagnostics[0].contains("exceeded max depth")
+        }
+    }
+}
+
+test "values nest through references up to the limit and never lose data silently" {
+    // Data nests here faster than evaluation does.
+    let (leaf, levels) = innermost(projected_alone(linked(100, "[[[[", "]]]]", "end")), "k100000")
+    assert leaf.as_str() == .Some("end") && levels == 400
+    let past = projected_alone(linked(200, "[[[[", "]]]]", "end"))
+    assert !past.diagnostics.is_empty() && past.diagnostics[0].contains("exceeds the maximum depth of")
+    assert !past.unknowns.is_empty()
+}
+
+test "a value that is deep only because of what it overrides is limited too" {
+    let result = projected("imports: [p/e0]\nvalues: {}", import_chain(2 * MAX_HEIGHT, "values: {z: 7}"))
+    assert !result.diagnostics.is_empty() && result.diagnostics[0].contains("exceeds the maximum depth of")
+}
+
+test "deep values are encoded, decoded and exported whole" {
+    let source = "${leveled("[", "1", "]", 200)}  b: {fn::toJSON: \"$${a}\"}\n  c: {fn::fromJSON: \"$${b}\"}\n"
+    let result = projected_alone(source)
+    assert result.diagnostics.is_empty()
+    let (leaf, levels) = innermost(result, "c")
+    assert leaf.as_u64() == .Some(1) && levels == 200
+    assert !exported(source, EvalMode {}).contains("exceed")
+}
 
 test "text that doubles at every level is stopped before it is built" {
     let quoted = "${leveled("{k: ", "1", "}", 10)}  b: \"x$${a}\"\n"
@@ -48,4 +173,13 @@ test "what is serialized is limited on its own" {
         let run = evaluate_environment(source, "test", none, none, EvalMode { max_output: 1024 })
         assert evaluated_environment_json(move run) is .None
     }
+}
+
+test "consumed tokens are dropped without losing a key" {
+    // Flow mappings whose keys are recognized only after more tokens than are kept.
+    let source = "values:\n"
+    for i in 0..600 { source.push("  k$i: {a: [$i, {b: c}], \"d e\": 'f'}\n") }
+    let result = projected_alone(source)
+    assert result.diagnostics.is_empty() && result.values.len() == 600
+    assert result.values.get("k599")?.encode() == r#"{"a":[599,{"b":"c"}],"d e":"f"}"#
 }

@@ -295,6 +295,7 @@ priv fn report_at(mut r: Reader, ast: Ast, id: u64, move summary: str) {
 priv fn text_part(move text: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move text) }
 
 // Splits a string into its interpolated parts.
+@inline(never)
 priv fn parse_string(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, path: PathId) -> u64 {
     let span = node_span(r, tree, yaml)
     let value = tree.value(yaml)
@@ -369,7 +370,7 @@ priv fn parse_expr(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, path:
 // Whether upstream can decode go-yaml's tree, which most definitions pass.
 priv fn decodable(tree: YamlTree, id: u64, depth: u64) -> bool {
     let node = tree.nodes[id]
-    if node.invalid || node.kind == .Alias || depth >= 128 { return false }
+    if node.invalid || node.kind == .Alias || depth > MAX_HEIGHT { return false }
     for i in 0..node.count.to_u64() {
         let child = tree.child(id, i)
         if node.kind == .Map && i % 2 == 0 && tree.nodes[child].kind != .Str { return false }
@@ -388,7 +389,7 @@ priv fn decode_errors(mut r: Reader, tree: YamlTree, id: u64, path: str, depth: 
         r.diags.push(Diag { summary: "alias nodes are not supported", span: node_span(r, tree, id), path: path.clone() })
         return
     }
-    if depth >= 128 {
+    if depth > MAX_HEIGHT {
         r.diags.push(Diag { summary: "exceeded max depth", path: path.clone() })
         return
     }
@@ -441,36 +442,53 @@ priv fn parse_object(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, pat
             let args = parse_expr(mut r, mut ast, tree, tree.child(yaml, 1), at)
             return parse_builtin(mut r, mut ast, kind, span, path, name, args)
         }
-        if std.text.get_view(tree.value(key), 0, 4) is .Some(prefix) && std.text.eq_ignore_ascii_case(prefix, "fn::") {
-            r.diags.push(Diag { summary: "'fn::' is a reserved prefix", span: node_span(r, tree, key), path: ast.path_text(path) })
-        }
-    } else {
-        for i in 0..count {
-            let key = tree.value(tree.child(yaml, i * 2))
-            if key.starts_with("fn::") {
-                r.diags.push(Diag {
-                    summary: "illegal call to builtin function: ${go_quoted(key)} must be the only key within its containing object",
-                    span,
-                    path: ast.path_text(path),
-                })
-            }
-        }
     }
+    check_call_keys(mut r, ast, tree, yaml, path, span)
     let base = r.pending.len()
     for i in 0..count {
         let key_node = tree.child(yaml, i * 2)
         let at = key_path(mut ast, path, tree.value(key_node))
-        let key = parse_expr(mut r, mut ast, tree, key_node, at)
-        if ast.nodes[key].kind == .Str {
-            r.pending.push(.Some(key))
-        } else {
-            report_at(mut r, ast, key, "object keys must be strings")
-            r.pending.push(.None)
-        }
+        parse_key(mut r, mut ast, tree, key_node, at)
         let value = parse_expr(mut r, mut ast, tree, tree.child(yaml, i * 2 + 1), at)
         r.pending.push(.Some(value))
     }
     close_collection(mut r, mut ast, .Object, span, path, base)
+}
+
+// Kept out of `parse_object`, whose frame is on the stack once for each level.
+@inline(never)
+priv fn parse_key(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, path: PathId) {
+    // Only a definition whose keys are all strings is read.
+    let key = parse_string(mut r, mut ast, tree, yaml, path)
+    if ast.nodes[key].kind == .Str {
+        r.pending.push(.Some(key))
+    } else {
+        report_at(mut r, ast, key, "object keys must be strings")
+        r.pending.push(.None)
+    }
+}
+
+// Reports the keys of an object that look like calls, which it is not.
+@inline(never)
+priv fn check_call_keys(mut r: Reader, ast: Ast, tree: YamlTree, yaml: u64, path: PathId, span: Option<Span>) {
+    let count = tree.count(yaml) / 2
+    if count == 1 {
+        let key = tree.child(yaml, 0)
+        if std.text.get_view(tree.value(key), 0, 4) is .Some(prefix) && std.text.eq_ignore_ascii_case(prefix, "fn::") {
+            r.diags.push(Diag { summary: "'fn::' is a reserved prefix", span: node_span(r, tree, key), path: ast.path_text(path) })
+        }
+        return
+    }
+    for i in 0..count {
+        let key = tree.value(tree.child(yaml, i * 2))
+        if key.starts_with("fn::") {
+            r.diags.push(Diag {
+                summary: "illegal call to builtin function: ${go_quoted(key)} must be the only key within its containing object",
+                span,
+                path: ast.path_text(path),
+            })
+        }
+    }
 }
 
 // The value of an object's `field`; the last one wins.
@@ -513,6 +531,7 @@ priv fn named_provider(mut ast: Ast, name: u64, skip: u32) -> u64 {
     ast.add(node)
 }
 
+@inline(never)
 priv fn parse_builtin(mut r: Reader, mut ast: Ast, kind: NodeKind, span: Option<Span>, path: PathId, name: u64, args: u64) -> u64 {
     let call = ast.text_of(name).to_owned()
     let shape = ast.nodes[args].kind

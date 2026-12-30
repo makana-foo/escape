@@ -223,15 +223,42 @@ struct YamlParser {
     handles: Map<str, str>,
 }
 
-priv const MAX_YAML_DEPTH: u64 = 1000
+// A collection whose end has not been read. They are kept on the heap, so that deep nesting is
+// refused and does not overflow the stack.
+@derive(Copy)
+struct YamlFrame {
+    form: YamlForm,
+    id: u64,
+    // Where its children start in `YamlParser.pending`.
+    base: u64,
+    open: Mark,
+    expect: YamlExpect = .Entry,
+}
 
-@inline
+@derive(Copy, Eq)
+enum YamlForm { BlockSequence, IndentlessSequence, BlockMapping, FlowSequence, FlowPair, FlowMapping }
+
+// What a mapping reads next: an entry, or the value of the key before, which can only be absent when
+// a flow mapping's key was not marked as one.
+@derive(Copy, Eq)
+enum YamlExpect { Entry, Value, NoValue }
+
+// What reading a collection needs next.
+@derive(Copy)
+enum YamlStep {
+    Node { block: bool, indentless: bool },
+    // An entry of a flow sequence that is a mapping of its own.
+    Pair(Mark),
+    Closed,
+}
+
+@inline(always)
 priv fn next_token(mut p: YamlParser, src: [u8]) -> Token fails { YamlFault } {
     if !p.scanner.available { fetch_more(mut p.scanner, src)? }
     p.scanner.tokens[p.scanner.head]
 }
 
-@inline
+@inline(always)
 priv fn skip_token(mut p: YamlParser) {
     p.scanner.available = false
     p.scanner.head += 1
@@ -304,8 +331,63 @@ priv fn resolve_tag(p: YamlParser, src: [u8], token: Token) -> Option<str> fails
 
 priv const CORE_TAG: str = "tag:yaml.org,2002:"
 
-priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, depth: u64) -> u64 fails { YamlFault } {
-    if depth >= MAX_YAML_DEPTH { fail YamlFault { message: "yaml: exceeded max depth of 1000" } }
+// Reads a node and everything in it.
+priv fn parse_nodes(mut p: YamlParser, src: [u8]) -> u64 fails { YamlFault } {
+    let frame = YamlFrame { form: .BlockMapping, id: 0, base: 0, open: Mark {} }
+    if !parse_node(mut p, src, true, false, mut frame)? { return (p.pending.pop() ?? 0u32).to_u64() }
+    // The collections around `frame`.
+    let around = Vec.new<YamlFrame>()
+    loop {
+        let inner = frame
+        let opened = match continue_collection(mut p, src, mut frame)? {
+            .Node { block, indentless } => parse_node(mut p, src, block, indentless, mut inner)?,
+            .Pair(start) => {
+                let id = add_node(mut p, YamlNode {
+                    kind: .Map, style: .Flow, line: start.line + 1, column: start.column + 1,
+                    start: start.pos, content: start.pos, end: start.pos,
+                })
+                inner = YamlFrame { form: .FlowPair, id, base: p.pending.len(), open: start }
+                true
+            },
+            .Closed => {
+                let id = frame.id
+                frame = around.pop() ?? { return id }
+                p.pending.push(id.to_u32())
+                false
+            },
+        }
+        if opened {
+            around.push(frame)
+            if around.len() >= MAX_HEIGHT { fail YamlFault { message: "yaml: exceeded max depth of $MAX_HEIGHT" } }
+            frame = inner
+        }
+    }
+}
+
+// Begins collection `node` at the token that opens it.
+priv fn open_collection(mut p: YamlParser, src: [u8], node: YamlNode, form: YamlForm, mut inner: YamlFrame) -> bool fails { YamlFault } {
+    let id = add_node(mut p, node)
+    let start = next_token(mut p, src)?.start
+    if form != .IndentlessSequence { skip_token(mut p) }
+    inner = YamlFrame { form, id, base: p.pending.len(), open: start }
+    true
+}
+
+priv fn add_leaf(mut p: YamlParser, node: YamlNode) -> bool {
+    let id = add_node(mut p, node)
+    p.pending.push(id.to_u32())
+    false
+}
+
+priv fn add_missing(mut p: YamlParser, at: Mark) {
+    let id = missing_node(mut p, at)
+    p.pending.push(id.to_u32())
+}
+
+// Reads a scalar or an alias into `pending`, or sets `inner` to the collection that begins here and
+// answers that it did.
+@inline(always)
+priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, mut inner: YamlFrame) -> bool fails { YamlFault } {
     let token = next_token(mut p, src)?
     let start = token.start
     let node = YamlNode {
@@ -318,7 +400,7 @@ priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, 
         skip_token(mut p)
         node.kind = .Alias
         node.value = token.value
-        return add_node(mut p, node)
+        return add_leaf(mut p, node)
     }
     // An anchor and a tag, in either order.
     let anchored = false
@@ -345,7 +427,7 @@ priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, 
     node.content = token.start.pos
     if indentless && token.kind == .BlockEntry {
         node.kind = .Seq
-        return block_sequence(mut p, src, node, true, depth)?
+        return open_collection(mut p, src, node, .IndentlessSequence, mut inner)?
     }
     match token.kind {
         .Scalar => {
@@ -354,31 +436,31 @@ priv fn parse_node(mut p: YamlParser, src: [u8], block: bool, indentless: bool, 
             node.value = token.value
             node.end = token.end.pos
             scalar_kind(mut node, core, p, src)?
-            add_node(mut p, node)
+            add_leaf(mut p, node)
         },
         .FlowSequenceStart => {
             node.kind = .Seq
             node.style = .Flow
-            flow_sequence(mut p, src, node, depth)?
+            open_collection(mut p, src, node, .FlowSequence, mut inner)?
         },
         .FlowMappingStart => {
             node.kind = .Map
             node.style = .Flow
-            flow_mapping(mut p, src, node, depth)?
+            open_collection(mut p, src, node, .FlowMapping, mut inner)?
         },
         .BlockSequenceStart if block => {
             node.kind = .Seq
-            block_sequence(mut p, src, node, false, depth)?
+            open_collection(mut p, src, node, .BlockSequence, mut inner)?
         },
         .BlockMappingStart if block => {
             node.kind = .Map
-            block_mapping(mut p, src, node, depth)?
+            open_collection(mut p, src, node, .BlockMapping, mut inner)?
         },
         _ => {
             if !anchored && tag.is_none() { fail parse_fault(start, token.start, "did not find expected node content") }
             node.content = start.pos
             scalar_kind(mut node, core, p, src)?
-            add_node(mut p, node)
+            add_leaf(mut p, node)
         },
     }
 }
@@ -403,56 +485,69 @@ priv fn scalar_kind(mut node: YamlNode, tag: str, p: YamlParser, src: [u8]) fail
     node.invalid = plain_kind(owned_text(p, src, node.value)?) != node.kind
 }
 
-priv fn block_sequence(mut p: YamlParser, src: [u8], node: YamlNode, indentless: bool, depth: u64) -> u64 fails { YamlFault } {
-    let id = add_node(mut p, node)
-    let base = p.pending.len()
-    let open = next_token(mut p, src)?.start
-    if !indentless { skip_token(mut p) }
-    while true {
+// Goes on with a collection up to its next node or its end, adding what is absent.
+@inline(always)
+priv fn continue_collection(mut p: YamlParser, src: [u8], mut f: YamlFrame) -> YamlStep fails { YamlFault } {
+    match f.form {
+        .BlockSequence | .IndentlessSequence => continue_block_sequence(mut p, src, f)?,
+        .BlockMapping => continue_block_mapping(mut p, src, mut f)?,
+        .FlowSequence => {
+            if !flow_entry(mut p, src, p.pending.len() == f.base, .FlowSequenceEnd, f.open, "did not find expected ',' or ']'")? {
+                return close_flow(mut p, src, f)?
+            }
+            let token = next_token(mut p, src)?
+            if token.kind == .Key { .Pair(token.start) } else { .Node { block: false, indentless: false } }
+        },
+        .FlowPair => continue_flow_pair(mut p, src, mut f)?,
+        .FlowMapping => continue_flow_mapping(mut p, src, mut f)?,
+    }
+}
+
+@inline(always)
+priv fn continue_block_sequence(mut p: YamlParser, src: [u8], f: YamlFrame) -> YamlStep fails { YamlFault } {
+    let indentless = f.form == .IndentlessSequence
+    loop {
         let entry = next_token(mut p, src)?
         if entry.kind != .BlockEntry {
-            if indentless { break }
-            if entry.kind != .BlockEnd { fail parse_fault(open, entry.start, "did not find expected '-' indicator") }
-            skip_token(mut p)
-            break
+            if !indentless {
+                if entry.kind != .BlockEnd { fail parse_fault(f.open, entry.start, "did not find expected '-' indicator") }
+                skip_token(mut p)
+            }
+            close_node(mut p, f.id, f.base, .None)
+            return .Closed
         }
         skip_token(mut p)
         let after = next_token(mut p, src)?.kind
         let absent = after is .BlockEntry | .BlockEnd || (indentless && after is .Key | .Value)
-        let child = if absent { missing_node(mut p, entry.end) } else { parse_node(mut p, src, true, false, depth + 1)? }
-        p.pending.push(child.to_u32())
+        if !absent { return .Node { block: true, indentless: false } }
+        add_missing(mut p, entry.end)
     }
-    close_node(mut p, id, base, .None)
-    id
 }
 
-priv fn block_mapping(mut p: YamlParser, src: [u8], node: YamlNode, depth: u64) -> u64 fails { YamlFault } {
-    let id = add_node(mut p, node)
-    let base = p.pending.len()
-    let open = next_token(mut p, src)?.start
-    skip_token(mut p)
-    while true {
-        let key = next_token(mut p, src)?
-        if key.kind == .BlockEnd {
-            skip_token(mut p)
-            break
+@inline(always)
+priv fn continue_block_mapping(mut p: YamlParser, src: [u8], mut f: YamlFrame) -> YamlStep fails { YamlFault } {
+    loop {
+        let mark = next_token(mut p, src)?
+        if f.expect == .Entry {
+            if mark.kind == .BlockEnd {
+                skip_token(mut p)
+                close_node(mut p, f.id, f.base, .None)
+                return .Closed
+            }
+            if mark.kind != .Key { fail parse_fault(f.open, mark.start, "did not find expected key") }
+            f.expect = .Value
+        } else {
+            f.expect = .Entry
+            if mark.kind != .Value {
+                add_missing(mut p, mark.start)
+                continue
+            }
         }
-        if key.kind != .Key { fail parse_fault(open, key.start, "did not find expected key") }
-        let name = block_operand(mut p, src, key, depth)?
-        p.pending.push(name.to_u32())
-        let colon = next_token(mut p, src)?
-        let value = if colon.kind == .Value { block_operand(mut p, src, colon, depth)? } else { missing_node(mut p, colon.start) }
-        p.pending.push(value.to_u32())
+        // What follows the `?` or `:`.
+        skip_token(mut p)
+        if !(next_token(mut p, src)?.kind is .Key | .Value | .BlockEnd) { return .Node { block: true, indentless: true } }
+        add_missing(mut p, mark.end)
     }
-    close_node(mut p, id, base, .None)
-    id
-}
-
-// What follows the `?` or `:` token `mark` in a block mapping.
-priv fn block_operand(mut p: YamlParser, src: [u8], mark: Token, depth: u64) -> u64 fails { YamlFault } {
-    skip_token(mut p)
-    if next_token(mut p, src)?.kind is .Key | .Value | .BlockEnd { return missing_node(mut p, mark.end) }
-    parse_node(mut p, src, true, true, depth + 1)?
 }
 
 // Moves to the next entry of a flow collection, or answers that there is none.
@@ -465,80 +560,78 @@ priv fn flow_entry(mut p: YamlParser, src: [u8], first: bool, close: TokenKind, 
     next_token(mut p, src)?.kind != close
 }
 
-// A key after `?` in a flow mapping, which may be left out.
-priv fn flow_key(mut p: YamlParser, src: [u8], depth: u64) -> u64 fails { YamlFault } {
+// Whether the value of an entry in a flow collection ended by `close` is there to be read.
+priv fn flow_value(mut p: YamlParser, src: [u8], close: TokenKind) -> bool fails { YamlFault } {
     let token = next_token(mut p, src)?
-    if token.kind is .Value | .FlowEntry | .FlowMappingEnd { return missing_node(mut p, token.start) }
-    parse_node(mut p, src, false, false, depth + 1)?
-}
-
-// The value of an entry in a flow collection ended by `close`, if there is one.
-priv fn flow_value(mut p: YamlParser, src: [u8], close: TokenKind, depth: u64) -> u64 fails { YamlFault } {
-    let token = next_token(mut p, src)?
-    if token.kind != .Value { return missing_node(mut p, token.start) }
+    if token.kind != .Value {
+        add_missing(mut p, token.start)
+        return false
+    }
     skip_token(mut p)
     let after = next_token(mut p, src)?
-    if after.kind == close || after.kind == .FlowEntry {
-        return missing_node(mut p, if close == .FlowSequenceEnd { token.start } else { after.start })
-    }
-    parse_node(mut p, src, false, false, depth + 1)?
+    if after.kind != close && after.kind != .FlowEntry { return true }
+    add_missing(mut p, if close == .FlowSequenceEnd { token.start } else { after.start })
+    false
 }
 
-priv fn close_flow(mut p: YamlParser, src: [u8], id: u64, base: u64) -> u64 fails { YamlFault } {
+priv fn close_flow(mut p: YamlParser, src: [u8], f: YamlFrame) -> YamlStep fails { YamlFault } {
     let end = next_token(mut p, src)?.end.pos
     skip_token(mut p)
-    close_node(mut p, id, base, .Some(end))
-    id
-}
-
-priv fn flow_sequence(mut p: YamlParser, src: [u8], node: YamlNode, depth: u64) -> u64 fails { YamlFault } {
-    let id = add_node(mut p, node)
-    let base = p.pending.len()
-    let open = next_token(mut p, src)?.start
-    skip_token(mut p)
-    while flow_entry(mut p, src, p.pending.len() == base, .FlowSequenceEnd, open, "did not find expected ',' or ']'")? {
-        let token = next_token(mut p, src)?
-        let child = if token.kind == .Key { flow_pair(mut p, src, token.start, depth + 1)? } else { parse_node(mut p, src, false, false, depth + 1)? }
-        p.pending.push(child.to_u32())
-    }
-    close_flow(mut p, src, id, base)?
+    close_node(mut p, f.id, f.base, .Some(end))
+    .Closed
 }
 
 // `key: value` as an element of a flow sequence: a mapping of one entry.
-priv fn flow_pair(mut p: YamlParser, src: [u8], start: Mark, depth: u64) -> u64 fails { YamlFault } {
-    if depth >= MAX_YAML_DEPTH { fail YamlFault { message: "yaml: exceeded max depth of 1000" } }
-    let id = add_node(mut p, YamlNode {
-        kind: .Map, style: .Flow, line: start.line + 1, column: start.column + 1,
-        start: start.pos, content: start.pos, end: start.pos,
-    })
-    let base = p.pending.len()
-    skip_token(mut p)
-    let next = next_token(mut p, src)?
-    let absent = next.kind is .Value | .FlowEntry | .FlowSequenceEnd
-    // go-yaml takes the token after an absent key for part of it.
-    if absent { skip_token(mut p) }
-    let key = if absent { missing_node(mut p, next.end) } else { parse_node(mut p, src, false, false, depth + 1)? }
-    p.pending.push(key.to_u32())
-    let value = flow_value(mut p, src, .FlowSequenceEnd, depth)?
-    p.pending.push(value.to_u32())
-    close_node(mut p, id, base, .None)
-    id
+@inline(always)
+priv fn continue_flow_pair(mut p: YamlParser, src: [u8], mut f: YamlFrame) -> YamlStep fails { YamlFault } {
+    if f.expect == .Entry {
+        f.expect = .Value
+        skip_token(mut p)
+        let next = next_token(mut p, src)?
+        if !(next.kind is .Value | .FlowEntry | .FlowSequenceEnd) { return .Node { block: false, indentless: false } }
+        // go-yaml takes the token after an absent key for part of it.
+        skip_token(mut p)
+        add_missing(mut p, next.end)
+    }
+    if f.expect == .Value {
+        f.expect = .NoValue
+        if flow_value(mut p, src, .FlowSequenceEnd)? { return .Node { block: false, indentless: false } }
+    }
+    close_node(mut p, f.id, f.base, .None)
+    .Closed
 }
 
-priv fn flow_mapping(mut p: YamlParser, src: [u8], node: YamlNode, depth: u64) -> u64 fails { YamlFault } {
-    let id = add_node(mut p, node)
-    let base = p.pending.len()
-    let open = next_token(mut p, src)?.start
-    skip_token(mut p)
-    while flow_entry(mut p, src, p.pending.len() == base, .FlowMappingEnd, open, "did not find expected ',' or '}'")? {
-        let keyed = next_token(mut p, src)?.kind == .Key
-        if keyed { skip_token(mut p) }
-        let key = if keyed { flow_key(mut p, src, depth)? } else { parse_node(mut p, src, false, false, depth + 1)? }
-        p.pending.push(key.to_u32())
-        let value = if keyed { flow_value(mut p, src, .FlowMappingEnd, depth)? } else { missing_node(mut p, next_token(mut p, src)?.start) }
-        p.pending.push(value.to_u32())
+@inline(always)
+priv fn continue_flow_mapping(mut p: YamlParser, src: [u8], mut f: YamlFrame) -> YamlStep fails { YamlFault } {
+    loop {
+        match f.expect {
+            .Entry => {
+                if !flow_entry(mut p, src, p.pending.len() == f.base, .FlowMappingEnd, f.open, "did not find expected ',' or '}'")? {
+                    return close_flow(mut p, src, f)?
+                }
+                let keyed = next_token(mut p, src)?.kind == .Key
+                f.expect = if keyed { .Value } else { .NoValue }
+                if keyed {
+                    skip_token(mut p)
+                    // The key after `?` may be left out.
+                    let token = next_token(mut p, src)?
+                    if token.kind is .Value | .FlowEntry | .FlowMappingEnd {
+                        add_missing(mut p, token.start)
+                        continue
+                    }
+                }
+                return .Node { block: false, indentless: false }
+            },
+            .Value => {
+                f.expect = .Entry
+                if flow_value(mut p, src, .FlowMappingEnd)? { return .Node { block: false, indentless: false } }
+            },
+            .NoValue => {
+                f.expect = .Entry
+                add_missing(mut p, next_token(mut p, src)?.start)
+            },
+        }
     }
-    close_flow(mut p, src, id, base)?
 }
 
 // go-yaml's reader refuses control characters and non-characters.
@@ -583,7 +676,7 @@ pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
             token = next_token(mut p, src)?
         }
         let absent = explicit && token.kind is .VersionDirective | .TagDirective | .DocumentStart | .DocumentEnd | .StreamEnd
-        root = if absent { missing_node(mut p, token.start) } else { parse_node(mut p, src, true, false, 0)? }
+        root = if absent { missing_node(mut p, token.start) } else { parse_nodes(mut p, src)? }
         // Later documents are not read, but the first has to end cleanly.
         let following = next_token(mut p, src)?
         if following.kind != .StreamEnd { rest = .Some(following.start.pos.to_u64()) }
