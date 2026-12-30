@@ -16,8 +16,8 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
   expressions, schemas, execution context and diagnostics with source ranges.
 - Reads YAML with a port of go-yaml's scanner and parser, so it accepts and refuses the same documents.
 - Encrypts and decrypts `fn::secret` values and writes rotation patches. Unlike upstream, which re-marshals the
-  whole document, only the changed bytes are edited: your layout and comments stay. As upstream, only the first document is
-  kept, and aliases are refused.
+  whole document, only the changed bytes are edited: your layout and comments stay. As upstream,
+  only the first document is kept, and aliases are refused.
 
 ## Build and test
 
@@ -39,9 +39,22 @@ As a library, `namespace esc` offers:
 | `evaluate_with_host` | values, secret and unknown paths, diagnostics and patches only |
 | `encrypt_secrets`, `decrypt_secrets` | rewrite `fn::secret` arguments |
 | `apply_patches` | write rotated state into a definition |
+| `ProviderValue.to_esc_json`, `ProviderValue.from_esc_json` | convert to and from `esc.Value` JSON |
 
 Providers, rotators and the crypter come from the `Providers` service in
 [esc_provider.blood](esc_provider.blood). The default, `NoProviders`, has none.
+
+`EvalMode` also sets:
+
+| Field | Default | Does |
+|---|---|---|
+| `budget` | 64 MiB | bounds the values of an evaluation: 64 bytes each, plus strings and keys |
+| `max_depth` | 256 | bounds chains of references and imports; much higher can overflow the stack |
+| `traces` | `true` | `false` exports empty traces, as upstream's `TraceModeNone` does |
+| `stop_on_load_errors` | `false` | evaluate nothing if the definition has errors, as upstream does |
+
+The budget is not a measure of memory or of output: a value takes several times what is charged for it, and the
+exported JSON with traces is many times larger again. A host that runs definitions it did not write should lower it.
 
 The `escape.main` program reads a definition from standard input and prints its values as JSON. It has no
 providers, so `fn::open` and `fn::rotate` report an unknown provider:

@@ -36,7 +36,7 @@ priv fn write_number(mut out: std.json.Writer, text: str) {
     try { out.raw(text)? } catch { std.json.Bad { .. } => out.str(text) }
 }
 
-priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, depth: u64) {
+priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, depth: u64, traced: bool) {
     export_marks(mut g, value, environment)
     let at = (g.values[value].exported_as ?? environment.clone()).clone()
     out.begin_object()
@@ -53,7 +53,7 @@ priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environm
         for i in 0..count {
             let child = 0u64
             if g.values[value].data is .List(items) { child = items[i] }
-            write_value(mut out, mut g, child, at, depth + 1)
+            write_value(mut out, mut g, child, at, depth + 1, traced)
         }
         out.end_array()
     } else if kind == 2 {
@@ -61,7 +61,7 @@ priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environm
         for key in merged_keys(g, value) {
             if member(g, value, key) is .Some(child) {
                 out.key(key)
-                write_value(mut out, mut g, child, at, depth + 1)
+                write_value(mut out, mut g, child, at, depth + 1, traced)
             }
         }
         out.end_object()
@@ -76,13 +76,31 @@ priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environm
     if g.values[value].secret { out.field_bool("secret", true) }
     if g.values[value].unknown { out.field_bool("unknown", true) }
     out.key("trace")
+    if traced {
+        out.begin_object()
+        out.key("def")
+        write_range(mut out, g, expr_span(g, g.values[value].def), at)
+        if g.values[value].base is .Some(below) && depth < 128 {
+            out.key("base")
+            write_value(mut out, mut g, below, "<import>", depth + 1, true)
+        }
+        out.end_object()
+    } else {
+        write_no_trace(mut out)
+    }
+    out.end_object()
+}
+
+// The zero `Trace`.
+priv fn write_no_trace(mut out: std.json.Writer) {
     out.begin_object()
     out.key("def")
-    write_range(mut out, g, expr_span(g, g.values[value].def), at)
-    if g.values[value].base is .Some(below) && depth < 128 {
-        out.key("base")
-        write_value(mut out, mut g, below, "<import>", depth + 1)
-    }
+    out.begin_object()
+    out.field_str("environment", "")
+    out.key("begin")
+    write_pos(mut out, Pos {})
+    out.key("end")
+    write_pos(mut out, Pos {})
     out.end_object()
     out.end_object()
 }
@@ -380,12 +398,12 @@ priv fn write_members(mut out: std.json.Writer, g: Graph, x: u64, environment: s
     out.end_object()
 }
 
-priv fn write_properties(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str) {
+priv fn write_properties(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, traced: bool) {
     out.begin_object()
     for key in merged_keys(g, value) {
         if member(g, value, key) is .Some(child) {
             out.key(key)
-            write_value(mut out, mut g, child, environment, 1)
+            write_value(mut out, mut g, child, environment, 1, traced)
         }
     }
     out.end_object()
@@ -411,7 +429,7 @@ priv fn write_environment(mut out: std.json.Writer, mut run: Outcome, value: u64
     }
     if !merged_keys(run.graph, value).is_empty() {
         out.key("properties")
-        write_properties(mut out, mut run.graph, value, name)
+        write_properties(mut out, mut run.graph, value, name, run.traces)
     }
     let schema = run.graph.values[value].schema
     if run.graph.values[value].base is .Some(below) {
@@ -422,7 +440,7 @@ priv fn write_environment(mut out: std.json.Writer, mut run: Outcome, value: u64
     out.key("executionContext")
     out.begin_object()
     out.key("properties")
-    write_properties(mut out, mut run.graph, run.context, name)
+    write_properties(mut out, mut run.graph, run.context, name, run.traces)
     out.key("schema")
     write_schema_node(mut out, run.graph.schemas, run.graph.values[run.context].schema)
     out.end_object()
@@ -487,7 +505,7 @@ priv fn collect_traces(exported: std.json.Value, path: str, mut out: Vec<(str, s
 // keeps the traces of whatever it copies.
 pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
     let writer = std.json.Writer.new()
-    write_value(mut writer, mut g, value, environment, 0)
+    write_value(mut writer, mut g, value, environment, 0, true)
     let out = provider_value(g, value)
     let text = std.json.Writer.finish(move writer)
     if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 1024)? }) is .Ok(exported) {
@@ -528,19 +546,47 @@ priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: Provi
             break
         }
     }
-    if !traced {
-        out.begin_object()
-        out.key("def")
-        out.begin_object()
-        out.field_str("environment", "")
-        out.key("begin")
-        write_pos(mut out, Pos {})
-        out.key("end")
-        write_pos(mut out, Pos {})
-        out.end_object()
-        out.end_object()
-    }
+    if !traced { write_no_trace(mut out) }
     out.end_object()
+}
+
+/// The value as an `esc.Value`, which marks each node instead of listing paths.
+pub fn ProviderValue.to_esc_json(v: ProviderValue) -> str {
+    let out = std.json.Writer.new()
+    write_state(mut out, v.value, v, "", v.secret)
+    std.json.Writer.finish(move out)
+}
+
+priv fn read_marked(exported: std.json.Value, path: str, mut out: ProviderValue) -> std.json.Value {
+    if !path.is_empty() && exported.get_view("secret") is .Some(.Bool(secret)) && secret { out.secret_paths.push(path.clone()) }
+    if exported.get_view("trace") is .Some(trace) { out.traces.push((path.clone(), trace.to_owned())) }
+    if exported.get_view("unknown") is .Some(.Bool(unknown)) && unknown {
+        out.unknown_paths.push(path.clone())
+        return std.json.Value.Null
+    }
+    let inner = exported.get("value") ?? std.json.Value.Null
+    match inner {
+        .List(items) => {
+            let elements = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() { elements.push(read_marked(items[i], "$path[$i]", mut out)) }
+            std.json.Value.List(move elements.items)
+        },
+        .Object { keys, values } => {
+            let object = std.json.object()
+            for i in 0..keys.len() { object.push(keys[i], read_marked(values[i], property_path(path, keys[i]), mut out)) }
+            std.json.ObjectBuilder.finish(move object)
+        },
+        _ => inner.clone(),
+    }
+}
+
+/// The reverse of `to_esc_json`.
+pub fn ProviderValue.from_esc_json(exported: std.json.Value) -> ProviderValue {
+    let secret = exported.get_view("secret") is .Some(.Bool(marked)) && marked
+    let out = ProviderValue { value: std.json.Value.Null, secret }
+    let value = read_marked(exported, "", mut out)
+    out.value = move value
+    out
 }
 
 /// The whole `esc.Environment` of an evaluation and its diagnostics.
@@ -734,6 +780,39 @@ test "keys count against the budget" {
     let quoted = document.replace("$${a}", "\"$${a}\"")
     assert exported(quoted, EvalMode { budget: 4096 }).contains("exceeds its size limit")
     assert !exported(quoted, EvalMode { budget: 64 * 1024 }).contains("exceeds its size limit")
+}
+
+test "the depth of a chain of references is configurable" {
+    let document = "values:\n"
+    for i in 0..40u64 { document.push("  k${100 + i}: $${k${101 + i}}\n") }
+    document.push("  k140: end\n")
+    assert exported(document, EvalMode { max_depth: 32 }).contains("evaluation depth exceeded")
+    assert !exported(document, EvalMode { max_depth: 64 }).contains("evaluation depth exceeded")
+}
+
+test "traces can be left out" {
+    let zero = r#""trace":{"def":{"environment":"","begin":{"line":0,"column":0,"byte":0},"end":{"line":0,"column":0,"byte":0}}}"#
+    assert !exported("values: {a: 1}", EvalMode {}).contains(zero)
+    let out = exported("values: {a: 1}", EvalMode { traces: false })
+    assert out.contains("\"properties\":{\"a\":{\"value\":1,$zero}}")
+}
+
+test "a definition with errors can be left unevaluated" {
+    let document = "values: {a: {fn::open::nothing: {}}, fn::b: 1}"
+    assert exported(document, EvalMode {}).contains("unknown provider")
+    let stopped = exported(document, EvalMode { stop_on_load_errors: true })
+    assert !stopped.contains("unknown provider") && !stopped.contains("\"eval\":")
+}
+
+test "a provider value survives its ESC form" {
+    let value = ProviderValue {
+        value: std.json.Value.parse(r#"{"a b":[1,null],"c":"d"}"#)?,
+        secret_paths: ["c", r#"["a b"][0]"#], unknown_paths: [r#"["a b"][1]"#],
+    }
+    let back = ProviderValue.from_esc_json(std.json.Value.parse(value.to_esc_json())?)
+    assert back.value == value.value && !back.secret
+    assert back.secret_paths.len() == 2 && back.secret_paths.contains("c") && back.secret_paths.contains(r#"["a b"][0]"#)
+    assert back.unknown_paths.len() == 1 && back.unknown_paths.contains(r#"["a b"][1]"#)
 }
 
 test "repeated interpolation is bounded" {

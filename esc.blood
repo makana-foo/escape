@@ -105,6 +105,7 @@ struct Run {
     budget: u64,
     exhausted: bool = false,
     depth: u64,
+    max_depth: u64,
 }
 
 // Takes `size` bytes from the budget, reporting once when it runs out.
@@ -434,8 +435,8 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
 
 priv fn nothing_marked() -> ProviderValue { ProviderValue { value: std.json.Value.Null } }
 
-// The path syntax of `ProviderValue.secret_paths`.
-priv fn property_path(parent: str, key: str) -> str {
+/// The path of member `key` of `parent`, as `ProviderValue.secret_paths` spells it.
+pub fn property_path(parent: str, key: str) -> str {
     let identifier = !key.is_empty()
     for i in 0..key.len() {
         let c = key.byte(i)
@@ -683,7 +684,7 @@ priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_on
         },
         .Declared => (),
     }
-    if r.depth >= 256 {
+    if r.depth >= r.max_depth {
         expr_error(mut r, x, "evaluation depth exceeded")
         return unknown_value(mut r, x)
     }
@@ -965,7 +966,7 @@ priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs
     let steps = 0u64
     while at < walk.accessors.len() {
         steps = steps + 1
-        if steps > 256 {
+        if steps > r.max_depth {
             error_at(mut r, walk, at, "evaluation depth exceeded")
             return invalid(mut r, walk, at)
         }
@@ -1452,7 +1453,8 @@ priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Opt
         }
         return existing.value
     }
-    if r.contexts.len() >= 256 || r.depth >= 192 {
+    // An import counts as 8 levels; a quarter is kept for what the last one evaluates.
+    if r.contexts.len() >= 256 || r.depth >= r.max_depth - r.max_depth / 4 {
         node_error(mut r, at, "evaluation depth exceeded")
         return .None
     }
@@ -1602,6 +1604,12 @@ pub struct EvalMode {
     rotate_paths: Vec<str> = [],
     /// Bytes the values of one evaluation may take: 64 for each, plus its string and keys.
     budget: u64 = 67108864,
+    /// How deeply references and imports may nest. Much more than the default can overflow the stack.
+    max_depth: u64 = 256,
+    /// Whether exported values say where they came from, as upstream's `TraceModeFull` does.
+    traces: bool = true,
+    /// Evaluate nothing if the definition has errors, as upstream does.
+    stop_on_load_errors: bool = false,
 }
 
 /// One evaluation of an environment: its graph, diagnostics and patches. `root`
@@ -1615,6 +1623,7 @@ pub struct Outcome {
     diags: Vec<Diag>,
     load_diags: Vec<Diag>,
     patches: Vec<Patch>,
+    traces: bool,
 }
 
 priv fn canonical_path(requested: str) -> str {
@@ -1639,14 +1648,18 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         environments: environments.clone(), context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
-        patches: Vec.new<Patch>(), budget: mode.budget, depth: 0,
+        patches: Vec.new<Patch>(), budget: mode.budget, depth: 0, max_depth: mode.max_depth,
     }
     for requested in mode.rotate_paths { r.rotate_paths.insert(canonical_path(requested)); }
     let load_diags = Vec.new<Diag>()
     let value: Option<u64> = .None
     let ctx = 0u64
     let loaded = load(source, name, mut r.g.ast, mut load_diags)
-    if loaded is .Some(decl) && (!decl.values.is_empty() || decl.import_entries != 0) {
+    let failed = false
+    if mode.stop_on_load_errors {
+        for d in load_diags { if d.severity == 1 { failed = true } }
+    }
+    if loaded is .Some(decl) && !failed && (!decl.values.is_empty() || decl.import_entries != 0) {
         ctx = new_context(mut r, decl.clone(), name, "", true, mode.rotate)
         value = .Some(evaluate_context(mut r, ctx))
     }
@@ -1665,5 +1678,6 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
         },
         name: name.clone(), value, context: my_context, root,
         diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),
+        traces: mode.traces,
     }
 }
