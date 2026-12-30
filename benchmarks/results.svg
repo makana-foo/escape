@@ -1,36 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="652" viewBox="0 0 900 652" font-family="system-ui, sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1144" viewBox="0 0 900 1144" font-family="system-ui, sans-serif" font-size="13">
 <rect width="100%" height="100%" fill="#ffffff"/>
 <text x="20" y="28" font-size="18" font-weight="600" fill="#1f2328">ESC evaluation: median time per operation (lower is better)</text>
 <text x="20" y="50" fill="#59636e">Parse, evaluate with full traces, serialize the whole environment. Bars are scaled per workload.</text>
 <rect x="20" y="64" width="12" height="12" fill="#2f81f7"/><text x="38" y="75" fill="#1f2328">Go (pulumi/esc)</text>
 <rect x="160" y="64" width="12" height="12" fill="#e8590c"/><text x="178" y="75" fill="#1f2328">Blood (this repo)</text>
-<text x="20" y="121" fill="#1f2328">literals</text>
-<rect x="200" y="96" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="109" fill="#1f2328">211.9 µs</text>
-<rect x="200" y="116" width="62.4" height="17" fill="#e8590c"/><text x="270.4" y="129" fill="#1f2328">26.5 µs (0.12× Go)</text>
-<text x="20" y="179" fill="#1f2328">interp</text>
-<rect x="200" y="154" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="167" fill="#1f2328">421.5 µs</text>
-<rect x="200" y="174" width="73.1" height="17" fill="#e8590c"/><text x="281.1" y="187" fill="#1f2328">61.7 µs (0.15× Go)</text>
-<text x="20" y="237" fill="#1f2328">builtin-concat</text>
-<rect x="200" y="212" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="225" fill="#1f2328">824.4 µs</text>
-<rect x="200" y="232" width="70.1" height="17" fill="#e8590c"/><text x="278.1" y="245" fill="#1f2328">115.6 µs (0.14× Go)</text>
-<text x="20" y="295" fill="#1f2328">builtin-toYAML</text>
-<rect x="200" y="270" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="283" fill="#1f2328">244.7 µs</text>
-<rect x="200" y="290" width="55.5" height="17" fill="#e8590c"/><text x="263.5" y="303" fill="#1f2328">27.2 µs (0.11× Go)</text>
-<text x="20" y="353" fill="#1f2328">secret-objects</text>
-<rect x="200" y="328" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="341" fill="#1f2328">268.8 µs</text>
-<rect x="200" y="348" width="72.0" height="17" fill="#e8590c"/><text x="280.0" y="361" fill="#1f2328">38.7 µs (0.14× Go)</text>
-<text x="20" y="411" fill="#1f2328">open</text>
-<rect x="200" y="386" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="399" fill="#1f2328">434.3 µs</text>
-<rect x="200" y="406" width="65.3" height="17" fill="#e8590c"/><text x="273.3" y="419" fill="#1f2328">56.8 µs (0.13× Go)</text>
-<text x="20" y="469" fill="#1f2328">import-merge</text>
-<rect x="200" y="444" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="457" fill="#1f2328">271.4 µs</text>
-<rect x="200" y="464" width="63.3" height="17" fill="#e8590c"/><text x="271.3" y="477" fill="#1f2328">34.4 µs (0.13× Go)</text>
-<text x="20" y="527" fill="#1f2328">omnibus</text>
-<rect x="200" y="502" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="515" fill="#1f2328">793.8 µs</text>
-<rect x="200" y="522" width="77.9" height="17" fill="#e8590c"/><text x="285.9" y="535" fill="#1f2328">123.8 µs (0.16× Go)</text>
-<text x="20" y="585" fill="#1f2328">generated-200</text>
-<rect x="200" y="560" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="573" fill="#1f2328">34,992.1 µs</text>
-<rect x="200" y="580" width="79.2" height="17" fill="#e8590c"/><text x="287.2" y="593" fill="#1f2328">5,542.0 µs (0.16× Go)</text>
-<text x="20" y="626" fill="#59636e">AMD Ryzen 9 3900X 12-Core Processor · revision 4fd7ab848fa7 · <a href="../BENCHMARKS.md"><tspan fill="#0969da">method: BENCHMARKS.md</tspan></a></text>
-<text x="20" y="644" fill="#59636e">reproduce: blood run esc_harness.main -- bench · source: <a href="../programs/esc_harness.blood"><tspan fill="#0969da">programs/esc_harness.blood</tspan></a></text>
+<rect x="320" y="64" width="12" height="12" fill="#8250df"/><text x="338" y="75" fill="#1f2328">Blood in WebAssembly</text>
+<text x="20" y="131" fill="#1f2328">literals</text>
+<rect x="200" y="96" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="109" fill="#1f2328">219.0 µs</text>
+<rect x="200" y="116" width="47.8" height="17" fill="#e8590c"/><text x="255.8" y="129" fill="#1f2328">20.9 µs (0.10× Go)</text>
+<rect x="200" y="136" width="79.3" height="17" fill="#8250df"/><text x="287.3" y="149" fill="#1f2328">34.8 µs</text>
+<text x="20" y="209" fill="#1f2328">interp</text>
+<rect x="200" y="174" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="187" fill="#1f2328">434.5 µs</text>
+<rect x="200" y="194" width="49.9" height="17" fill="#e8590c"/><text x="257.9" y="207" fill="#1f2328">43.3 µs (0.10× Go)</text>
+<rect x="200" y="214" width="83.7" height="17" fill="#8250df"/><text x="291.7" y="227" fill="#1f2328">72.7 µs</text>
+<text x="20" y="287" fill="#1f2328">builtin-concat</text>
+<rect x="200" y="252" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="265" fill="#1f2328">829.7 µs</text>
+<rect x="200" y="272" width="53.9" height="17" fill="#e8590c"/><text x="261.9" y="285" fill="#1f2328">89.5 µs (0.11× Go)</text>
+<rect x="200" y="292" width="90.6" height="17" fill="#8250df"/><text x="298.6" y="305" fill="#1f2328">150.4 µs</text>
+<text x="20" y="365" fill="#1f2328">builtin-toYAML</text>
+<rect x="200" y="330" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="343" fill="#1f2328">225.8 µs</text>
+<rect x="200" y="350" width="49.9" height="17" fill="#e8590c"/><text x="257.9" y="363" fill="#1f2328">22.5 µs (0.10× Go)</text>
+<rect x="200" y="370" width="81.2" height="17" fill="#8250df"/><text x="289.2" y="383" fill="#1f2328">36.7 µs</text>
+<text x="20" y="443" fill="#1f2328">secret-objects</text>
+<rect x="200" y="408" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="421" fill="#1f2328">277.5 µs</text>
+<rect x="200" y="428" width="53.4" height="17" fill="#e8590c"/><text x="261.4" y="441" fill="#1f2328">29.6 µs (0.11× Go)</text>
+<rect x="200" y="448" width="97.5" height="17" fill="#8250df"/><text x="305.5" y="461" fill="#1f2328">54.1 µs</text>
+<text x="20" y="521" fill="#1f2328">open</text>
+<rect x="200" y="486" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="499" fill="#1f2328">456.2 µs</text>
+<rect x="200" y="506" width="47.8" height="17" fill="#e8590c"/><text x="255.8" y="519" fill="#1f2328">43.6 µs (0.10× Go)</text>
+<rect x="200" y="526" width="81.0" height="17" fill="#8250df"/><text x="289.0" y="539" fill="#1f2328">73.9 µs</text>
+<text x="20" y="599" fill="#1f2328">import-merge</text>
+<rect x="200" y="564" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="577" fill="#1f2328">271.1 µs</text>
+<rect x="200" y="584" width="57.5" height="17" fill="#e8590c"/><text x="265.5" y="597" fill="#1f2328">31.2 µs (0.12× Go)</text>
+<rect x="200" y="604" width="110.0" height="17" fill="#8250df"/><text x="318.0" y="617" fill="#1f2328">59.6 µs</text>
+<text x="20" y="677" fill="#1f2328">omnibus</text>
+<rect x="200" y="642" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="655" fill="#1f2328">795.0 µs</text>
+<rect x="200" y="662" width="61.6" height="17" fill="#e8590c"/><text x="269.6" y="675" fill="#1f2328">97.9 µs (0.12× Go)</text>
+<rect x="200" y="682" width="99.8" height="17" fill="#8250df"/><text x="307.8" y="695" fill="#1f2328">158.7 µs</text>
+<text x="20" y="755" fill="#1f2328">generated-200</text>
+<rect x="200" y="720" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="733" fill="#1f2328">37,744.4 µs</text>
+<rect x="200" y="740" width="56.3" height="17" fill="#e8590c"/><text x="264.3" y="753" fill="#1f2328">4,248.5 µs (0.11× Go)</text>
+<rect x="200" y="760" width="80.6" height="17" fill="#8250df"/><text x="288.6" y="773" fill="#1f2328">6,087.9 µs</text>
+<text x="20" y="833" fill="#1f2328">chain-1000</text>
+<rect x="200" y="798" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="811" fill="#1f2328">18,236.0 µs</text>
+<rect x="200" y="818" width="55.7" height="17" fill="#e8590c"/><text x="263.7" y="831" fill="#1f2328">2,030.7 µs (0.11× Go)</text>
+<rect x="200" y="838" width="84.7" height="17" fill="#8250df"/><text x="292.7" y="851" fill="#1f2328">3,090.3 µs</text>
+<text x="20" y="911" fill="#1f2328">nested-100</text>
+<rect x="200" y="876" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="889" fill="#1f2328">67,447.2 µs</text>
+<rect x="200" y="896" width="2.7" height="17" fill="#e8590c"/><text x="210.7" y="909" fill="#1f2328">366.6 µs (0.01× Go)</text>
+<rect x="200" y="916" width="4.5" height="17" fill="#8250df"/><text x="212.5" y="929" fill="#1f2328">612.2 µs</text>
+<text x="20" y="989" fill="#1f2328">imports-20</text>
+<rect x="200" y="954" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="967" fill="#1f2328">3,784.4 µs</text>
+<rect x="200" y="974" width="94.1" height="17" fill="#e8590c"/><text x="302.1" y="987" fill="#1f2328">711.9 µs (0.19× Go)</text>
+<rect x="200" y="994" width="148.6" height="17" fill="#8250df"/><text x="356.6" y="1007" fill="#1f2328">1,124.9 µs</text>
+<text x="20" y="1067" fill="#1f2328">copies-100</text>
+<rect x="200" y="1032" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="1045" fill="#1f2328">57,051.9 µs</text>
+<rect x="200" y="1052" width="35.3" height="17" fill="#e8590c"/><text x="243.3" y="1065" fill="#1f2328">4,030.0 µs (0.07× Go)</text>
+<rect x="200" y="1072" width="60.4" height="17" fill="#8250df"/><text x="268.4" y="1085" fill="#1f2328">6,896.6 µs</text>
+<text x="20" y="1118" fill="#59636e">AMD Ryzen 9 3900X 12-Core Processor · revision a73a3ebd59c1 · <a href="../BENCHMARKS.md"><tspan fill="#0969da">method: BENCHMARKS.md</tspan></a></text>
+<text x="20" y="1136" fill="#59636e">reproduce: blood run esc_harness.main -- bench · source: <a href="../programs/esc_harness.blood"><tspan fill="#0969da">programs/esc_harness.blood</tspan></a></text>
 </svg>
