@@ -101,9 +101,9 @@ test "written YAML reads back as the same value" (seed: u64, mut t: std.Tape) {
     assert canonical_json(document_value(flow)?) == canonical_json(value)
 }
 
-// What is not YAML, or has an alias, is refused.
+// What is not YAML, or cannot be decoded, is refused.
 priv fn may_be_refused(source: str) -> bool {
-    if (try parse_yaml(source)) is .Ok(tree) { for node in tree.nodes { if node.kind == .Alias { break true } } else { false } } else { true }
+    if (try parse_yaml(source)) is .Ok(tree) { !decodable(tree, tree.root, 0) } else { true }
 }
 
 test "encrypting and then decrypting secrets changes nothing else" (seed: u64, mut t: std.Tape) {

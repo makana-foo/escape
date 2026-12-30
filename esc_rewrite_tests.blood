@@ -36,6 +36,17 @@ test "rewriting refuses an alias and says where it is" {
     }
 }
 
+test "rewriting refuses a secret in a key that is not a string" {
+    let source = "values:\n  b:\n    ? {fn::secret: hunter2}\n    : 1\n"
+    provide { escape_testing.FixtureProviders } {
+        for encrypting in [true, false] {
+            let outcome = if encrypting { try encrypt_secrets(source, "test") } else { try decrypt_secrets(source, "test") }
+            let .Err(.Invalid { diags }) = outcome else { assert false; return }
+            assert diags.len() == 1 && diags[0].summary == "mapping keys must be strings"
+        }
+    }
+}
+
 test "rewriting drops later documents" {
     let first = "values: {a: 1}\n"
     provide { escape_testing.FixtureProviders } {

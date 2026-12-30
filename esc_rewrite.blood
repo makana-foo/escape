@@ -23,12 +23,12 @@ priv fn parsed(source: str) -> YamlTree fails { RewriteError } {
     }
 }
 
-// A definition whose secrets can all be seen. The secret an alias stands for is
-// at its anchor, so aliases are refused, as in evaluation.
+// A definition whose secrets can all be seen. One that cannot be decoded, such
+// as with an alias or a key that is not a string, can hide a secret from the
+// rewrite, so it is refused, as upstream does.
 priv fn parsed_secrets(source: str) -> YamlTree fails { RewriteError } {
     let tree = parsed(source)?
-    for node in tree.nodes {
-        if node.kind != .Alias { continue }
+    if !decodable(tree, tree.root, 0) {
         let r = Reader { lines: lines_of(source), file: 0, diags: [] }
         decode_errors(mut r, tree, tree.root, "", 0)
         fail RewriteError.Invalid { diags: std.mem.take(mut r.diags) }
