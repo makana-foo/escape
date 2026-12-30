@@ -710,6 +710,32 @@ test "references detect cycles" {
     assert result.unknowns.contains("b")
 }
 
+// Each value holds the one before it twice.
+priv fn doubled(levels: u64) -> str {
+    let document = "values:\n  v0: [x]\n"
+    for i in 1..=levels { document.push("  v$i: [\"$${v${i - 1}}\", \"$${v${i - 1}}\"]\n") }
+    document
+}
+
+priv fn exported(source: str, mode: EvalMode) -> str {
+    let none = no_environments()
+    provide { NoProviders } { environment_json(evaluate_environment(source, "test", none, none, mode)) }
+}
+
+test "values that double at every level stay within the budget, exported too" {
+    let out = exported(doubled(60), EvalMode { budget: 64 * 1024 })
+    assert out.len() < 16 * 1024 * 1024 && out.contains("evaluation output exceeds its size limit")
+}
+
+test "keys count against the budget" {
+    let key = ""
+    for _ in 0..900 { key.push("k") }
+    let document = "values:\n  a: {$key: 1}\n  b: [$${a}, $${a}, $${a}, $${a}, $${a}, $${a}, $${a}, $${a}]\n"
+    let quoted = document.replace("$${a}", "\"$${a}\"")
+    assert exported(quoted, EvalMode { budget: 4096 }).contains("exceeds its size limit")
+    assert !exported(quoted, EvalMode { budget: 64 * 1024 }).contains("exceeds its size limit")
+}
+
 test "repeated interpolation is bounded" {
     let document = "values:\n  v0: xxxxxxxxxxxxxxxx\n"
     for i in 1..40 { document.push("  v$i: \"$${v${i - 1}}$${v${i - 1}}\"\n") }

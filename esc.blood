@@ -121,12 +121,19 @@ priv fn charge(mut r: Run, size: u64) -> bool {
 priv fn new_value(mut r: Run, move value: Value) -> u64 {
     let size = 64u64 + match value.data {
         .Str(text) => text.len(),
+        .Object { keys, .. } => {
+            let length = 0u64
+            for i in 0..keys.len() { length = length + keys[i].len() }
+            length
+        },
         _ => 0u64,
     }
     if !charge(mut r, size) {
         value.data = .Null
         value.unknown = true
         value.base = .None
+        // Schemas are shared, so one kept without its data could double at every reference.
+        value.schema = ALWAYS
     }
     r.g.values.push(move value)
     r.g.values.len() - 1
@@ -1593,6 +1600,8 @@ pub struct EvalMode {
     rotate: bool = false,
     // Property paths of the rotators to rotate; all of them when empty.
     rotate_paths: Vec<str> = [],
+    /// Bytes the values of one evaluation may take: 64 for each, plus its string and keys.
+    budget: u64 = 67108864,
 }
 
 /// One evaluation of an environment: its graph, diagnostics and patches. `root`
@@ -1630,7 +1639,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         environments: environments.clone(), context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
-        patches: Vec.new<Patch>(), budget: 64 * 1024 * 1024, depth: 0,
+        patches: Vec.new<Patch>(), budget: mode.budget, depth: 0,
     }
     for requested in mode.rotate_paths { r.rotate_paths.insert(canonical_path(requested)); }
     let load_diags = Vec.new<Diag>()
