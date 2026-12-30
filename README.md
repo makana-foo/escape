@@ -1,15 +1,19 @@
 # escape
 
-escape evaluates [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment definitions and returns JSON.
+escape evaluates [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment definitions.
 
 ## Performance
 
-escape ran faster and used less memory than Pulumi ESC on all 13 workloads. Median improvements:
+escape is fast and light. You can expect an order of magnitude performance increase over Pulumi ESC.
 
 | Target | Speedup | Memory saved |
 |---|---:|---:|
 | Native | **9.3×** | **88%** |
 | WebAssembly | **22.6×** | **93%** |
+
+![Native time per operation](benchmarks/results.svg)
+
+![Native peak process memory](benchmarks/memory.svg)
 
 [Results and charts](benchmarks/RESULTS.md) · [How we measured](BENCHMARKS.md)
 
