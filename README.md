@@ -4,7 +4,9 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 [Blood](https://github.com/anomalyco/blood), checked against the Go evaluator in
 `github.com/pulumi/pulumi/sdk/v3` v3.283.0.
 
-[![Time per operation of escape, escape as WebAssembly and Pulumi ESC](benchmarks/results.svg)](benchmarks/RESULTS.md)
+[![Time per operation, escape and Pulumi ESC, native](benchmarks/results.svg)](benchmarks/RESULTS.md)
+
+[![Time per operation, escape and Pulumi ESC, WASM](benchmarks/wasm.svg)](benchmarks/RESULTS.md)
 
 [Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](programs/esc_harness.blood)
 · reproduce with `blood run esc_harness.main -- bench`. These time the evaluator with trivial test providers; see the
@@ -24,7 +26,7 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 ```sh
 blood check
 blood test
-blood run esc_harness.main -- setup   # Go and Node, used only to compare with upstream and to run WebAssembly
+blood run esc_harness.main -- setup   # Go and Node, used only to compare with upstream and to run WASM
 blood run esc_harness.main -- test    # everything below except fuzzing
 ```
 

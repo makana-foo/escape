@@ -76,6 +76,9 @@ pub enum Task {
 pub struct Trouble { message: str }
 
 struct Rig {
+    // Pulumi ESC's evaluator as WebAssembly, and the JavaScript that runs it.
+    module: str,
+    runtime: str,
     go: str,
     // The SDK's eval package, holding its fixtures.
     package: str,
@@ -225,7 +228,7 @@ priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
-priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad, Trouble } {
+priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed, Trouble } {
     let repository = std.sys.Fs.resolve(".")?
     let reference = "$repository/$TOOLS/reference_test.go"
     if !std.sys.Fs.exists(reference)? { fail trouble("run this from the repository's root") }
@@ -251,9 +254,38 @@ priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, st
         let _ = tool(std.sys.Env.var("BLOOD") ?? "blood", ["build", "esc_fixture.main", "--release", "-o", built.clone()], [], "")?
         built
     }
+    let (module_wasm, runtime) = build_reference_wasm(go, module, repository)?
     let empty = "$temp/environments"
     std.sys.Fs.make_dir_all(empty)?
-    Rig { go: move binary, package: move package, blood: move blood, empty: move empty }
+    Rig { module: move module_wasm, runtime: move runtime, go: move binary, package: move package, blood: move blood, empty: move empty }
+}
+
+// The declarations from `first` to `last` of one of upstream's test files.
+priv fn excerpt(file: str, first: str, last: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let text = std.sys.Fs.read_text(file)?
+    let start = text.find(first) ?? { fail trouble("$file no longer has `$first`") }
+    let end = text.find(last) ?? { fail trouble("$file no longer has `$last`") }
+    text[start..end].clone()
+}
+
+// Builds tools/esc-reference/wasm_main.go with the providers and crypter upstream tests with, inside
+// the copy of the SDK. Only the evaluator is linked, not the tests or what they import.
+priv fn build_reference_wasm(go: str, module: str, repository: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let package = "$module/$PACKAGE"
+    let command = "$package/wasm"
+    std.sys.Fs.make_dir_all(command)?
+    std.sys.write_text("$command/main.go", std.sys.Fs.read_text("$repository/$TOOLS/wasm_main.go")?)?
+    let providers = excerpt("$package/eval_test.go", "type errorProvider struct{}", "type testEnvironments struct")?
+    let crypter = excerpt("$package/crypt_test.go", "type rot128 struct{}", "func TestCrypt(")?
+    let imports = "\t\"context\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pulumi/pulumi/sdk/v3/go/common/esc\"\n\t\"github.com/pulumi/pulumi/sdk/v3/go/common/esc/schema\"\n"
+    std.sys.write_text("$command/fixture.go", "//go:build js\n\npackage main\n\nimport (\n$imports)\n\n$providers$crypter")?
+    let settings = go_settings()
+    let root = tool(go, ["env", "GOROOT"], settings, module)?.trim().clone()
+    settings.push(setting("GOOS", "js"))
+    settings.push(setting("GOARCH", "wasm"))
+    let binary = "$module/pulumi-esc.wasm"
+    let _ = tool(go, ["build", "-mod=readonly", "-ldflags=-s -w", "-o", binary.clone(), "./$PACKAGE/wasm"], settings, module)?
+    (move binary, "$root/lib/wasm/wasm_exec.js")
 }
 
 // The definitions below `root`, by the name they are imported as.
@@ -731,12 +763,14 @@ priv fn fuzz(rig: Rig, seed: u64, count: u64, replay: str, exact: bool) -> bool 
 priv const WASM_MEMORY: u64 = 128 * MIB
 priv const WASM_STACK: u64 = MIB
 
-struct Wasm { node: str, module: str, size: u64 }
+struct Wasm { node: str, module: str, size: u64, gzip_size: u64 }
 
 // What tools/esc-wasm/run.mjs runs.
 @derive(std.Json)
 struct WasmRequest {
     name: str, source: str, environments: str, context: str, budget: u64, output: u64, samples: u64, millis: u64,
+    // The JavaScript a Go module needs; empty for escape's.
+    runtime: str = "",
 }
 
 @derive(std.Json)
@@ -744,8 +778,12 @@ struct WasmResult {
     checksum: str, error: str, ns: Vec<f64>, repeats: u64,
     // The memory of an instance before and after it was used and reused, and the most of its stack in use.
     at_rest: u64, used: u64, stack: u64,
-    // The most memory the whole process had while it was timed.
-    process: u64,
+}
+
+// What a module takes to transfer.
+priv fn gzipped(module: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let _ = tool("gzip", ["-9", "-k", "-f", module.clone()], [], "")?
+    std.sys.Fs.read("$module.gz")?.len()
 }
 
 priv fn prepare_wasm(temp: str) -> Wasm needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
@@ -755,7 +793,8 @@ priv fn prepare_wasm(temp: str) -> Wasm needs { std.sys.Fs, std.sys.Env, std.sys
     let _ = tool(std.sys.Env.var("BLOOD") ?? "blood",
         ["build", "escape_wasm", "--release", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", module.clone()], [], "")?
     let size = std.sys.Fs.read(module)?.len()
-    Wasm { node, module, size }
+    let gzip_size = gzipped(module)?
+    Wasm { node, module, size, gzip_size }
 }
 
 priv fn run_wasm(wasm: Wasm, request: WasmRequest) -> WasmResult needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
@@ -850,17 +889,18 @@ priv fn measure(rig: Rig, work: Workload, go: bool, samples: u64, millis: u64) -
     timing_of(move times, repeats, bytes)
 }
 
-// The same work in WebAssembly, which has to write what the native build wrote.
-priv fn measure_wasm(wasm: Wasm, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+// The same work in WebAssembly, in escape's module or with `runtime` in Pulumi ESC's, which has to
+// write what the native build of the same evaluator wrote.
+priv fn measure_wasm(wasm: Wasm, module: str, runtime: str, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
     let mode = escape.EvalMode {}
-    let found = run_wasm(wasm, WasmRequest {
+    let found = run_wasm(Wasm { node: wasm.node.clone(), module: module.clone(), size: 0, gzip_size: 0 }, WasmRequest {
         name: work.name.clone(), source: work.source.clone(), environments: work.imports.clone(), context: CONTEXT,
-        budget: mode.budget, output: mode.max_output, samples, millis,
+        budget: mode.budget, output: mode.max_output, samples, millis, runtime: runtime.clone(),
     })?
     if !found.error.is_empty() { fail trouble("${work.name} in WebAssembly: ${found.error}") }
     let native = std.text.fmt_hex_u64(escape_testing.checksum(written.trim_end()), 16)
     if found.checksum != native { fail trouble("${work.name}: WebAssembly wrote something else than the native build") }
-    (timing_of(found.ns.clone(), found.repeats, found.process), move found)
+    (timing_of(found.ns.clone(), found.repeats, 0), move found)
 }
 
 // The definitions a shape imports, as files for the Go side to read.
@@ -898,22 +938,24 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
         if !found.is_empty() { fail trouble("$name: escape and Pulumi ESC disagree: ${found[0]}") }
         let go = measure(rig, work, true, samples, millis)?
         let blood = measure(rig, work, false, samples, millis)?
-        let (module, instance) = measure_wasm(wasm, work, actual, samples, millis)?
+        let (module, instance) = measure_wasm(wasm, wasm.module, "", work, actual, samples, millis)?
+        let (reference, theirs) = measure_wasm(wasm, rig.module, rig.runtime, work, expected, samples, millis)?
         let row = esc_results.Row {
             name: name.clone(),
             pulumi_ns: go.median, pulumi_min_ns: go.least, pulumi_max_ns: go.most, pulumi_repeats: go.repeats,
             escape_ns: blood.median, escape_min_ns: blood.least, escape_max_ns: blood.most, escape_repeats: blood.repeats,
-            wasm_ns: module.median, wasm_min_ns: module.least, wasm_max_ns: module.most, wasm_repeats: module.repeats,
-            pulumi_bytes: go.bytes, escape_bytes: blood.bytes, node_bytes: module.bytes,
-            wasm_rest_bytes: instance.at_rest, wasm_bytes: instance.used, wasm_stack: instance.stack,
+            pulumi_bytes: go.bytes, escape_bytes: blood.bytes,
+            pulumi_wasm_ns: reference.median, pulumi_wasm_min_ns: reference.least, pulumi_wasm_max_ns: reference.most, pulumi_wasm_repeats: reference.repeats,
+            escape_wasm_ns: module.median, escape_wasm_min_ns: module.least, escape_wasm_max_ns: module.most, escape_wasm_repeats: module.repeats,
+            pulumi_rest_bytes: theirs.at_rest, pulumi_instance_bytes: theirs.used,
+            escape_rest_bytes: instance.at_rest, escape_instance_bytes: instance.used, escape_stack_bytes: instance.stack,
         }
         let faster = esc_results.times(row.pulumi_ns / row.escape_ns)
-        say("$name: Pulumi ESC ${esc_results.duration(row.pulumi_ns)}; escape ${esc_results.duration(row.escape_ns)}, $faster as fast; as WebAssembly ${esc_results.duration(row.wasm_ns)}")?
-        say("  peak memory: Pulumi ESC ${esc_results.mebibytes(row.pulumi_bytes)}; escape ${esc_results.mebibytes(row.escape_bytes)}; Node running escape ${esc_results.mebibytes(row.node_bytes)}")?
-        say("  instance: ${esc_results.mebibytes(row.wasm_rest_bytes)} at rest, ${esc_results.mebibytes(row.wasm_bytes)} used; stack ${row.wasm_stack / 1024} KiB")?
+        say("$name, native: Pulumi ESC ${esc_results.duration(row.pulumi_ns)}, ${esc_results.mebibytes(row.pulumi_bytes)}; escape ${esc_results.duration(row.escape_ns)}, ${esc_results.mebibytes(row.escape_bytes)}")?
+        say("$name, WASM: Pulumi ESC ${esc_results.duration(row.pulumi_wasm_ns)}, ${esc_results.mebibytes(row.pulumi_instance_bytes)}; escape ${esc_results.duration(row.escape_wasm_ns)}, ${esc_results.mebibytes(row.escape_instance_bytes)}")?
         rows.push(move row)
     }
-    if write { publish(wasm, move rows, samples)? }
+    if write { publish(rig, wasm, move rows, samples)? }
 }
 
 priv fn cpu_name() -> str needs { std.sys.Fs } {
@@ -924,7 +966,7 @@ priv fn cpu_name() -> str needs { std.sys.Fs } {
     "unknown CPU"
 }
 
-priv fn publish(wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
+priv fn publish(rig: Rig, wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
     let head = tool("git", ["rev-parse", "--short=12", "HEAD"], [], "")?
     let dirty = tool("git", ["status", "--porcelain", "--untracked-files=no", "--", "*.blood", "tools"], [], "")?
     let report = esc_results.Report {
@@ -936,7 +978,10 @@ priv fn publish(wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs
         blood: tool(std.sys.Env.var("BLOOD") ?? "blood", ["--version"], [], "")?.trim().clone(),
         node: tool(wasm.node, ["--version"], [], "")?.trim().clone(),
         reference: "$MODULE@$VERSION ($REVISION)",
-        samples, wasm_size: wasm.size, node_idle_bytes: std.num.parse_u64(tool(wasm.node, ["tools/esc-wasm/run.mjs", "--idle"], [], "")?.trim())?, workloads: move rows,
+        samples,
+        pulumi_wasm_size: std.sys.Fs.read(rig.module)?.len(), pulumi_wasm_gzip_size: gzipped(rig.module)?,
+        escape_wasm_size: wasm.size, escape_wasm_gzip_size: wasm.gzip_size,
+        workloads: move rows,
     }
     std.sys.Fs.make_dir_all("benchmarks")?
     let text = std.json.format_pretty(std.json.encode(report)) ?? { fail trouble("cannot format the report") }
@@ -948,6 +993,9 @@ priv fn publish(wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs
 priv fn present(report: esc_results.Report) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("benchmarks/results.svg", esc_results.time_chart(report))?
     std.sys.write_text("benchmarks/memory.svg", esc_results.memory_chart(report))?
+    std.sys.write_text("benchmarks/wasm.svg", esc_results.wasm_time_chart(report))?
+    std.sys.write_text("benchmarks/wasm-memory.svg", esc_results.wasm_memory_chart(report))?
+    std.sys.write_text("benchmarks/wasm-size.svg", esc_results.wasm_size_chart(report))?
     std.sys.write_text("benchmarks/RESULTS.md", esc_results.page(report))?
 }
 
