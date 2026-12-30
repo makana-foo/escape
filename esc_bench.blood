@@ -1,6 +1,7 @@
 namespace esc_bench
 
-// `blood bench`: reading a definition, without evaluating it.
+// `blood bench`: the stages of an evaluation. `bench_load` includes parsing,
+// `bench_evaluate` includes loading, and `bench_environment` includes all of it.
 
 // References, interpolation, builtins, flow collections and block scalars.
 priv fn document(keys: u64) -> str {
@@ -32,4 +33,54 @@ pub fn bench_load(mut b: std.perf.Bencher) -> u64 {
         nodes = nodes.wrapping_add(ast.nodes.len() + diags.len())
     }
     nodes
+}
+
+priv fn no_members() -> std.json.Value {
+    let empty = std.json.object()
+    std.json.ObjectBuilder.finish(move empty)
+}
+
+pub fn bench_evaluate(mut b: std.perf.Bencher) -> u64 {
+    let source = document(200)
+    let none = no_members()
+    let values = 0u64
+    provide { esc.NoProviders } {
+        while b.step() {
+            let run = esc.evaluate_environment(source, "bench", none, none, esc.EvalMode {})
+            values = values.wrapping_add(run.graph.values.len() + run.diags.len())
+        }
+    }
+    values
+}
+
+// Evaluation and the export of the whole environment, as BENCHMARKS.md times it.
+pub fn bench_environment(mut b: std.perf.Bencher) -> u64 {
+    let source = document(200)
+    let none = no_members()
+    let bytes = 0u64
+    provide { esc.NoProviders } {
+        while b.step() {
+            let run = esc.evaluate_environment(source, "bench", none, none, esc.EvalMode {})
+            bytes = bytes.wrapping_add(esc.environment_json(move run).len())
+        }
+    }
+    bytes
+}
+
+// Two imports that define the same keys, merged below a third definition of them.
+pub fn bench_import_merge(mut b: std.perf.Bencher) -> u64 {
+    let below = std.json.object()
+    below.push("first", std.json.Value.Str(document(50)))
+    below.push("second", std.json.Value.Str(document(50)))
+    let environments = std.json.ObjectBuilder.finish(move below)
+    let source = "imports: [first, second]\n${document(50)}"
+    let none = no_members()
+    let bytes = 0u64
+    provide { esc.NoProviders } {
+        while b.step() {
+            let run = esc.evaluate_environment(source, "bench", environments, none, esc.EvalMode {})
+            bytes = bytes.wrapping_add(esc.environment_json(move run).len())
+        }
+    }
+    bytes
 }
