@@ -1,81 +1,104 @@
-# Benchmark results
+# escape vs Pulumi ESC
 
-**9.4× faster than Go** and **8.5× less memory**, natively. As a WebAssembly module, still **6.0× faster** than native Go.
+**`escape` is 9.0× faster than Pulumi ESC, with 8.5× less memory.** As a WebAssembly module in Node it is still 5.9× faster.
 These are medians over 13 workloads, measured as [BENCHMARKS.md](../BENCHMARKS.md) describes and with its
 [caveats](../BENCHMARKS.md#caveats).
 
 ## Time
 
-![Time per operation of Go, Blood and Blood in WebAssembly](results.svg)
+![Time per operation of escape, escape as WebAssembly and Pulumi ESC](results.svg)
 
-| Workload | Go | Blood | vs Go | WebAssembly | vs Go |
+| Workload | Pulumi ESC | escape | times as fast | escape as WebAssembly | times as fast |
 |---|---:|---:|---:|---:|---:|
-| `literals` | 219 µs | 20.9 µs | **10.5×** | 34.8 µs | **6.3×** |
-| `interp` | 434 µs | 43.3 µs | **10.0×** | 72.7 µs | **6.0×** |
-| `builtin-concat` | 830 µs | 89.5 µs | **9.3×** | 150 µs | **5.5×** |
-| `builtin-toYAML` | 226 µs | 22.5 µs | **10.0×** | 36.7 µs | **6.2×** |
-| `secret-objects` | 277 µs | 29.6 µs | **9.4×** | 54.1 µs | **5.1×** |
-| `open` | 456 µs | 43.6 µs | **10.5×** | 73.9 µs | **6.2×** |
-| `import-merge` | 271 µs | 31.2 µs | **8.7×** | 59.6 µs | **4.5×** |
-| `omnibus` | 795 µs | 97.9 µs | **8.1×** | 159 µs | **5.0×** |
-| `generated-200` | 37.7 ms | 4.25 ms | **8.9×** | 6.09 ms | **6.2×** |
-| `chain-1000` | 18.2 ms | 2.03 ms | **9.0×** | 3.09 ms | **5.9×** |
-| `nested-100` | 67.4 ms | 367 µs | **184×** | 612 µs | **110×** |
-| `imports-20` | 3.78 ms | 712 µs | **5.3×** | 1.12 ms | **3.4×** |
-| `copies-100` | 57.1 ms | 4.03 ms | **14.2×** | 6.90 ms | **8.3×** |
+| `literals` | 206 µs | 19.5 µs | **10.6×** | 31.9 µs | **6.5×** |
+| `interp` | 416 µs | 42.1 µs | **9.9×** | 70.5 µs | **5.9×** |
+| `builtin-concat` | 792 µs | 90.1 µs | **8.8×** | 147 µs | **5.4×** |
+| `builtin-toYAML` | 216 µs | 22.0 µs | **9.8×** | 36.5 µs | **5.9×** |
+| `secret-objects` | 256 µs | 29.1 µs | **8.8×** | 50.5 µs | **5.1×** |
+| `open` | 418 µs | 41.4 µs | **10.1×** | 68.3 µs | **6.1×** |
+| `import-merge` | 268 µs | 32.6 µs | **8.2×** | 56.0 µs | **4.8×** |
+| `omnibus` | 774 µs | 92.8 µs | **8.3×** | 153 µs | **5.0×** |
+| `generated-200` | 34.2 ms | 3.89 ms | **8.8×** | 6.01 ms | **5.7×** |
+| `chain-1000` | 17.4 ms | 1.92 ms | **9.0×** | 2.90 ms | **6.0×** |
+| `nested-100` | 64.5 ms | 364 µs | **177×** | 598 µs | **108×** |
+| `imports-20` | 3.75 ms | 712 µs | **5.3×** | 1.13 ms | **3.3×** |
+| `copies-100` | 55.2 ms | 3.97 ms | **13.9×** | 6.30 ms | **8.8×** |
 
 <details>
 <summary>Fastest and slowest sample</summary>
 
-| Workload | Go | Blood | WebAssembly |
+| Workload | Pulumi ESC | escape | escape as WebAssembly |
 |---|---:|---:|---:|
-| `literals` | 212 µs – 226 µs | 19.9 µs – 22.3 µs | 33.3 µs – 35.9 µs |
-| `interp` | 425 µs – 454 µs | 42.0 µs – 46.8 µs | 71.0 µs – 75.2 µs |
-| `builtin-concat` | 799 µs – 855 µs | 86.3 µs – 95.8 µs | 148 µs – 159 µs |
-| `builtin-toYAML` | 215 µs – 232 µs | 20.9 µs – 23.0 µs | 36.0 µs – 37.7 µs |
-| `secret-objects` | 263 µs – 286 µs | 28.8 µs – 31.0 µs | 51.8 µs – 55.5 µs |
-| `open` | 441 µs – 465 µs | 40.3 µs – 45.0 µs | 72.2 µs – 75.0 µs |
-| `import-merge` | 264 µs – 282 µs | 31.0 µs – 33.5 µs | 55.2 µs – 60.1 µs |
-| `omnibus` | 778 µs – 810 µs | 91.4 µs – 101 µs | 149 µs – 174 µs |
-| `generated-200` | 36.1 ms – 39.7 ms | 3.88 ms – 4.43 ms | 5.94 ms – 6.31 ms |
-| `chain-1000` | 17.6 ms – 18.6 ms | 1.94 ms – 2.05 ms | 3.03 ms – 3.20 ms |
-| `nested-100` | 65.2 ms – 68.6 ms | 361 µs – 395 µs | 591 µs – 628 µs |
-| `imports-20` | 3.72 ms – 3.86 ms | 701 µs – 744 µs | 1.11 ms – 1.21 ms |
-| `copies-100` | 55.0 ms – 57.5 ms | 3.91 ms – 4.13 ms | 6.78 ms – 7.09 ms |
+| `literals` | 201 µs – 211 µs | 19.3 µs – 19.8 µs | 31.9 µs – 32.4 µs |
+| `interp` | 404 µs – 446 µs | 41.3 µs – 44.3 µs | 67.3 µs – 73.6 µs |
+| `builtin-concat` | 782 µs – 808 µs | 86.3 µs – 96.1 µs | 145 µs – 153 µs |
+| `builtin-toYAML` | 212 µs – 218 µs | 21.4 µs – 22.2 µs | 35.0 µs – 37.4 µs |
+| `secret-objects` | 249 µs – 265 µs | 28.6 µs – 30.1 µs | 50.2 µs – 51.3 µs |
+| `open` | 413 µs – 428 µs | 40.4 µs – 43.5 µs | 66.4 µs – 71.2 µs |
+| `import-merge` | 251 µs – 274 µs | 31.4 µs – 33.2 µs | 54.0 µs – 58.5 µs |
+| `omnibus` | 759 µs – 808 µs | 91.8 µs – 101 µs | 151 µs – 156 µs |
+| `generated-200` | 33.5 ms – 34.6 ms | 3.82 ms – 3.93 ms | 5.91 ms – 6.38 ms |
+| `chain-1000` | 16.9 ms – 17.5 ms | 1.88 ms – 1.98 ms | 2.81 ms – 2.94 ms |
+| `nested-100` | 64.0 ms – 65.9 ms | 355 µs – 366 µs | 588 µs – 606 µs |
+| `imports-20` | 3.65 ms – 4.11 ms | 699 µs – 723 µs | 1.09 ms – 1.13 ms |
+| `copies-100` | 53.7 ms – 55.6 ms | 3.83 ms – 4.27 ms | 6.13 ms – 6.72 ms |
 
 </details>
 
 ## Peak memory
 
-![Peak memory of Go, Blood and Blood in WebAssembly](memory.svg)
+![Peak memory of escape, Node running escape and Pulumi ESC](memory.svg)
 
-| Workload | Go | Blood | vs Go | WebAssembly | vs Go | Its stack |
-|---|---:|---:|---:|---:|---:|---:|
-| `literals` | 25.3 MiB | 3.0 MiB | **8.5×** | 1.2 MiB | **21.3×** | 7 KiB |
-| `interp` | 25.2 MiB | 2.9 MiB | **8.5×** | 1.3 MiB | **20.1×** | 7 KiB |
-| `builtin-concat` | 25.9 MiB | 3.0 MiB | **8.7×** | 1.3 MiB | **20.7×** | 12 KiB |
-| `builtin-toYAML` | 25.0 MiB | 3.0 MiB | **8.3×** | 1.2 MiB | **21.1×** | 8 KiB |
-| `secret-objects` | 25.3 MiB | 2.9 MiB | **8.6×** | 1.2 MiB | **21.3×** | 15 KiB |
-| `open` | 25.4 MiB | 3.0 MiB | **8.5×** | 1.3 MiB | **20.4×** | 9 KiB |
-| `import-merge` | 25.6 MiB | 3.0 MiB | **8.5×** | 1.3 MiB | **20.4×** | 9 KiB |
-| `omnibus` | 25.6 MiB | 3.1 MiB | **8.3×** | 1.3 MiB | **19.5×** | 18 KiB |
-| `generated-200` | 42.7 MiB | 7.1 MiB | **6.0×** | 6.3 MiB | **6.8×** | 18 KiB |
-| `chain-1000` | 32.6 MiB | 5.6 MiB | **5.8×** | 4.3 MiB | **7.7×** | 7 KiB |
-| `nested-100` | 30.7 MiB | 3.5 MiB | **8.8×** | 1.8 MiB | **17.6×** | 64 KiB |
-| `imports-20` | 27.0 MiB | 3.8 MiB | **7.1×** | 1.9 MiB | **14.4×** | 12 KiB |
-| `copies-100` | 53.6 MiB | 9.3 MiB | **5.8×** | 7.6 MiB | **7.0×** | 7 KiB |
+Of the whole process, which is what compares. For WebAssembly that is all of Node, which takes 50.4 MiB before
+it does anything.
+
+| Workload | Pulumi ESC | escape | times less | Node running escape | times less |
+|---|---:|---:|---:|---:|---:|
+| `literals` | 24.8 MiB | 2.9 MiB | **8.5×** | 67.3 MiB | 2.7× more |
+| `interp` | 25.3 MiB | 3.0 MiB | **8.6×** | 68.5 MiB | 2.7× more |
+| `builtin-concat` | 25.4 MiB | 3.0 MiB | **8.4×** | 67.7 MiB | 2.7× more |
+| `builtin-toYAML` | 25.2 MiB | 2.9 MiB | **8.6×** | 67.2 MiB | 2.7× more |
+| `secret-objects` | 25.2 MiB | 2.9 MiB | **8.6×** | 67.3 MiB | 2.7× more |
+| `open` | 25.8 MiB | 2.9 MiB | **8.8×** | 67.4 MiB | 2.6× more |
+| `import-merge` | 25.7 MiB | 3.0 MiB | **8.7×** | 67.6 MiB | 2.6× more |
+| `omnibus` | 25.8 MiB | 3.0 MiB | **8.5×** | 68.0 MiB | 2.6× more |
+| `generated-200` | 41.4 MiB | 7.1 MiB | **5.9×** | 70.4 MiB | 1.7× more |
+| `chain-1000` | 33.4 MiB | 5.6 MiB | **5.9×** | 69.7 MiB | 2.1× more |
+| `nested-100` | 29.9 MiB | 3.4 MiB | **8.9×** | 66.5 MiB | 2.2× more |
+| `imports-20` | 26.7 MiB | 3.8 MiB | **7.0×** | 68.0 MiB | 2.5× more |
+| `copies-100` | 62.6 MiB | 9.4 MiB | **6.7×** | 71.4 MiB | 1.1× more |
+
+## A WebAssembly instance
+
+What each instance adds to a host that is running anyway: all of its memory, including 1 MiB set aside for its stack.
+It has no counterpart in Pulumi ESC, so it is not compared.
+
+| Workload | Before evaluating | After evaluating 11 times | Stack used |
+|---|---:|---:|---:|
+| `literals` | 1.2 MiB | 1.2 MiB | 7 KiB |
+| `interp` | 1.2 MiB | 1.3 MiB | 7 KiB |
+| `builtin-concat` | 1.2 MiB | 1.3 MiB | 12 KiB |
+| `builtin-toYAML` | 1.2 MiB | 1.2 MiB | 8 KiB |
+| `secret-objects` | 1.2 MiB | 1.2 MiB | 15 KiB |
+| `open` | 1.2 MiB | 1.3 MiB | 9 KiB |
+| `import-merge` | 1.2 MiB | 1.3 MiB | 9 KiB |
+| `omnibus` | 1.2 MiB | 1.3 MiB | 18 KiB |
+| `generated-200` | 1.2 MiB | 6.3 MiB | 18 KiB |
+| `chain-1000` | 1.2 MiB | 4.3 MiB | 7 KiB |
+| `nested-100` | 1.2 MiB | 1.8 MiB | 64 KiB |
+| `imports-20` | 1.2 MiB | 1.9 MiB | 12 KiB |
+| `copies-100` | 1.2 MiB | 7.6 MiB | 7 KiB |
 
 ## Measured with
 
 | | |
 |---|---|
-| Revision | `a73a3ebd59c1` |
+| Revision | `6ab9c5e4f702` |
 | CPU | AMD Ryzen 9 3900X 12-Core Processor, 24 threads |
 | OS | Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 |
-| Go | `go version go1.26.12 linux/amd64` |
-| Blood | `blood 0.0.27 (#b574eb11, store vintage #b6a0044a)` |
-| WebAssembly | Node `v26.15.1`, module of 1243 KiB |
-| Reference | `github.com/pulumi/pulumi/sdk/v3@v3.283.0 (7642fa4892ea3fea59d47b1d54c40b87c85d41e2)` |
+| escape | built with `blood 0.0.27 (#b574eb11, store vintage #b6a0044a)` |
+| Pulumi ESC | `github.com/pulumi/pulumi/sdk/v3@v3.283.0 (7642fa4892ea3fea59d47b1d54c40b87c85d41e2)`, built with `go version go1.26.12 linux/amd64` |
+| WebAssembly | Node `v26.15.1`, module of 1244 KiB |
 | Samples | 7 for each engine |
 
 Generated by `blood run esc_harness.main -- bench --write` from [results.json](results.json); do not edit.
