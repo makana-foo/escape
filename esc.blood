@@ -211,7 +211,6 @@ pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
     if g.values[value].base is .Some(base) {
         let below = merged_keys(g, base)
         let added = false
-        let own = out.len()
         for key in move below {
             if own_member(g, value, key).is_none() { out.push(move key); added = true }
         }

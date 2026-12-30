@@ -109,14 +109,15 @@ priv fn may_be_refused(source: str) -> bool {
 test "encrypting and then decrypting secrets changes nothing else" (seed: u64, mut t: std.Tape) {
     let source = escape_testing.definition(mut t)
     provide { escape_testing.FixtureProviders } {
-        let .Ok(sealed) = (try encrypt_secrets(source, "drawn")) else {
-            assert may_be_refused(source)
-            return
+        let valid = if (try encrypt_secrets(source, "drawn")) is .Ok(sealed) {
+            let .Ok(opened) = (try decrypt_secrets(sealed, "drawn")) else { t.reject(); return }
+            let .Ok(expected) = (try decrypt_secrets(source, "drawn")) else { t.reject(); return }
+            canonical_json(document_value(opened)?) == canonical_json(document_value(expected)?)
+                && encrypt_secrets(sealed, "drawn")? == sealed
+        } else {
+            may_be_refused(source)
         }
-        let .Ok(opened) = (try decrypt_secrets(sealed, "drawn")) else { t.reject(); return }
-        let .Ok(expected) = (try decrypt_secrets(source, "drawn")) else { t.reject(); return }
-        assert canonical_json(document_value(opened)?) == canonical_json(document_value(expected)?)
-        assert encrypt_secrets(sealed, "drawn")? == sealed
+        assert valid
     }
 }
 

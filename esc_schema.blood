@@ -526,10 +526,7 @@ priv fn compile_node(schema: std.json.Value, root: std.json.Value, depth: u64) -
         if schema_ref(root, reference).is_none() { return .Some("unknown subschema $reference") }
     }
     if schema.get_view("pattern") is .Some(.Str(pattern)) {
-        let compiled = try { let _ = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?; true } catch {
-            _ => false,
-        }
-        if !compiled {
+        let _ = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? {
             return .Some("error parsing regexp: invalid pattern ${go_quoted(pattern)}")
         }
     }
