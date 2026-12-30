@@ -53,13 +53,14 @@ resolved name appears in ranges and `currentEnvironment` and is the one decrypti
 
 | Field | Default | Does |
 |---|---|---|
-| `budget` | 64 MiB | bounds the values of an evaluation: 64 bytes each, plus strings and keys |
+| `budget` | 192 MiB | bounds the memory of an evaluation, roughly: 192 bytes a value and 640 a node of a definition, plus strings and keys |
 | `max_depth` | 256 | bounds chains of references and imports; much higher can overflow the stack |
 | `traces` | `true` | `false` exports empty traces, as upstream's `TraceModeNone` does |
 | `stop_on_load_errors` | `false` | evaluate nothing if the definition has errors, as upstream does |
 
-The budget is not a measure of memory or of output: a value takes several times what is charged for it, and the
-exported JSON with traces is many times larger again. A host that runs definitions it did not write should lower it.
+The budget estimates memory as measured in WebAssembly. It does not cover serializing the result, whose JSON with
+traces can be many times larger than the values, nor parsing a definition before its size is known, about 320 bytes a
+node. A host that runs definitions it did not write should lower the budget and limit their length.
 
 The `escape_cli.main` program, in [programs](programs), reads a definition from standard input and prints its values as JSON. It has no
 providers, so `fn::open` and `fn::rotate` report an unknown provider:

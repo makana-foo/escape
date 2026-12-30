@@ -109,6 +109,11 @@ struct Run {
     max_depth: u64,
 }
 
+// Memory as measured in a WebAssembly build. A value costs about 200 bytes; a node of a definition
+// about 900, counting what was parsed, its expression, first value and schema.
+priv const VALUE_COST: u64 = 192
+priv const NODE_COST: u64 = 640
+
 // Takes `size` bytes from the budget, reporting once when it runs out.
 priv fn charge(mut r: Run, size: u64) -> bool {
     if !r.exhausted && size <= r.budget {
@@ -121,7 +126,7 @@ priv fn charge(mut r: Run, size: u64) -> bool {
 }
 
 priv fn new_value(mut r: Run, move value: Value) -> u64 {
-    let size = 64u64 + match value.data {
+    let size = VALUE_COST + match value.data {
         .Str(text) => text.len(),
         .Object { keys, .. } => {
             let length = 0u64
@@ -1471,10 +1476,13 @@ priv fn evaluate_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Opt
         },
     }
     let before = r.diags.len()
+    let nodes = r.g.ast.nodes.len()
     let decl = load(found.source, found.name, mut r.g.ast, mut r.diags) ?? { return .None }
     for i in before..r.diags.len() {
         if r.diags[i].severity == 1 { return .None }
     }
+    let added = r.g.ast.nodes.len() - nodes
+    if !charge(mut r, NODE_COST * added) { return .None }
     let parent_root = r.contexts[ctx].exec_root.clone()
     let child = new_context(mut r, move decl, found.name, name, parent_root, false, false)
     r.depth = r.depth + 8
@@ -1611,8 +1619,8 @@ pub struct EvalMode {
     rotate: bool = false,
     // Property paths of the rotators to rotate; all of them when empty.
     rotate_paths: Vec<str> = [],
-    /// Bytes the values of one evaluation may take: 64 for each, plus its string and keys.
-    budget: u64 = 67108864,
+    /// Roughly the bytes of memory an evaluation may take, not counting what it is serialized to.
+    budget: u64 = 201326592,
     /// How deeply references and imports may nest. Much more than the default can overflow the stack.
     max_depth: u64 = 256,
     /// Whether exported values say where they came from, as upstream's `TraceModeFull` does.
@@ -1674,8 +1682,12 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         for d in load_diags { if d.severity == 1 { failed = true } }
     }
     if loaded is .Some(decl) && !failed && (!decl.values.is_empty() || decl.import_entries != 0) {
-        ctx = new_context(mut r, decl.clone(), name, name, "", true, mode.rotate)
-        value = .Some(evaluate_context(mut r, ctx))
+        // A definition too large for the budget is not evaluated at all.
+        let nodes = r.g.ast.nodes.len()
+        if charge(mut r, NODE_COST * nodes) {
+            ctx = new_context(mut r, decl.clone(), name, name, "", true, mode.rotate)
+            value = .Some(evaluate_context(mut r, ctx))
+        }
     }
     let root = 0u64
     let my_context = 0u64

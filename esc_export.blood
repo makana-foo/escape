@@ -823,18 +823,26 @@ test "the environment can be serialized without its diagnostics" {
     }
 }
 
+test "a definition too large for the budget is not evaluated" {
+    let document = "values: {a: [1, 2, 3, 4, 5, 6, 7, 8]}"
+    let refused = exported(document, EvalMode { budget: 4096 })
+    assert refused.contains("exceeds its size limit") && !refused.contains("\"eval\":")
+    assert !exported(document, EvalMode { budget: 64 * 1024 }).contains("exceeds its size limit")
+}
+
 test "values that double at every level stay within the budget, exported too" {
-    let out = exported(doubled(60), EvalMode { budget: 64 * 1024 })
+    let out = exported(doubled(60), EvalMode { budget: 1024 * 1024 })
     assert out.len() < 16 * 1024 * 1024 && out.contains("evaluation output exceeds its size limit")
 }
 
 test "keys count against the budget" {
     let key = ""
     for _ in 0..900 { key.push("k") }
-    let document = "values:\n  a: {$key: 1}\n  b: [$${a}, $${a}, $${a}, $${a}, $${a}, $${a}, $${a}, $${a}]\n"
-    let quoted = document.replace("$${a}", "\"$${a}\"")
-    assert exported(quoted, EvalMode { budget: 4096 }).contains("exceeds its size limit")
-    assert !exported(quoted, EvalMode { budget: 64 * 1024 }).contains("exceeds its size limit")
+    let document = "values:\n  a: {$key: 1}\n  b:\n"
+    for _ in 0..200 { document.push("    - \"$${a}\"\n") }
+    // The copies take about 80 KiB without their keys, and 180 KiB more with them.
+    assert exported(document, EvalMode { budget: 300 * 1024 }).contains("exceeds its size limit")
+    assert !exported(document, EvalMode { budget: 600 * 1024 }).contains("exceeds its size limit")
 }
 
 test "the depth of a chain of references is configurable" {
