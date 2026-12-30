@@ -10,11 +10,11 @@
 <text x='32' y='46' font-size='24' font-weight='700' fill='#f0f6fc'><tspan fill='#ff4d5e' font-weight='800'>escape</tspan> vs Pulumi ESC<tspan fill='#8b949e' font-weight='400'> · speed, native</tspan></text>
 <text x='32.0' y='70.0' font-size='14' font-weight='400' fill='#8b949e' text-anchor='start'>Parsed, evaluated with full traces, serialized. Time per operation, further left is faster.</text>
 <rect x='32.0' y='90' width='288' height='84' rx='12' fill='url(#tile)' stroke='#30363d'/>
-<text x='50.0' y='143.0' font-size='32' font-weight='800' fill='#ff4d5e' text-anchor='start'>11.7×</text>
+<text x='50.0' y='143.0' font-size='32' font-weight='800' fill='#ff4d5e' text-anchor='start'>9.3×</text>
 <text x='174.0' y='128.0' font-size='15' font-weight='600' fill='#f0f6fc' text-anchor='start'>faster</text>
 <text x='174.0' y='148.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>than Pulumi ESC</text>
 <rect x='336.0' y='90' width='288' height='84' rx='12' fill='url(#tile)' stroke='#30363d'/>
-<text x='354.0' y='143.0' font-size='32' font-weight='800' fill='#4ade80' text-anchor='start'>8.1×</text>
+<text x='354.0' y='143.0' font-size='32' font-weight='800' fill='#4ade80' text-anchor='start'>8.6×</text>
 <text x='478.0' y='128.0' font-size='15' font-weight='600' fill='#f0f6fc' text-anchor='start'>less memory</text>
 <text x='478.0' y='148.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>than Pulumi ESC</text>
 <circle cx='45.0' cy='206.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='45.0' cy='206.0' r='7' fill='#ff4d5e'/>
@@ -34,97 +34,97 @@
 <text x='720.0' y='240.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='middle'>100 ms</text>
 <text x='32.0' y='280.0' font-size='11' font-weight='700' fill='#8b949e' text-anchor='start'>UPSTREAM'S FIXTURES</text>
 <text x='32.0' y='311.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>literals</text>
-<rect x='234.6' y='304.0' width='152.1' height='4' rx='2' fill='url(#link)'/>
-<circle cx='386.7' cy='306.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='234.6' cy='306.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='234.6' cy='306.0' r='7' fill='#ff4d5e'/>
-<text x='218.6' y='310.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>21.7 µs</text>
-<text x='402.7' y='310.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>305 µs</text>
-<text x='928.0' y='311.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>14.1×</text>
+<rect x='229.1' y='304.0' width='137.1' height='4' rx='2' fill='url(#link)'/>
+<circle cx='366.2' cy='306.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='229.1' cy='306.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='229.1' cy='306.0' r='7' fill='#ff4d5e'/>
+<text x='213.1' y='310.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>19.7 µs</text>
+<text x='382.2' y='310.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>214 µs</text>
+<text x='928.0' y='311.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>10.8×</text>
 <text x='32.0' y='343.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>interp</text>
-<rect x='279.4' y='336.0' width='141.8' height='4' rx='2' fill='url(#link)'/>
-<circle cx='421.3' cy='338.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='279.4' cy='338.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='279.4' cy='338.0' r='7' fill='#ff4d5e'/>
-<text x='263.4' y='342.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>47.3 µs</text>
-<text x='437.3' y='342.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>556 µs</text>
-<text x='928.0' y='343.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>11.8×</text>
+<rect x='275.2' y='336.0' width='131.5' height='4' rx='2' fill='url(#link)'/>
+<circle cx='406.7' cy='338.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='275.2' cy='338.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='275.2' cy='338.0' r='7' fill='#ff4d5e'/>
+<text x='259.2' y='342.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>43.9 µs</text>
+<text x='422.7' y='342.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>432 µs</text>
+<text x='928.0' y='343.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>9.8×</text>
 <text x='32.0' y='375.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>builtin-concat</text>
-<rect x='318.8' y='368.0' width='138.4' height='4' rx='2' fill='url(#link)'/>
-<circle cx='457.2' cy='370.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='318.8' cy='370.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='318.8' cy='370.0' r='7' fill='#ff4d5e'/>
-<text x='302.8' y='374.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>93.7 µs</text>
-<text x='473.2' y='374.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>1.04 ms</text>
-<text x='928.0' y='375.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>11.1×</text>
+<rect x='316.0' y='368.0' width='126.6' height='4' rx='2' fill='url(#link)'/>
+<circle cx='442.5' cy='370.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='316.0' cy='370.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='316.0' cy='370.0' r='7' fill='#ff4d5e'/>
+<text x='300.0' y='374.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>89.3 µs</text>
+<text x='458.5' y='374.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>805 µs</text>
+<text x='928.0' y='375.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>9.0×</text>
 <text x='32.0' y='407.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>builtin-toYAML</text>
-<rect x='239.3' y='400.0' width='152.5' height='4' rx='2' fill='url(#link)'/>
-<circle cx='391.8' cy='402.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='239.3' cy='402.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='239.3' cy='402.0' r='7' fill='#ff4d5e'/>
-<text x='223.3' y='406.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>23.6 µs</text>
-<text x='407.8' y='406.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>334 µs</text>
-<text x='928.0' y='407.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>14.2×</text>
+<rect x='233.1' y='400.0' width='137.7' height='4' rx='2' fill='url(#link)'/>
+<circle cx='370.8' cy='402.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='233.1' cy='402.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='233.1' cy='402.0' r='7' fill='#ff4d5e'/>
+<text x='217.1' y='406.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>21.1 µs</text>
+<text x='386.8' y='406.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>231 µs</text>
+<text x='928.0' y='407.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>11.0×</text>
 <text x='32.0' y='439.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>secret-objects</text>
-<rect x='256.9' y='432.0' width='141.5' height='4' rx='2' fill='url(#link)'/>
-<circle cx='398.4' cy='434.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='256.9' cy='434.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='256.9' cy='434.0' r='7' fill='#ff4d5e'/>
-<text x='240.9' y='438.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>32.0 µs</text>
-<text x='414.4' y='438.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>374 µs</text>
-<text x='928.0' y='439.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>11.7×</text>
+<rect x='252.2' y='432.0' width='127.5' height='4' rx='2' fill='url(#link)'/>
+<circle cx='379.7' cy='434.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='252.2' cy='434.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='252.2' cy='434.0' r='7' fill='#ff4d5e'/>
+<text x='236.2' y='438.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>29.5 µs</text>
+<text x='395.7' y='438.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>270 µs</text>
+<text x='928.0' y='439.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>9.2×</text>
 <text x='32.0' y='471.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>open</text>
-<rect x='275.6' y='464.0' width='144.9' height='4' rx='2' fill='url(#link)'/>
-<circle cx='420.4' cy='466.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='275.6' cy='466.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='275.6' cy='466.0' r='7' fill='#ff4d5e'/>
-<text x='259.6' y='470.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>44.2 µs</text>
-<text x='436.4' y='470.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>548 µs</text>
-<text x='928.0' y='471.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>12.4×</text>
+<rect x='273.2' y='464.0' width='133.1' height='4' rx='2' fill='url(#link)'/>
+<circle cx='406.3' cy='466.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='273.2' cy='466.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='273.2' cy='466.0' r='7' fill='#ff4d5e'/>
+<text x='257.2' y='470.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>42.5 µs</text>
+<text x='422.3' y='470.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>429 µs</text>
+<text x='928.0' y='471.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>10.1×</text>
 <text x='32.0' y='503.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>import-merge</text>
-<rect x='261.2' y='496.0' width='135.3' height='4' rx='2' fill='url(#link)'/>
-<circle cx='396.5' cy='498.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='261.2' cy='498.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='261.2' cy='498.0' r='7' fill='#ff4d5e'/>
-<text x='245.2' y='502.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>34.5 µs</text>
-<text x='412.5' y='502.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>362 µs</text>
-<text x='928.0' y='503.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>10.5×</text>
+<rect x='255.6' y='496.0' width='122.3' height='4' rx='2' fill='url(#link)'/>
+<circle cx='377.9' cy='498.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='255.6' cy='498.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='255.6' cy='498.0' r='7' fill='#ff4d5e'/>
+<text x='239.6' y='502.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>31.3 µs</text>
+<text x='393.9' y='502.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>262 µs</text>
+<text x='928.0' y='503.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>8.4×</text>
 <text x='32.0' y='535.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>omnibus</text>
-<rect x='322.8' y='528.0' width='131.8' height='4' rx='2' fill='url(#link)'/>
-<circle cx='454.6' cy='530.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='322.8' cy='530.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='322.8' cy='530.0' r='7' fill='#ff4d5e'/>
-<text x='306.8' y='534.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>100 µs</text>
-<text x='470.6' y='534.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>993 µs</text>
-<text x='928.0' y='535.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>9.9×</text>
+<rect x='320.0' y='528.0' width='120.7' height='4' rx='2' fill='url(#link)'/>
+<circle cx='440.7' cy='530.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='320.0' cy='530.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='320.0' cy='530.0' r='7' fill='#ff4d5e'/>
+<text x='304.0' y='534.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>95.8 µs</text>
+<text x='456.7' y='534.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>780 µs</text>
+<text x='928.0' y='535.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>8.1×</text>
 <text x='32.0' y='580.0' font-size='11' font-weight='700' fill='#8b949e' text-anchor='start'>GENERATED AT SIZE</text>
 <text x='32.0' y='611.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>generated-200</text>
-<rect x='543.9' y='604.0' width='117.0' height='4' rx='2' fill='url(#link)'/>
-<circle cx='660.9' cy='606.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='543.9' cy='606.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='543.9' cy='606.0' r='7' fill='#ff4d5e'/>
-<text x='527.9' y='610.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>4.69 ms</text>
-<text x='676.9' y='610.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>35.8 ms</text>
-<text x='928.0' y='611.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>7.6×</text>
+<rect x='534.7' y='604.0' width='125.0' height='4' rx='2' fill='url(#link)'/>
+<circle cx='659.6' cy='606.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='534.7' cy='606.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='534.7' cy='606.0' r='7' fill='#ff4d5e'/>
+<text x='518.7' y='610.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>3.99 ms</text>
+<text x='675.6' y='610.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>35.0 ms</text>
+<text x='928.0' y='611.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>8.8×</text>
 <text x='32.0' y='643.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>chain-1000</text>
-<rect x='499.9' y='636.0' width='122.3' height='4' rx='2' fill='url(#link)'/>
-<circle cx='622.2' cy='638.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='499.9' cy='638.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='499.9' cy='638.0' r='7' fill='#ff4d5e'/>
-<text x='483.9' y='642.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>2.18 ms</text>
-<text x='638.2' y='642.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>18.3 ms</text>
-<text x='928.0' y='643.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>8.4×</text>
+<rect x='494.2' y='636.0' width='128.1' height='4' rx='2' fill='url(#link)'/>
+<circle cx='622.4' cy='638.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='494.2' cy='638.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='494.2' cy='638.0' r='7' fill='#ff4d5e'/>
+<text x='478.2' y='642.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>1.98 ms</text>
+<text x='638.4' y='642.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>18.3 ms</text>
+<text x='928.0' y='643.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>9.3×</text>
 <text x='32.0' y='675.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>nested-100</text>
-<rect x='400.6' y='668.0' width='296.6' height='4' rx='2' fill='url(#link)'/>
-<circle cx='697.2' cy='670.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='400.6' cy='670.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='400.6' cy='670.0' r='7' fill='#ff4d5e'/>
-<text x='384.6' y='674.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>388 µs</text>
-<text x='713.2' y='674.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>67.2 ms</text>
-<text x='928.0' y='675.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>173×</text>
+<rect x='399.5' y='668.0' width='298.6' height='4' rx='2' fill='url(#link)'/>
+<circle cx='698.1' cy='670.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='399.5' cy='670.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='399.5' cy='670.0' r='7' fill='#ff4d5e'/>
+<text x='383.5' y='674.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>381 µs</text>
+<text x='714.1' y='674.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>68.4 ms</text>
+<text x='928.0' y='675.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>179×</text>
 <text x='32.0' y='707.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>imports-20</text>
-<rect x='436.7' y='700.0' width='107.0' height='4' rx='2' fill='url(#link)'/>
-<circle cx='543.7' cy='702.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='436.7' cy='702.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='436.7' cy='702.0' r='7' fill='#ff4d5e'/>
-<text x='420.7' y='706.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>728 µs</text>
-<text x='559.7' y='706.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>4.67 ms</text>
-<text x='928.0' y='707.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>6.4×</text>
+<rect x='435.9' y='700.0' width='95.1' height='4' rx='2' fill='url(#link)'/>
+<circle cx='531.0' cy='702.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='435.9' cy='702.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='435.9' cy='702.0' r='7' fill='#ff4d5e'/>
+<text x='419.9' y='706.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>717 µs</text>
+<text x='547.0' y='706.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>3.75 ms</text>
+<text x='928.0' y='707.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>5.2×</text>
 <text x='32.0' y='739.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>copies-100</text>
-<rect x='546.1' y='732.0' width='141.5' height='4' rx='2' fill='url(#link)'/>
-<circle cx='687.6' cy='734.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
-<circle cx='546.1' cy='734.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='546.1' cy='734.0' r='7' fill='#ff4d5e'/>
-<text x='530.1' y='738.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>4.87 ms</text>
-<text x='703.6' y='738.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>56.9 ms</text>
-<text x='928.0' y='739.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>11.7×</text>
+<rect x='539.5' y='732.0' width='150.9' height='4' rx='2' fill='url(#link)'/>
+<circle cx='690.4' cy='734.0' r='6' fill='#0d1117' stroke='#38bdf8' stroke-width='3'/>
+<circle cx='539.5' cy='734.0' r='13' fill='#ff4d5e' opacity='0.2'/><circle cx='539.5' cy='734.0' r='7' fill='#ff4d5e'/>
+<text x='523.5' y='738.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>4.34 ms</text>
+<text x='706.4' y='738.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>59.8 ms</text>
+<text x='928.0' y='739.0' font-size='16' font-weight='700' fill='#ff4d5e' text-anchor='end'>13.8×</text>
 <line x1='32' y1='772.0' x2='928' y2='772.0' stroke='#21262d'/>
-<text x='32.0' y='794.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Ratios above are medians · logarithmic scale · median of 3 samples · AMD Ryzen 9 3900X 12-Core Processor · revision c46e93edf253-dirty</text>
+<text x='32.0' y='794.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Workload ratios above are medians · logarithmic scale · median of 7 samples · AMD Ryzen 9 3900X 12-Core Processor · revision c2cf62786e07</text>
 </svg>
