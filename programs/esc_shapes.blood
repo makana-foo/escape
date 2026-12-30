@@ -1,0 +1,93 @@
+namespace esc_shapes
+
+// Definitions generated at a size, named `kind-size`: for the benchmark, and to find what takes too
+// much memory or stack.
+
+pub struct Shape {
+    source: str,
+    // What it imports, by name.
+    environments: Vec<(str, str)> = [],
+}
+
+/// The shape `name` stands for; none if it is not one.
+pub fn shape(name: str) -> Option<Shape> {
+    let dash = name.rfind("-") ?? { return .None }
+    let size = std.num.parse_u64(name[dash + 1..name.len()]) ?? { return .None }
+    let source = match name[0..dash] {
+        "generated" => generated(size),
+        "chain" => chain(size),
+        "nested" => within("[", "1", "]", size),
+        "maps" => within("{k: ", "1", "}", size),
+        "calls" => within("{fn::final: ", "1", "}", size),
+        "imports" => return .Some(imports(size)),
+        "copies" => copies(size),
+        "doubling" => doubling(size),
+        // Each level of an object quotes the text of the one below again.
+        "quoted" => "${within("{k: ", "1", "}", size)}  b: \"x$${a}\"\n",
+        "joined" => "values:\n  d: ${repeated("d", size)}\n  a: {fn::join: [\"$${d}\", [${repeated("\"\", ", size)}\"\"]]}\n",
+        "split" => "values:\n  a: {fn::split: [\"\", ${repeated("s", size)}]}\n",
+        "decoded" => "values:\n  a: {fn::fromJSON: \"[${repeated("1,", size)}1]\"}\n",
+        "literals" => "values:\n  a: [${repeated("1, ", size)}1]\n",
+        _ => return .None,
+    }
+    .Some(Shape { source: move source })
+}
+
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+priv fn within(open: str, inner: str, close: str, levels: u64) -> str {
+    "values:\n  a: ${repeated(open, levels)}$inner${repeated(close, levels)}\n"
+}
+
+// Keys evaluate in byte order, so they are padded to refer forwards.
+priv fn padded(i: u64) -> str {
+    let digits = "$i"
+    "k${repeated("0", 6 - digits.len())}$digits"
+}
+
+// Each key refers to the next, so that the first one waits for all of them.
+priv fn chain(links: u64) -> str {
+    let out = "values:\n"
+    for i in 0..links { out.push("  ${padded(i)}: $${${padded(i + 1)}}\n") }
+    out.push("  ${padded(links)}: end\n")
+    out
+}
+
+// Each environment imports the next.
+priv fn imports(count: u64) -> Shape {
+    let below = Vec.new<(str, str)>()
+    for i in 0..count {
+        let next = if i + 1 == count { "" } else { "imports: [p/e${i + 1}]\n" }
+        below.push(("p/e$i", "${next}values: {v$i: 1, shared: {k$i: $i}}\n"))
+    }
+    Shape { source: "imports: [p/e0]\nvalues: {all: \"$${shared}\"}\n", environments: move below }
+}
+
+// As many references to a list as it has elements.
+priv fn copies(size: u64) -> str {
+    let out = "values:\n  a: [${repeated("x, ", size)}x]\n  b:\n"
+    for _ in 0..size { out.push("    - $${a}\n") }
+    out
+}
+
+// Each value holds the one before it twice.
+priv fn doubling(levels: u64) -> str {
+    let out = "values:\n  v0: [x]\n"
+    for i in 1..=levels { out.push("  v$i: [\"$${v${i - 1}}\", \"$${v${i - 1}}\"]\n") }
+    out
+}
+
+// References, interpolation and builtins at a size upstream's fixtures do not reach.
+priv fn generated(keys: u64) -> str {
+    let out = "values:\n  k0:\n    name: service-0\n    port: 8000\n"
+    for i in 1..keys {
+        let below = i - 1
+        out.push("  k$i:\n    name: service-$i\n    port: ${8000 + i}\n    url: http://$${k$below.name}:$${k$below.port}/\n")
+        out.push("    tags: {fn::join: [\",\", [a, b, c]]}\n    token: {fn::secret: t$i}\n")
+    }
+    out
+}

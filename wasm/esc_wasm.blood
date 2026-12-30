@@ -1,0 +1,22 @@
+namespace escape_wasm
+
+// Does what the `ESC_BENCH` branch of programs/main.blood does, `repeats` times, and returns the
+// checksum of the last output. Zero means that an argument was not text or not JSON.
+@export("esc_run")
+pub fn esc_run(name: [u8], source: [u8], environments: [u8], context: [u8], budget: u64, output: u64, repeats: u64) -> u64 {
+    let title = name.to_str() ?? { return 0 }
+    let text = source.to_str() ?? { return 0 }
+    let imports = std.json.Value.parse_bytes(environments) ?? { return 0 }
+    let given = std.json.Value.parse_bytes(context) ?? { return 0 }
+    let last = ""
+    let written = 0u64
+    provide { escape_testing.FixtureProviders } {
+        for _ in 0..repeats {
+            let run = escape.evaluate_environment(text, title, imports, given, escape.EvalMode { budget, max_output: output })
+            last = escape.environment_json(move run)
+            written += last.len()
+        }
+    }
+    // Any repetition that wrote something else changes the result.
+    escape_testing.checksum(last) ^ (written - repeats * last.len())
+}

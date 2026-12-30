@@ -24,7 +24,7 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 ```sh
 blood check
 blood test
-blood run esc_harness.main -- setup   # Go, used only to compare with upstream
+blood run esc_harness.main -- setup   # Go and Node, used only to compare with upstream and to run WebAssembly
 blood run esc_harness.main -- test    # everything below except fuzzing
 ```
 
@@ -62,7 +62,8 @@ resolved name appears in ranges and `currentEnvironment` and is the one decrypti
 The budget estimates memory as measured in WebAssembly. It does not cover serializing the result, whose JSON with
 traces can be many times larger than the values, nor parsing a definition before its size is known, about 320 bytes a
 node, nor decoding the text given to `fn::fromJSON`. A host that runs definitions it did not write should lower
-`budget` and `max_output` and limit the length of a definition.
+`budget` and `max_output` and limit the length of a definition. With 32 MiB for each, everything
+`blood run esc_harness.main -- wasm` tries stays within the 128 MiB a WebAssembly instance often gets.
 
 The `escape_cli.main` program, in [programs](programs), reads a definition from standard input and prints its values as JSON. It has no
 providers, so `fn::open` and `fn::rotate` report an unknown provider:
@@ -88,6 +89,10 @@ and `ESC_REWRITE=encrypt|decrypt`.
 
 The aim is a drop-in replacement, so values, schemas, traces, patches, and which paths have errors or warnings must
 agree. How a diagnostic is worded and where it points may differ; `--exact` compares those too.
+
+It ends with `blood run esc_harness.main -- wasm`, which builds the evaluator for WebAssembly and checks that
+[definitions](programs/esc_shapes.blood) which nest or grow a lot from little text neither trap nor take more than
+128 MiB or half of the 1 MiB stack.
 
 `blood run esc_harness.main -- fuzz [--seed N] [--count N]` does the same for definitions drawn from the whole ESC
 grammar by [grammar](testing/grammar.blood), half of them then damaged. A failure is shrunk and printed with a

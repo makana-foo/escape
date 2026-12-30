@@ -1,0 +1,11 @@
+// The evaluator as a WebAssembly module, for the benchmark and the limits check.
+Package {
+    name: "escape_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["esc_run"] }
+    deps: [
+        Dep { name: "escape", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "escape_testing", source: .Path { path: "../testing" }, caps: [] }
+    ]
+}

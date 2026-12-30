@@ -259,6 +259,13 @@ func runBench(name, root string, repeats int) error {
 			return err
 		}
 	}
+	// The most memory this process has had, as the Blood side reports it.
+	status, _ := os.ReadFile("/proc/self/status")
+	for line := range strings.Lines(string(status)) {
+		if strings.HasPrefix(line, "VmHWM:") {
+			fmt.Fprint(os.Stderr, line)
+		}
+	}
 	_, err = os.Stdout.Write(last)
 	return err
 }

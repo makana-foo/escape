@@ -1,0 +1,10 @@
+namespace escape_testing
+
+/// FNV-1a, to compare what two builds wrote without passing it between them.
+@overflow(wrap)
+pub fn checksum(text: str) -> u64 {
+    let bytes: [u8] = text
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() { hash = (hash ^ bytes[i].to_u64()) * 0x100000001b3u64 }
+    hash
+}
