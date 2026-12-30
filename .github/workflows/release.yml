@@ -1,0 +1,150 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify release version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' package.blood)
+          test -n "$version"
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "Tag $TAG does not match the package version v$version" >&2
+            exit 1
+          fi
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+          - runner: macos-15
+            target: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+        if: matrix.target != 'linux-aarch64'
+      # The installer supports Linux ARM64, but setup-blood v0.0.28 does not.
+      - name: Install Blood on Linux ARM64
+        if: matrix.target == 'linux-aarch64'
+        run: |
+          version=$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+          test -n "$version"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install native link tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Build and package CLI
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir dist
+          blood build escape_cli.main --release -o dist/escape
+          tar -C dist -czf "escape-$TARGET.tar.gz" escape
+      - name: Smoke test archive
+        env:
+          TARGET: ${{ matrix.target }}
+          ESC_ENVIRONMENTS: '{"app/base":"values:\n  region: us-west-2\n"}'
+        run: |
+          mkdir smoke
+          tar -xzf "escape-$TARGET.tar.gz" -C smoke
+          smoke/escape <<'YAML' | jq -e '.values.a == "hello" and .values.deploymentRegion == "us-west-2" and .diagnostics == []'
+          imports:
+            - app/base
+          values:
+            a: hello
+            deploymentRegion: ${region}
+          YAML
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escape-${{ matrix.target }}
+          path: escape-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - name: Install WebAssembly link tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and package WASI CLI
+        run: |
+          mkdir dist
+          blood build escape_cli.main --release --target wasm32-wasi -o dist/escape.wasm
+          tar -C dist -czf escape-wasm32-wasi.tar.gz escape.wasm
+      - name: Smoke test archive
+        run: |
+          mkdir smoke
+          tar -xzf escape-wasm32-wasi.tar.gz -C smoke
+          node --no-warnings .github/smoke-wasi.cjs smoke/escape.wasm <<'YAML' | jq -se 'length == 1 and (.[0] | .values.a == "hello" and .values.b == "hello world" and .diagnostics == [])'
+          values:
+            a: hello
+            b: ${a} world
+          YAML
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escape-wasm32-wasi
+          path: escape-wasm32-wasi.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, version, build, wasm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          archives=(escape-linux-x86_64.tar.gz escape-linux-aarch64.tar.gz escape-macos-aarch64.tar.gz escape-wasm32-wasi.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS

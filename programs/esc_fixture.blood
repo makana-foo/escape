@@ -1,6 +1,17 @@
 namespace esc_fixture
 
+// The most memory this process has had, for the benchmark. Linux only.
+priv fn report_peak() needs { std.sys.Stdio, std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") { std.sys.Stdio.eprintln(line) }
+    }
+}
+
 pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
-    provide { std.sys.Host, escape_testing.FixtureProviders } { escape_cli.run()? }
+    provide { std.sys.Host, escape_testing.FixtureProviders } {
+        escape_cli.run()?
+        if (std.sys.Env.var("ESC_BENCH") ?? "") == "1" { report_peak() }
+    }
 }
 

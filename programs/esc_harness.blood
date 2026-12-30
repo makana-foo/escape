@@ -1,6 +1,6 @@
 namespace esc_harness
 
-// Compares this evaluator with the pinned Go one, and times both. The Go side is
+// Compares this evaluator with the Go one, and times both. The Go side is
 // tools/esc-reference/reference_test.go, compiled into the SDK's own test package so that it uses
 // upstream's fixture providers and loaders.
 
@@ -16,13 +16,14 @@ priv const NODE_VERSION: str = "v26.15.1"
 priv const SECOND: u64 = 1_000_000_000
 priv const MIB: u64 = 1024 * 1024
 
-/// Checks this ESC evaluator against the pinned Go evaluator.
+/// Checks this ESC evaluator against the Go evaluator.
 @derive(cli.Command)
 pub enum Task {
     /// Install the pinned Go toolchain and Node under ~/.local
     Setup,
     /// Check, test, then run every comparison except fuzzing
     Test {
+        @cli.Command(help: "Go SDK version, latest, or master (default: checksum-pinned SDK)") sdk: Option<str>,
         @cli.Command(help: "Also require identical diagnostics") exact: bool,
     },
     /// Compare upstream's evaluator fixtures
@@ -218,7 +219,26 @@ priv fn text_at(value: std.json.Value, key: str) -> str {
     if value.get_view(key) is .Some(.Str(text)) { text.clone() } else { "" }
 }
 
-// Go forbids overlays inside its module cache, so the verified download is copied first.
+struct Sdk { version: str, hash: str, sum: str, dir: str }
+
+priv fn resolve_sdk(go: str, sdk: Option<str>, cwd: str) -> Sdk needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.json.Bad, Trouble } {
+    let pinned = sdk is .None
+    let query = sdk ?? VERSION
+    let download = std.json.Value.parse(tool(go, ["mod", "download", "-json", "$MODULE@$query"], go_settings(), cwd)?)?
+    let version = text_at(download, "Version")
+    let hash = if download.get_view("Origin") is .Some(found) { text_at(found.to_owned(), "Hash") } else { "" }
+    let sum = text_at(download, "Sum")
+    let dir = text_at(download, "Dir")
+    if pinned && (version != VERSION || sum != SUM || (!hash.is_empty() && hash != REVISION)) {
+        fail trouble("the downloaded SDK does not match $MODULE@$VERSION ($REVISION)")
+    }
+    if version.is_empty() || sum.is_empty() || dir.is_empty() {
+        fail trouble("Go did not return a version, checksum, and directory for $MODULE@$query")
+    }
+    Sdk { version: move version, hash: move hash, sum: move sum, dir: move dir }
+}
+
+// Go forbids overlays inside its module cache, so the download is copied first.
 priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
     for entry in std.fs_ops.walk_dir(from)? {
@@ -229,18 +249,18 @@ priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 priv fn prepare(temp: str, blood_bin: Option<str>) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed, Trouble } {
+    let go = go_tool()?
+    let sdk = resolve_sdk(go, .None, temp)?
+    prepare_sdk(temp, blood_bin, go, sdk.dir)?
+}
+
+priv fn prepare_sdk(temp: str, blood_bin: Option<str>, go: str, sdk_dir: str) -> Rig needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Trouble } {
     let repository = std.sys.Fs.resolve(".")?
     let reference = "$repository/$TOOLS/reference_test.go"
     if !std.sys.Fs.exists(reference)? { fail trouble("run this from the repository's root") }
-    let go = go_tool()?
     let settings = go_settings()
-    let download = std.json.Value.parse(tool(go, ["mod", "download", "-json", "$MODULE@$VERSION"], settings, "")?)?
-    let origin = if download.get_view("Origin") is .Some(found) { text_at(found.to_owned(), "Hash") } else { "" }
-    if text_at(download, "Sum") != SUM || (!origin.is_empty() && origin != REVISION) {
-        fail trouble("the downloaded SDK does not match $MODULE@$VERSION ($REVISION)")
-    }
     let module = "$temp/sdk"
-    copy_tree(text_at(download, "Dir"), module)?
+    copy_tree(sdk_dir, module)?
     let package = "$module/$PACKAGE"
     let replace = std.json.object()
     replace.push("$package/esc_reference_test.go", std.json.Value.Str(reference))
@@ -518,10 +538,8 @@ priv fn rotate_paths(settings: std.json.Value) -> str {
     if settings.get_view("rotatePaths") is .Some(paths) && !paths.is_null() { paths.to_owned().encode() } else { "[]" }
 }
 
-priv fn fixture_differences(rig: Rig, name: str, mode: Mode, exact: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Trouble } {
-    let directory = "${rig.package}/testdata/eval/$name"
+priv fn fixture_differences(rig: Rig, name: str, directory: str, options: std.json.Value, mode: Mode, exact: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, Trouble } {
     let source = std.sys.Fs.read_text("$directory/env.yaml")?
-    let options = overrides(directory)?
     let root = text_at(options, "rootEnvironment")
     if root.is_empty() { root = name.clone() }
     let whole = mode is .Golden
@@ -545,15 +563,24 @@ priv fn fixture_differences(rig: Rig, name: str, mode: Mode, exact: bool) -> Vec
 
 priv fn conformance(rig: Rig, requested: Vec<str>, mode: Mode, exact: bool, limit: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Trouble } {
     let available = fixture_names(rig)?
+    if available.is_empty() { fail trouble("the SDK has no evaluator fixtures with expected.json") }
     for name in requested { if !available.contains(name) { fail trouble("unknown fixture $name") } }
     let tally = Tally {}
-    for name in if requested.is_empty() { available } else { requested.clone() } {
-        let found = fixture_differences(rig, name, mode, exact) catch {
+    let all = requested.is_empty()
+    let rotated = false
+    for name in if all { available } else { requested.clone() } {
+        let found = try {
+            let directory = "${rig.package}/testdata/eval/$name"
+            let options = overrides(directory)?
+            if mode is .Rotate && flag(options, "rotate") { rotated = true }
+            fixture_differences(rig, name, directory, options, mode, exact)?
+        } catch {
             Trouble { message } => one(message),
             _ => ?,
         }
         verdict(mut tally, name, found, limit, false)?
     }
+    if all && mode is .Rotate && !rotated { fail trouble("the SDK has no rotation fixtures") }
     summary(tally)?
 }
 
@@ -635,6 +662,7 @@ priv fn emit(rig: Rig) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         let root = "${rig.package}/testdata/eval/${entry.name}"
         if std.sys.Fs.exists("$root/env.yaml")? { cases.push((entry.name.clone(), root.clone(), "$root/env.yaml", true)) }
     }
+    if cases.is_empty() { fail trouble("the SDK has no evaluator fixtures with env.yaml") }
     for entry in std.sys.Fs.list("$TOOLS/emit-cases")? {
         if entry.name.ends_with(".yaml") {
             let name = entry.name[0..entry.name.len() - 5].clone()
@@ -1007,13 +1035,19 @@ priv fn redraw() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Tr
 
 // ---- Entry
 
-priv fn everything(temp: str, exact: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+priv fn everything(temp: str, exact: bool, sdk: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let go = go_tool()?
+    let resolved = resolve_sdk(go, sdk, temp)?
+    say("== SDK $MODULE@${resolved.version}")?
+    if !resolved.hash.is_empty() { say("  hash: ${resolved.hash}")? }
+    say("  sum: ${resolved.sum}")?
+    say("  replay: blood run esc_harness.main -- test --sdk ${resolved.version}${if exact { " --exact" } else { "" }}")?
     let blood = std.sys.Env.var("BLOOD") ?? "blood"
     for verb in ["check", "test"] {
         say("== blood $verb")?
         say(tool(blood, [verb.clone()], [], "")?.trim())?
     }
-    let rig = prepare(temp, .None)?
+    let rig = prepare_sdk(temp, .None, go, resolved.dir)?
     let ok = true
     for (label, mode) in [("open", Mode.Open), ("check", Mode.Check), ("rotate", Mode.Rotate), ("golden", Mode.Golden)] {
         say("== $label")?
@@ -1032,7 +1066,7 @@ priv fn everything(temp: str, exact: bool) -> bool needs { std.sys.Fs, std.sys.E
 priv fn perform(task: Task, temp: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, Trouble } {
     match task {
         .Setup => { setup()?; true },
-        .Test { exact } => everything(temp, exact)?,
+        .Test { exact, sdk } => everything(temp, exact, sdk)?,
         .Conformance { fixtures, blood_bin, check, rotate, golden, exact, diffs } => {
             let mode = if golden { Mode.Golden } else if check { Mode.Check } else if rotate { Mode.Rotate } else { Mode.Open }
             conformance(prepare(temp, blood_bin)?, fixtures, mode, exact, diffs)?

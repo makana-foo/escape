@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    name: Pinned checks
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - name: Install native and WebAssembly link tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Set up comparison tools
+        run: blood run esc_harness.main -- setup
+      - name: Lint
+        run: blood lint
+      - name: Run checks against the pinned SDK
+        run: blood run esc_harness.main -- test
+
+  rolling:
+    name: SDK comparison (${{ matrix.sdk }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [latest, master]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - name: Install native and WebAssembly link tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - name: Set up comparison tools
+        run: blood run esc_harness.main -- setup
+      - name: Run checks against the selected SDK
+        env:
+          SDK: ${{ matrix.sdk }}
+        run: blood run esc_harness.main -- test --sdk "$SDK"

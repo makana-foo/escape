@@ -1,14 +1,6 @@
 namespace escape_cli
 
-// The most memory this process has had, for the benchmark. Linux only.
-priv fn report_peak() needs { std.sys.Stdio, std.sys.Fs } {
-    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
-    for line in status.lines() {
-        if line.starts_with("VmHWM:") { std.sys.Stdio.eprintln(line) }
-    }
-}
-
-pub fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, escape.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
+pub fn run() needs { std.sys.Stdio, std.sys.Env, escape.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
     let source = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
     let repetitions = if std.sys.Env.arg(0) is .Some(n) { std.num.max(std.num.parse_u64(n)?, 1u64) } else { 1u64 }
     let name = std.sys.Env.var("ESC_NAME") ?? ""
@@ -55,7 +47,6 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, escape.Providers } 
             let text = escape.environment_json(move run)
             if i + 1 == repetitions { result = move text }
         }
-        report_peak()
     } else if (std.sys.Env.var("ESC_GOLDEN") ?? "") == "1" {
         result = escape.golden_json(source, name, environments, context, show_secrets, rotate, rotate_paths)
     } else {

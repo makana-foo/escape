@@ -1,91 +1,86 @@
-# How escape is compared with Pulumi ESC
+# Benchmark escape and Pulumi ESC
 
-Results: [benchmarks/RESULTS.md](benchmarks/RESULTS.md), raw data in [benchmarks/results.json](benchmarks/results.json).
+See the [results and charts](benchmarks/RESULTS.md) or download the [raw data](benchmarks/results.json).
 
-## Reproduce
+## Run the benchmarks
+
+Install Blood and use the revision and Blood version listed in the results to reproduce the published measurements.
 
 ```sh
-blood run esc_harness.main -- setup          # Go and Node, checksum-pinned
-blood run esc_harness.main -- bench          # print timings
-blood run esc_harness.main -- bench --write  # also regenerate benchmarks/
-blood run esc_harness.main -- chart          # redraw benchmarks/ from results.json, without measuring
+blood run esc_harness.main -- setup          # install checksum-pinned Go and Node
+blood run esc_harness.main -- bench          # print measurements
+blood run esc_harness.main -- bench --write  # save measurements and redraw the charts
 ```
 
-A Blood toolchain is also needed; the published results record its version. To time a subset, name the
-workloads: `blood run esc_harness.main -- bench omnibus generated-1000`. To reproduce published figures, check out the
-revision listed with them.
+To measure only selected workloads, run `blood run esc_harness.main -- bench omnibus generated-200`.
+To regenerate the results page and charts from saved data without measuring, run `blood run esc_harness.main -- chart`.
 
-`blood bench` times the stages of an evaluation on their own, and `blood bench --hw` counts their instructions, which
-vary far less than time does. The benchmarks are in [programs/esc_bench.blood](programs/esc_bench.blood).
+To measure stages of escape's evaluation separately, run `blood bench`. Use `blood bench --hw` for instruction counts,
+which vary less than elapsed time. See [the stage benchmarks](programs/esc_bench.blood).
 
-## What is timed
+## What each comparison measures
 
-Each engine does the same work in a loop inside one process:
+Each operation parses the definition and every imported environment, evaluates it with full traces, and writes the entire
+`esc.Environment` and its diagnostics as JSON. Both engines use Pulumi ESC's test providers and crypter and serve
+imports from memory. escape's fixture code is in [testing/fixture.blood](testing/fixture.blood).
 
-1. parse the definition and every environment it imports,
-2. evaluate it, recording full traces,
-3. serialize the whole `esc.Environment` and its diagnostics to JSON.
+Native results compare native builds. WebAssembly (WASM) results compare modules running in the same version of Node.
+Ratios divide Pulumi ESC's measurement by escape's, so a value above 1 means escape took less time, used less memory,
+or had a smaller module. Chart axes are logarithmic: equal distances represent equal ratios.
 
-| | Source |
+| Measurement | What the results report |
 |---|---|
-| Pulumi ESC | `runBench` in [reference_test.go](tools/esc-reference/reference_test.go), compiled into the pinned SDK's own test package |
-| escape | the `ESC_BENCH` branch of [programs/main.blood](programs/main.blood), built with `--release` |
-| Pulumi ESC, WASM | [tools/esc-reference/wasm_main.go](tools/esc-reference/wasm_main.go), built with `GOOS=js GOARCH=wasm` and `-ldflags='-s -w'` |
-| escape, WASM | [wasm/esc_wasm.blood](wasm/esc_wasm.blood), built with `--release` for `wasm32-unknown-unknown` |
-| Driver | `bench` in [programs/esc_harness.blood](programs/esc_harness.blood) |
+| Time per operation | Median of 7 samples by default, with the minimum and maximum also reported. |
+| Native process memory | Largest peak resident memory (`VmHWM`) across samples. Includes the whole process, including the runtime and any heap the Go garbage collector lets accumulate. |
+| WASM instance memory | Linear memory after 11 evaluations in separate calls. It does not shrink, so this is the peak for those calls. It excludes the Node process, but includes Go's runtime and heap and the 1 MiB reserved for escape's stack. |
+| WASM module size | File size before and after `gzip -9`. Neither module contains debug information. |
+| escape's WASM stack use | The deepest write into the patterned stack space during a call that can suspend and therefore uses the smaller engine stack. |
 
-All use upstream's test providers and crypter (escape's copies are in [testing/fixture.blood](testing/fixture.blood))
-and serve imports from memory. The reference is `github.com/pulumi/pulumi/sdk/v3`, pinned by version, commit
-and module checksum at the top of the driver.
+A time sample is elapsed wall time divided by the number of operations. For native builds, each sample runs in a separate
+process. The repetition count is set separately for each engine so that a sample takes about a second and startup is a small
+part of it. Node times the WASM modules after giving V8 about one sample's worth of warm-up. The host checks that output
+checksums agree between calls and that doubling the repetition count roughly doubles elapsed time.
 
-Native builds are compared only with native builds, and WASM modules only with WASM modules. Both modules run in the
-same Node, hosted by [tools/esc-wasm/run.mjs](tools/esc-wasm/run.mjs). Pulumi ESC's is a program of its own, not the
-test binary, so that its size is that of the evaluator, the fixture providers and the Go runtime.
+For each workload, the driver compares the native outputs as parsed JSON and checks that each WASM module's output
+checksum matches its own native build. A mismatch aborts the run.
 
-## Measurement
+`blood run esc_harness.main -- wasm` checks WASM memory and stack on stress workloads with budgets of 16, 32 and 48 MiB.
+It fails on a trap, memory use above 128 MiB, or use of more than half the stack.
 
-- Before timing a workload, the outputs of escape and Pulumi ESC are compared as parsed JSON, and the checksum of what each
-  WASM module wrote with that of its native build. A difference aborts the run.
-- A sample is the wall time of one process divided by its repetitions. Repetitions are calibrated per engine
-  so that a sample takes about a second, which makes process startup a small part of it.
-- The table reports the median of 7 samples, with the minimum and maximum.
-- A WASM module is timed inside Node, once V8 has had about as long as a sample to optimize it. escape's may have no
-  imports, and Go's has those of the toolchain's `wasm_exec.js`. Every repetition has to write the same, and twice the repetitions have to take about twice as long.
+### Builds used
 
-## Memory and size
+The [benchmark driver](programs/esc_harness.blood) pins `github.com/pulumi/pulumi/sdk/v3` by version, commit, and module checksum.
 
-- Native: the peak resident memory (`VmHWM`) each process reports about itself after its repetitions, the largest of
-  the samples. It includes the runtime and the program, and for Go what its garbage collector lets accumulate.
-- WASM: the size of all of an instance's memory after 11 evaluations in separate calls. It never shrinks, so that is
-  its peak. It includes Go's runtime and heap, and for escape 1 MiB set aside for the stack.
-- Size: each module's file, and the same compressed with `gzip -9`. Neither has debug information.
-- Stack: the free part of the module's stack is filled with a pattern first, and the lowest byte that changed shows how
-  far it was used. That call is one that could be suspended, which gives it the smaller engine stack such calls get.
+| Build | Source and options |
+|---|---|
+| Pulumi ESC, native | [`runBench`](tools/esc-reference/reference_test.go), compiled into the pinned SDK's test package |
+| escape, native | [`ESC_BENCH` branch](programs/main.blood), built with `--release` |
+| Pulumi ESC, WASM | [Standalone benchmark program](tools/esc-reference/wasm_main.go), built with `GOOS=js GOARCH=wasm` and `-ldflags='-s -w'` |
+| escape, WASM | [WASM entry point](wasm/esc_wasm.blood), built with `--release` for `wasm32-unknown-unknown` |
 
-`blood run esc_harness.main -- wasm` measures the same for definitions made to take much memory or stack, with budgets
-of 16, 32 and 48 MiB, and fails if one traps or takes more than 128 MiB or half of the stack.
+The [Node host](tools/esc-wasm/run.mjs) runs both modules. Pulumi ESC requires Go's `wasm_exec.js`; escape's module
+has no imports. The Pulumi ESC module includes the evaluator, fixture providers, and the Go runtime, not the SDK's test binary.
 
 ## Workloads
 
-Those without a number are upstream evaluator fixtures, unchanged. The others are built by
-[programs/esc_shapes.blood](programs/esc_shapes.blood) at the size they name:
+Workloads without a number use Pulumi ESC's evaluator fixtures unchanged. The [workload generator](programs/esc_shapes.blood)
+builds the others at the size in their names.
 
-| Workload | Is |
+| Workload | What it contains |
 |---|---|
-| `generated-200` | 200 objects that reference their predecessor, with a `fn::join` and a `fn::secret` each |
-| `chain-1000` | 1,000 keys that each reference the next |
-| `nested-100` | a list nested 100 levels deep |
-| `imports-20` | 20 environments that each import the next and merge over it |
+| `generated-200` | 200 objects linked by references to their predecessors, each with a `fn::join` and a `fn::secret` |
+| `chain-1000` | A chain of references across 1,000 keys |
+| `nested-100` | A list nested 100 levels deep |
+| `imports-20` | A chain of 20 environments linked by imports, with each importer merging over its import |
 | `copies-100` | 100 references to a list of 101 strings |
 
 ## Caveats
 
-- Providers are trivial test doubles, so these figures measure the evaluator. With real providers, network
-  calls would dominate.
-- Pulumi ESC runs with Go's default garbage collector settings and may use other cores for collection. escape's
-  evaluation is single-threaded. Only wall time is measured, not CPU time.
-- One machine, under WSL2, with no CPU pinning or frequency control. Expect ratios to move on other hardware.
-- WASM is timed in Node, whose engine is V8. With escape's module, JavaScriptCore, in Bun 1.5.0, was 4% to 13% faster
-  on five of the workloads, with the same output and the same instance memory.
-- Go's module is built with the standard toolchain. TinyGo, which makes smaller ones, was not tried.
-- The two serializers order object members differently; the content is the same.
+- The test providers do little work. Real providers may spend most of their time on network calls.
+- Pulumi ESC uses Go's default garbage collector, which may use other cores. escape evaluates on one thread. The comparisons
+  measure elapsed time, not CPU time.
+- Measurements came from one machine under WSL2, without CPU pinning or frequency control. Ratios can vary on other hardware.
+- The WASM timing uses Node's V8 engine. In a separate comparison on five workloads, escape's module ran 4% to 13% faster
+  in Bun 1.5.0 (JavaScriptCore), with the same output and instance memory.
+- Pulumi ESC's module uses the standard Go toolchain. TinyGo can produce smaller modules but was not tested.
+- The two engines serialize object members in different orders. The JSON content is the same.
