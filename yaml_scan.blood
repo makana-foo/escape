@@ -52,7 +52,7 @@ struct Scanner {
     index: u64 = 0,
     line: u64 = 0,
     column: u64 = 0,
-    // Every token so far. The parser has consumed those before `head`.
+    // The tokens not dropped yet. The parser has consumed those before `head`.
     tokens: Vec<Token>,
     head: u64 = 0,
     // Whether the token at `head` can no longer be preceded by an inserted one.
@@ -68,9 +68,12 @@ struct Scanner {
 
 priv const MAX_NESTING: u64 = 10000
 
+// How many consumed tokens are kept before they are dropped.
+priv const CONSUMED_TOKENS: u64 = 256
+
 priv fn scanner(src: [u8]) -> Scanner {
     let bom = src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf
-    let tokens = Vec.with_capacity<Token>(src.len() / 6 + 8)
+    let tokens = Vec.with_capacity<Token>(std.num.min(src.len() / 6, CONSUMED_TOKENS) + 8)
     tokens.push(Token { kind: .StreamStart, start: Mark {}, end: Mark {} })
     Scanner {
         pos: if bom { 3 } else { 0 }, tokens: move tokens, simple_keys: [SimpleKey {}],
@@ -247,8 +250,21 @@ priv fn key_at_head(s: Scanner) -> Option<u64> {
     .None
 }
 
+// Drops the consumed tokens but one, so that a key whose token is gone still precedes `head`.
+priv fn drop_consumed(mut s: Scanner) {
+    let gone = s.head - 1
+    for i in s.head..s.tokens.len() { s.tokens[i - gone] = s.tokens[i] }
+    s.tokens.truncate(std.num.max(s.tokens.len(), s.head) - gone)
+    for i in 0..s.simple_keys.len() {
+        let token = s.simple_keys[i].token
+        s.simple_keys[i].token = if token < s.head { 0 } else { token - gone }
+    }
+    s.head = 1
+}
+
 // Scans until the token at `head` is there and nothing can be inserted before it.
 priv fn fetch_more(mut s: Scanner, src: [u8]) fails { YamlFault } {
+    if s.head > CONSUMED_TOKENS && s.head <= s.tokens.len() { drop_consumed(mut s) }
     while true {
         if s.head + 2 < s.tokens.len() {
             let level = key_at_head(s) ?? break

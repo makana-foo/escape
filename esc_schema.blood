@@ -266,6 +266,7 @@ priv fn union_branches(schema: std.json.Value) -> Vec<std.json.Value> {
 
 /// The schema of element `index`, as `Schema.Item`.
 pub fn s_item(schema: std.json.Value, index: u64) -> std.json.Value {
+    if schema is .Bool(_) { return s_never() }
     let out = Vec.new<std.json.Value>()
     for branch in union_branches(schema) { out.push(s_item(branch, index)) }
     if schema_kind(schema) == "array" {
@@ -281,6 +282,7 @@ pub fn s_item(schema: std.json.Value, index: u64) -> std.json.Value {
 
 /// The schema of property `name`, as `Schema.Property`.
 pub fn s_property(schema: std.json.Value, name: str) -> std.json.Value {
+    if schema is .Bool(_) { return s_never() }
     let out = Vec.new<std.json.Value>()
     for branch in union_branches(schema) { out.push(s_property(branch, name)) }
     if schema_kind(schema) == "object" {
