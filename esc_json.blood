@@ -1,0 +1,117 @@
+namespace escape
+
+// Writes JSON text. An exported environment is mostly source ranges and fixed names, which this can
+// append as they stand; `std.json.Writer` escapes every name and checks its nesting.
+
+pub struct JsonText {
+    text: std.bytes.Bytes,
+    // Whether what comes next follows something in the same array or object.
+    comma: bool = false,
+}
+
+pub fn JsonText.new() -> JsonText { JsonText { text: std.bytes.Bytes.new() } }
+
+pub fn JsonText.with_capacity(size: u64) -> JsonText { JsonText { text: std.bytes.Bytes.with_capacity(size) } }
+
+pub fn JsonText.len(out: JsonText) -> u64 { out.text.len() }
+
+pub fn JsonText.finish(move out: JsonText) -> str {
+    let JsonText { text, .. } = move out
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+// Separates a value from the one before.
+@inline
+priv fn JsonText.separate(mut out: JsonText) {
+    if out.comma { out.text.push_byte(',') }
+    out.comma = true
+}
+
+@inline
+pub fn JsonText.begin_object(mut out: JsonText) {
+    out.separate()
+    out.text.push_byte('{')
+    out.comma = false
+}
+
+@inline
+pub fn JsonText.end_object(mut out: JsonText) {
+    out.text.push_byte('}')
+    out.comma = true
+}
+
+@inline
+pub fn JsonText.begin_array(mut out: JsonText) {
+    out.separate()
+    out.text.push_byte('[')
+    out.comma = false
+}
+
+@inline
+pub fn JsonText.end_array(mut out: JsonText) {
+    out.text.push_byte(']')
+    out.comma = true
+}
+
+/// The name of the member written next.
+pub fn JsonText.key(mut out: JsonText, name: str) {
+    out.separate()
+    std.json.push_str(mut out.text, name)
+    out.text.push_byte(':')
+    out.comma = false
+}
+
+/// `key` for a name that needs no escaping.
+@inline
+pub fn JsonText.member(mut out: JsonText, name: str) {
+    out.separate()
+    out.text.push_byte('"')
+    out.text.push_str(name)
+    out.text.push_str("\":")
+    out.comma = false
+}
+
+pub fn JsonText.str(mut out: JsonText, value: str) {
+    out.separate()
+    std.json.push_str(mut out.text, value)
+}
+
+/// Text that is JSON already.
+@inline
+pub fn JsonText.raw(mut out: JsonText, json: str) {
+    out.separate()
+    out.text.push_str(json)
+}
+
+pub fn JsonText.value(mut out: JsonText, json: std.json.Value) { out.raw(json.encode()) }
+
+pub fn JsonText.null(mut out: JsonText) { out.raw("null") }
+
+pub fn JsonText.bool(mut out: JsonText, value: bool) { out.raw(if value { "true" } else { "false" }) }
+
+pub fn JsonText.field_str(mut out: JsonText, name: str, value: str) {
+    out.member(name)
+    out.str(value)
+}
+
+pub fn JsonText.field_bool(mut out: JsonText, name: str, value: bool) {
+    out.member(name)
+    out.bool(value)
+}
+
+pub fn JsonText.field_null(mut out: JsonText, name: str) {
+    out.member(name)
+    out.null()
+}
+
+pub fn JsonText.field_u64(mut out: JsonText, name: str, value: u64) {
+    out.member(name)
+    out.separate()
+    out.text.push_u64(value)
+}
+
+pub fn JsonText.field_i64(mut out: JsonText, name: str, value: i64) {
+    out.member(name)
+    out.separate()
+    out.text.push_i64(value)
+}

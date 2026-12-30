@@ -596,7 +596,7 @@ pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
     }
 }
 
-priv fn write_node(mut out: std.json.Writer, tree: YamlTree, id: u64) {
+priv fn write_node(mut out: JsonText, tree: YamlTree, id: u64) {
     match tree.nodes[id].kind {
         .Null | .Alias => out.null(),
         .Bool => out.bool(is_true(tree.value(id))),
@@ -622,9 +622,9 @@ priv fn is_true(value: str) -> bool { value.starts_with("t") || value.starts_wit
 
 /// The document as JSON.
 pub fn YamlTree.json(tree: YamlTree) -> str {
-    let out = std.json.Writer.new()
+    let out = JsonText.new()
     write_node(mut out, tree, tree.root)
-    std.json.Writer.finish(move out)
+    JsonText.finish(move out)
 }
 
 test "nested YAML retains exact integers and quoted strings" {

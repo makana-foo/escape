@@ -4,43 +4,46 @@ namespace escape
 // export it, diagnostics and patches as the upstream tests marshal them, and a
 // compact projection of values for callers that need only those.
 
-priv fn write_pos(mut out: std.json.Writer, pos: Pos) {
-    out.begin_object()
-    out.field_u64("line", pos.line)
-    out.field_u64("column", pos.column)
-    out.field_u64("byte", pos.byte)
-    out.end_object()
+// The members after `environment` of the object being written. They are most of what is written, and
+// always the same but for their numbers, so they are appended without a check for each.
+priv fn write_extent(mut out: JsonText, begin: Pos, end: Pos) {
+    out.text.push_str(",\"begin\":{\"line\":")
+    out.text.push_u64(begin.line)
+    out.text.push_str(",\"column\":")
+    out.text.push_u64(begin.column)
+    out.text.push_str(",\"byte\":")
+    out.text.push_u64(begin.byte)
+    out.text.push_str("},\"end\":{\"line\":")
+    out.text.push_u64(end.line)
+    out.text.push_str(",\"column\":")
+    out.text.push_u64(end.column)
+    out.text.push_str(",\"byte\":")
+    out.text.push_u64(end.byte)
+    out.text.push_byte('}')
 }
 
 // A range with no source names the environment it is exported from.
-priv fn write_range(mut out: std.json.Writer, g: Graph, span: Option<Span>, environment: str) {
-    let begin = Pos {}
-    let end = Pos {}
+priv fn write_range(mut out: JsonText, g: Graph, span: Option<Span>, environment: str) {
     out.begin_object()
-    out.key("environment")
     if span is .Some(at) {
-        out.str(g.ast.files[at.file])
-        begin = at.begin
-        end = at.end
+        out.field_str("environment", g.ast.files[at.file])
+        write_extent(mut out, at.begin, at.end)
     } else {
-        out.str(environment)
+        out.field_str("environment", environment)
+        write_extent(mut out, Pos {}, Pos {})
     }
-    out.key("begin")
-    write_pos(mut out, begin)
-    out.key("end")
-    write_pos(mut out, end)
     out.end_object()
 }
 
-priv fn write_number(mut out: std.json.Writer, text: str) {
-    try { out.raw(text)? } catch { std.json.Bad { .. } => out.str(text) }
+priv fn write_number(mut out: JsonText, text: str) {
+    if !text.is_empty() && json_number_end(text, 0) == text.len() { out.raw(text) } else { out.str(text) }
 }
 
-priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, depth: u64, traced: bool) {
+priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: str, depth: u64, traced: bool) {
     export_marks(mut g, value, environment)
     let at = (g.values[value].exported_as ?? environment.clone()).clone()
     out.begin_object()
-    out.key("value")
+    out.member("value")
     let kind = 0u64
     if g.values[value].data is .List(_) { kind = 1 }
     if g.values[value].data is .Object { .. } { kind = 2 }
@@ -75,13 +78,13 @@ priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environm
     }
     if g.values[value].secret { out.field_bool("secret", true) }
     if g.values[value].unknown { out.field_bool("unknown", true) }
-    out.key("trace")
+    out.member("trace")
     if traced {
         out.begin_object()
-        out.key("def")
+        out.member("def")
         write_range(mut out, g, expr_span(g, g.values[value].def), at)
         if g.values[value].base is .Some(below) && depth < 128 {
-            out.key("base")
+            out.member("base")
             write_value(mut out, mut g, below, "<import>", depth + 1, true)
         }
         out.end_object()
@@ -92,25 +95,22 @@ priv fn write_value(mut out: std.json.Writer, mut g: Graph, value: u64, environm
 }
 
 // The zero `Trace`.
-priv fn write_no_trace(mut out: std.json.Writer) {
+priv fn write_no_trace(mut out: JsonText) {
     out.begin_object()
-    out.key("def")
+    out.member("def")
     out.begin_object()
     out.field_str("environment", "")
-    out.key("begin")
-    write_pos(mut out, Pos {})
-    out.key("end")
-    write_pos(mut out, Pos {})
+    write_extent(mut out, Pos {}, Pos {})
     out.end_object()
     out.end_object()
 }
 
-priv fn write_schema(mut out: std.json.Writer, key: str, schema: std.json.Value) {
+priv fn write_schema(mut out: JsonText, key: str, schema: std.json.Value) {
     out.key(key)
     out.value(schema)
 }
 
-priv fn write_access_parts(mut out: std.json.Writer, g: Graph, x: u64, node: u64, part: u64, environment: str) {
+priv fn write_access_parts(mut out: JsonText, g: Graph, x: u64, node: u64, part: u64, environment: str) {
     let count = g.ast.part(node, part).access.len()
     out.begin_array()
     for i in 0..count {
@@ -119,7 +119,7 @@ priv fn write_access_parts(mut out: std.json.Writer, g: Graph, x: u64, node: u64
             .Key(key) => out.field_str("key", key),
             .Index(index) => out.field_i64("index", index),
         }
-        out.key("range")
+        out.member("range")
         write_range(mut out, g, g.ast.part(node, part).spans[i], environment)
         // An accessor that never resolved keeps a zero range.
         let found: Option<Span> = .None
@@ -131,22 +131,22 @@ priv fn write_access_parts(mut out: std.json.Writer, g: Graph, x: u64, node: u64
                 owner = environment.clone()
             }
         }
-        out.key("value")
+        out.member("value")
         write_range(mut out, g, found, owner)
         out.end_object()
     }
     out.end_array()
 }
 
-priv fn write_operand(mut out: std.json.Writer, g: Graph, key: str, x: u64, at: u64, environment: str, depth: u64) {
+priv fn write_operand(mut out: JsonText, g: Graph, key: str, x: u64, at: u64, environment: str, depth: u64) {
     out.key(key)
     write_expr(mut out, g, g.exprs[x].items[at], environment, depth + 1)
 }
 
 // An argument upstream synthesizes, with no schema of its own.
-priv fn open_argument(mut out: std.json.Writer, g: Graph, span: Option<Span>, environment: str) {
+priv fn open_argument(mut out: JsonText, g: Graph, span: Option<Span>, environment: str) {
     out.begin_object()
-    out.key("range")
+    out.member("range")
     write_range(mut out, g, span, environment)
 }
 
@@ -154,15 +154,15 @@ priv fn arg_record(names: Vec<str>, schemas: Vec<std.json.Value>) -> std.json.Va
     s_record(names, schemas, .None)
 }
 
-priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
+priv fn write_builtin(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
     let kind = g.ast.nodes[node].kind
     let name = g.ast.name(node) ?? return
     let args = g.ast.nodes[node].argument.to_u64()
     let call = g.ast.text_of(name).to_owned()
-    out.key("builtin")
+    out.member("builtin")
     out.begin_object()
     out.field_str("name", call)
-    out.key("nameRange")
+    out.member("nameRange")
     write_range(mut out, g, g.ast.nodes[name].span, environment)
     match kind {
         .FromBase64 | .ToBase64 => {
@@ -181,9 +181,9 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
             schemas.push(json_schema_schema())
             schemas.push(s_always())
             write_schema(mut out, "argSchema", arg_record(names, schemas))
-            out.key("arg")
+            out.member("arg")
             open_argument(mut out, g, g.ast.nodes[args].span, environment)
-            out.key("object")
+            out.member("object")
             out.begin_object()
             write_operand(mut out, g, "schema", x, 0, environment, depth)
             write_operand(mut out, g, "value", x, 1, environment, depth)
@@ -195,9 +195,9 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
             prefix.push(s_type("string"))
             prefix.push(if kind == .Join { s_array(s_type("string")) } else { s_type("string") })
             write_schema(mut out, "argSchema", s_tuple(move prefix))
-            out.key("arg")
+            out.member("arg")
             open_argument(mut out, g, g.ast.nodes[args].span, environment)
-            out.key("list")
+            out.member("list")
             out.begin_array()
             write_expr(mut out, g, g.exprs[x].items[0], environment, depth + 1)
             write_expr(mut out, g, g.exprs[x].items[1], environment, depth + 1)
@@ -221,9 +221,9 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
             }
             if long || rotating {
                 write_schema(mut out, "argSchema", arg_record(names, schemas))
-                out.key("arg")
+                out.member("arg")
                 open_argument(mut out, g, .None, "")
-                out.key("object")
+                out.member("object")
                 out.begin_object()
                 write_operand(mut out, g, "inputs", x, 1, environment, depth)
                 if long { write_operand(mut out, g, "provider", x, 0, environment, depth) }
@@ -240,9 +240,9 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
             if g.ast.operand(node, 0).is_some() {
                 write_operand(mut out, g, "arg", x, 0, environment, depth)
             } else {
-                out.key("arg")
+                out.member("arg")
                 open_argument(mut out, g, g.ast.nodes[args].span, environment)
-                out.key("object")
+                out.member("object")
                 out.begin_object()
                 write_operand(mut out, g, "ciphertext", x, 0, environment, depth)
                 out.end_object()
@@ -257,19 +257,19 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
     out.end_object()
 }
 
-priv fn write_expr_head(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
-    out.key("range")
+priv fn write_expr_head(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
+    out.member("range")
     write_range(mut out, g, expr_span(g, x), environment)
-    out.key("schema")
+    out.member("schema")
     write_schema_node(mut out, g.schemas, g.exprs[x].schema)
     if g.exprs[x].base is .Some(below) && depth < 128 {
-        out.key("base")
+        out.member("base")
         write_expr(mut out, g, g.values[below].def, environment, depth + 1)
     }
 }
 
 // Accesses of unknown values chain through their receivers' definitions.
-priv fn write_late_access(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_late_access(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
     let keys = Vec.new<str>()
     let inner = x
     loop {
@@ -279,18 +279,18 @@ priv fn write_late_access(mut out: std.json.Writer, g: Graph, x: u64, environmen
         inner = receiver
     }
     write_expr_head(mut out, g, inner, environment, depth)
-    out.key("access")
+    out.member("access")
     out.begin_object()
-    out.key("receiver")
+    out.member("receiver")
     write_range(mut out, g, expr_span(g, g.values[g.exprs[inner].receiver].def), environment)
-    out.key("accessors")
+    out.member("accessors")
     out.begin_array()
     let i = keys.len()
     while i > 0 {
         i = i - 1
         out.begin_object()
         out.field_str("key", keys[i])
-        out.key("range")
+        out.member("range")
         write_range(mut out, g, .None, environment)
         out.end_object()
     }
@@ -298,10 +298,10 @@ priv fn write_late_access(mut out: std.json.Writer, g: Graph, x: u64, environmen
     out.end_object()
 }
 
-priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
     out.begin_object()
     if depth >= 128 {
-        out.key("range")
+        out.member("range")
         write_range(mut out, g, .None, environment)
         out.end_object()
         return
@@ -320,7 +320,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
         match g.ast.nodes[node].kind {
             .Bool => { out.field_bool("literal", g.ast.text_of(node) == "true") },
             .Number => {
-                out.key("literal")
+                out.member("literal")
                 write_number(mut out, g.ast.text_of(node))
             },
             .Str => { out.field_str("literal", g.ast.text_of(node)) },
@@ -331,7 +331,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
     }
     match g.ast.nodes[node].kind {
         .Interpolate => {
-            out.key("interpolate")
+            out.member("interpolate")
             out.begin_array()
             for part in 0..g.ast.count(node) {
                 out.begin_object()
@@ -339,7 +339,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
                     out.field_str("text", g.ast.part(node, part).text)
                 }
                 if !g.ast.part(node, part).access.is_empty() {
-                    out.key("value")
+                    out.member("value")
                     write_access_parts(mut out, g, x, node, part, environment)
                 }
                 out.end_object()
@@ -347,12 +347,12 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
             out.end_array()
         },
         .Symbol => {
-            out.key("symbol")
+            out.member("symbol")
             write_access_parts(mut out, g, x, node, 0, environment)
         },
         .Array => {
             if !g.exprs[x].items.is_empty() {
-                out.key("list")
+                out.member("list")
                 out.begin_array()
                 for i in 0..g.exprs[x].items.len() {
                     write_expr(mut out, g, g.exprs[x].items[i], environment, depth + 1)
@@ -371,7 +371,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
             }
             if !names.is_empty() {
                 names.sort()
-                out.key("keyRanges")
+                out.member("keyRanges")
                 out.begin_object()
                 for name in names {
                     out.key(name)
@@ -380,7 +380,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
                 out.end_object()
             }
             if !g.exprs[x].keys.is_empty() {
-                out.key("object")
+                out.member("object")
                 write_members(mut out, g, x, environment, depth)
             }
         },
@@ -389,7 +389,7 @@ priv fn write_expr(mut out: std.json.Writer, g: Graph, x: u64, environment: str,
     out.end_object()
 }
 
-priv fn write_members(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_members(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
     out.begin_object()
     for i in 0..g.exprs[x].keys.len() {
         out.key(g.exprs[x].keys[i])
@@ -398,7 +398,7 @@ priv fn write_members(mut out: std.json.Writer, g: Graph, x: u64, environment: s
     out.end_object()
 }
 
-priv fn write_properties(mut out: std.json.Writer, mut g: Graph, value: u64, environment: str, traced: bool) {
+priv fn write_properties(mut out: JsonText, mut g: Graph, value: u64, environment: str, traced: bool) {
     out.begin_object()
     for key in merged_keys(g, value) {
         if member(g, value, key) is .Some(child) {
@@ -417,37 +417,37 @@ priv fn root_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
     std.json.ObjectBuilder.finish(move out)
 }
 
-priv fn write_environment(mut out: std.json.Writer, mut run: Outcome, value: u64) {
+priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
     let name = run.name.clone()
     // Upstream exports the context first, then the properties.
     export_marks(mut run.graph, run.context, name)
     export_marks(mut run.graph, value, name)
     out.begin_object()
     if !run.graph.exprs[run.root].keys.is_empty() {
-        out.key("exprs")
+        out.member("exprs")
         write_members(mut out, run.graph, run.root, name, 0)
     }
     if !merged_keys(run.graph, value).is_empty() {
-        out.key("properties")
+        out.member("properties")
         write_properties(mut out, mut run.graph, value, name, run.traces)
     }
     let schema = run.graph.values[value].schema
     if run.graph.values[value].base is .Some(below) {
         schema = merged_schema_node(mut run.graph.schemas, run.graph.values[below].schema, schema)
     }
-    out.key("schema")
+    out.member("schema")
     write_schema_node(mut out, run.graph.schemas, schema)
-    out.key("executionContext")
+    out.member("executionContext")
     out.begin_object()
-    out.key("properties")
+    out.member("properties")
     write_properties(mut out, mut run.graph, run.context, name, run.traces)
-    out.key("schema")
+    out.member("schema")
     write_schema_node(mut out, run.graph.schemas, run.graph.values[run.context].schema)
     out.end_object()
     out.end_object()
 }
 
-priv fn write_diag_pos(mut out: std.json.Writer, pos: Pos) {
+priv fn write_diag_pos(mut out: JsonText, pos: Pos) {
     out.begin_object()
     out.field_u64("Line", pos.line)
     out.field_u64("Column", pos.column)
@@ -455,7 +455,7 @@ priv fn write_diag_pos(mut out: std.json.Writer, pos: Pos) {
     out.end_object()
 }
 
-priv fn write_diags(mut out: std.json.Writer, key: str, ast: Ast, diags: Vec<Diag>) {
+priv fn write_diags(mut out: JsonText, key: str, ast: Ast, diags: Vec<Diag>) {
     if diags.is_empty() { return }
     out.key(key)
     out.begin_array()
@@ -464,13 +464,13 @@ priv fn write_diags(mut out: std.json.Writer, key: str, ast: Ast, diags: Vec<Dia
         out.field_u64("Severity", d.severity)
         out.field_str("Summary", d.summary)
         out.field_str("Detail", "")
-        out.key("Subject")
+        out.member("Subject")
         if d.span is .Some(span) {
             out.begin_object()
             out.field_str("Filename", ast.files[span.file])
-            out.key("Start")
+            out.member("Start")
             write_diag_pos(mut out, span.begin)
-            out.key("End")
+            out.member("End")
             write_diag_pos(mut out, span.end)
             out.end_object()
         } else {
@@ -504,10 +504,10 @@ priv fn collect_traces(exported: std.json.Value, path: str, mut out: Vec<(str, s
 // `provider_value` with the trace of every node, for rotators, whose new state
 // keeps the traces of whatever it copies.
 pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
-    let writer = std.json.Writer.new()
+    let writer = JsonText.new()
     write_value(mut writer, mut g, value, environment, 0, true)
     let out = provider_value(g, value)
-    let text = std.json.Writer.finish(move writer)
+    let text = JsonText.finish(move writer)
     if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 1024)? }) is .Ok(exported) {
         collect_traces(exported, "", mut out.traces)
     }
@@ -515,10 +515,10 @@ pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue
 }
 
 // A provider's value as an `esc.Value`.
-priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: ProviderValue, path: str, secret: bool) {
+priv fn write_state(mut out: JsonText, json: std.json.Value, state: ProviderValue, path: str, secret: bool) {
     let marked = secret || (!path.is_empty() && state.secret_paths.contains(path))
     out.begin_object()
-    out.key("value")
+    out.member("value")
     match json {
         .List(items) => {
             out.begin_array()
@@ -537,7 +537,7 @@ priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: Provi
     }
     if marked { out.field_bool("secret", true) }
     if state.unknown_paths.contains(path) { out.field_bool("unknown", true) }
-    out.key("trace")
+    out.member("trace")
     let traced = false
     for (at, trace) in state.traces {
         if at == path {
@@ -552,9 +552,9 @@ priv fn write_state(mut out: std.json.Writer, json: std.json.Value, state: Provi
 
 /// The value as an `esc.Value`, which marks each node instead of listing paths.
 pub fn ProviderValue.to_esc_json(v: ProviderValue) -> str {
-    let out = std.json.Writer.new()
+    let out = JsonText.new()
     write_state(mut out, v.value, v, "", v.secret)
-    std.json.Writer.finish(move out)
+    JsonText.finish(move out)
 }
 
 priv fn read_marked(exported: std.json.Value, path: str, mut out: ProviderValue) -> std.json.Value {
@@ -593,28 +593,28 @@ pub fn ProviderValue.from_esc_json(exported: std.json.Value) -> ProviderValue {
 /// when nothing was evaluated.
 pub fn evaluated_environment_json(move run: Outcome) -> Option<str> {
     let value = run.value ?? { return .None }
-    let out = std.json.Writer.new()
+    let out = JsonText.new()
     write_environment(mut out, mut run, value)
-    .Some(std.json.Writer.finish(move out))
+    .Some(JsonText.finish(move out))
 }
 
 /// The whole `esc.Environment` of an evaluation and its diagnostics.
 pub fn environment_json(move run: Outcome) -> str {
-    let out = std.json.Writer.new()
+    let out = JsonText.new()
     out.begin_object()
     write_diags(mut out, "evalDiags", run.graph.ast, run.diags)
     if run.value is .Some(value) {
-        out.key("eval")
+        out.member("eval")
         write_environment(mut out, mut run, value)
     }
     out.end_object()
-    std.json.Writer.finish(move out)
+    JsonText.finish(move out)
 }
 
 /// Checks, evaluates and, if asked, rotates an environment, writing what the
 /// upstream tests keep in `expected.json`.
 pub fn golden_json(source: str, name: str, environments: std.json.Value, context: std.json.Value, show_secrets: bool, rotate: bool, rotate_paths: Vec<str>) -> str needs { Providers } {
-    let out = std.json.Writer.new()
+    let out = JsonText.new()
     out.begin_object()
     let checked = evaluate_environment(source, name, environments, context, EvalMode { checking: true, show_secrets })
     write_diags(mut out, "loadDiags", checked.graph.ast, checked.load_diags)
@@ -625,12 +625,12 @@ pub fn golden_json(source: str, name: str, environments: std.json.Value, context
         let mode = EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
         let rotated = evaluate_environment(source, name, environments, context, mode)
         if !rotated.patches.is_empty() {
-            out.key("rotatePatches")
+            out.member("rotatePatches")
             out.begin_array()
             for patch in rotated.patches {
                 out.begin_object()
                 out.field_str("DocPath", patch.path)
-                out.key("Replacement")
+                out.member("Replacement")
                 write_state(mut out, patch.state.value, patch.state, "", patch.state.secret)
                 out.end_object()
             }
@@ -639,10 +639,10 @@ pub fn golden_json(source: str, name: str, environments: std.json.Value, context
         write_outcome(mut out, move rotated, "rotateDiags", "rotate", "rotateJson", "")
     }
     out.end_object()
-    std.json.Writer.finish(move out)
+    JsonText.finish(move out)
 }
 
-priv fn write_outcome(mut out: std.json.Writer, move run: Outcome, diags: str, key: str, redacted: str, revealed: str) {
+priv fn write_outcome(mut out: JsonText, move run: Outcome, diags: str, key: str, redacted: str, revealed: str) {
     write_diags(mut out, diags, run.graph.ast, run.diags)
     if run.value is .Some(value) {
         out.key(redacted)

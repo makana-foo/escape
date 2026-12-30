@@ -385,7 +385,7 @@ pub fn schema_json(nodes: Vec<SchemaNode>, id: u64) -> std.json.Value {
 }
 
 /// Writes what `schema_json` would build, without building it.
-pub fn write_schema_node(mut out: std.json.Writer, nodes: Vec<SchemaNode>, id: u64) {
+pub fn write_schema_node(mut out: JsonText, nodes: Vec<SchemaNode>, id: u64) {
     match nodes[id] {
         .Json(json) => out.value(json),
         .Type(kind) => {
@@ -396,14 +396,14 @@ pub fn write_schema_node(mut out: std.json.Writer, nodes: Vec<SchemaNode>, id: u
         .Const { kind, value } => {
             out.begin_object()
             out.field_str("type", kind)
-            out.key("const")
+            out.member("const")
             out.value(value)
             out.end_object()
         },
         .Array(items) => {
             out.begin_object()
             out.field_str("type", "array")
-            out.key("items")
+            out.member("items")
             write_schema_node(mut out, nodes, items)
             out.end_object()
         },
@@ -411,12 +411,12 @@ pub fn write_schema_node(mut out: std.json.Writer, nodes: Vec<SchemaNode>, id: u
             out.begin_object()
             out.field_str("type", "array")
             if !ids.is_empty() {
-                out.key("prefixItems")
+                out.member("prefixItems")
                 out.begin_array()
                 for i in 0..ids.len() { write_schema_node(mut out, nodes, ids[i]) }
                 out.end_array()
             }
-            out.key("items")
+            out.member("items")
             out.bool(false)
             out.end_object()
         },
@@ -424,20 +424,20 @@ pub fn write_schema_node(mut out: std.json.Writer, nodes: Vec<SchemaNode>, id: u
             out.begin_object()
             out.field_str("type", "object")
             if !names.is_empty() {
-                out.key("properties")
+                out.member("properties")
                 out.begin_object()
                 for i in 0..names.len() {
                     out.key(names[i])
                     write_schema_node(mut out, nodes, ids[i])
                 }
                 out.end_object()
-                out.key("required")
+                out.member("required")
                 out.begin_array()
                 for i in 0..names.len() { out.str(names[i]) }
                 out.end_array()
             }
             if additional is .Some(extra) {
-                out.key("additionalProperties")
+                out.member("additionalProperties")
                 write_schema_node(mut out, nodes, extra)
             }
             out.end_object()
