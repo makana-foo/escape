@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 priv fn schema_issue(mut errors: Vec<str>, path: str, message: str) {
     errors.push(if path.is_empty() { message.clone() } else { "$path: $message" })

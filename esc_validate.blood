@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Typechecking of builtin operands, after eval/eval_validate.go. Errors are
 // attached to the expression that defines the failing value.

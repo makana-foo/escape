@@ -1,0 +1,6 @@
+namespace esc_fixture
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
+    provide { std.sys.Host, escape_testing.FixtureProviders } { escape_cli.run()? }
+}
+

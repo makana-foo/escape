@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Properties of drawn definitions. Those that take a tape also run under `blood test --fuzz`.
 
@@ -20,8 +20,8 @@ priv fn any_document(mut t: std.Tape) -> str {
     match t.pick(4) {
         1 => soup(mut t, 24),
         2 => t.utf8(40),
-        3 => "${esc_grammar.definition(mut t)}${soup(mut t, 4)}",
-        _ => esc_grammar.definition(mut t),
+        3 => "${escape_testing.definition(mut t)}${soup(mut t, 4)}",
+        _ => escape_testing.definition(mut t),
     }
 }
 
@@ -41,7 +41,7 @@ priv fn well_placed(tree: YamlTree, id: u64) -> bool {
 
 priv fn evaluated(source: str, checking: bool) -> str {
     let none = no_environments()
-    provide { esc_fixture.FixtureProviders } {
+    provide { escape_testing.FixtureProviders } {
         environment_json(evaluate_environment(source, "drawn", none, none, EvalMode { checking }))
     }
 }
@@ -107,8 +107,8 @@ priv fn may_be_refused(source: str) -> bool {
 }
 
 test "encrypting and then decrypting secrets changes nothing else" (seed: u64, mut t: std.Tape) {
-    let source = esc_grammar.definition(mut t)
-    provide { esc_fixture.FixtureProviders } {
+    let source = escape_testing.definition(mut t)
+    provide { escape_testing.FixtureProviders } {
         let .Ok(sealed) = (try encrypt_secrets(source, "drawn")) else {
             assert may_be_refused(source)
             return
@@ -121,7 +121,7 @@ test "encrypting and then decrypting secrets changes nothing else" (seed: u64, m
 }
 
 test "a patch sets its path and leaves the rest alone" (seed: u64, mut t: std.Tape) {
-    let source = esc_grammar.definition(mut t)
+    let source = escape_testing.definition(mut t)
     if t.pick(4) == 1 { source.push("\n\n") }
     let state = drawn_value(mut t, 0)
     let before = document_value(source) catch { YamlFault { .. } | std.json.Bad { .. } => { t.reject(); return } }
@@ -175,7 +175,7 @@ test "the generator reaches every construct of the grammar" {
     for seed in 0..4000u64 {
         if wanted.len() == 0 { break }
         let t = std.tape.fresh(seed)
-        let drawn = esc_grammar.definition(mut t)
+        let drawn = escape_testing.definition(mut t)
         let met = Vec.new<str>()
         for piece in wanted.items_view() { if drawn.contains(piece) { met.push(piece.clone()) } }
         for piece in met { let _ = wanted.remove(piece) }
@@ -351,7 +351,7 @@ test "every short document keeps the scanner consistent" {
 
 test "rewriting secrets drops the documents that are not read" {
     let later = "values: {a: 1}\n---\nvalues:\n  b: {fn::secret: hunter2}\n"
-    provide { esc_fixture.FixtureProviders } {
+    provide { escape_testing.FixtureProviders } {
         let .Ok(sealed) = (try encrypt_secrets(later, "test")) else { assert false; return }
         assert sealed == "values: {a: 1}\n"
         let .Ok(opened) = (try decrypt_secrets(later, "test")) else { assert false; return }

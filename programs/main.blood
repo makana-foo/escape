@@ -1,14 +1,14 @@
-namespace escape
+namespace escape_cli
 
-pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, esc.RewriteError } {
+pub fn run() needs { std.sys.Stdio, std.sys.Env, escape.Providers } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
     let source = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.to_str()?
     let repetitions = if std.sys.Env.arg(0) is .Some(n) { std.num.max(std.num.parse_u64(n)?, 1u64) } else { 1u64 }
     let name = std.sys.Env.var("ESC_NAME") ?? ""
     if std.sys.Env.var("ESC_REWRITE") is .Some(direction) {
         let rewritten = if direction == "encrypt" {
-            esc.encrypt_secrets(source, name)?
+            escape.encrypt_secrets(source, name)?
         } else {
-            esc.decrypt_secrets(source, name)?
+            escape.decrypt_secrets(source, name)?
         }
         std.sys.Stdio.write_out(rewritten)?
         return
@@ -19,41 +19,41 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     let show_secrets = (std.sys.Env.var("ESC_SHOW_SECRETS") ?? "") == "1"
     let rotate = (std.sys.Env.var("ESC_ROTATE") ?? "") == "1"
     if (std.sys.Env.var("ESC_APPLY") ?? "") == "1" {
-        let patches = Vec.new<esc.Patch>()
+        let patches = Vec.new<escape.Patch>()
         if std.sys.Env.var("ESC_PATCHES") is .Some(text) {
             let listed = std.json.Value.parse(text)?
             for i in 0..listed.len() {
                 let entry = listed.at(i) ?? std.json.Value.Null
                 let target = entry.get("path") ?? std.json.Value.Null
                 let secrets: Vec<str> = std.json.decode((entry.get("secret") ?? std.json.Value.List(Vec.new<std.json.Value>().items)).encode())?
-                let state = esc.ProviderValue {
+                let state = escape.ProviderValue {
                     value: entry.get("value") ?? std.json.Value.Null,
                     secret: secrets.contains(""), secret_paths: move secrets,
                 }
-                patches.push(esc.Patch { path: (target.as_str() ?? "").clone(), state: move state })
+                patches.push(escape.Patch { path: (target.as_str() ?? "").clone(), state: move state })
             }
         } else {
-            let mode = esc.EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
-            let rotated = esc.evaluate_environment(source, name, environments, context, mode)
+            let mode = escape.EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
+            let rotated = escape.evaluate_environment(source, name, environments, context, mode)
             patches = rotated.patches.clone()
         }
-        std.sys.Stdio.write_out(esc.apply_patches(source, patches)?)?
+        std.sys.Stdio.write_out(escape.apply_patches(source, patches)?)?
         return
     }
     let result = ""
     if (std.sys.Env.var("ESC_BENCH") ?? "") == "1" {
         for i in 0..repetitions {
-            let run = esc.evaluate_environment(source, name, environments, context, esc.EvalMode {})
-            let text = esc.environment_json(move run)
+            let run = escape.evaluate_environment(source, name, environments, context, escape.EvalMode {})
+            let text = escape.environment_json(move run)
             if i + 1 == repetitions { result = move text }
         }
     } else if (std.sys.Env.var("ESC_GOLDEN") ?? "") == "1" {
-        result = esc.golden_json(source, name, environments, context, show_secrets, rotate, rotate_paths)
+        result = escape.golden_json(source, name, environments, context, show_secrets, rotate, rotate_paths)
     } else {
         let checking = (std.sys.Env.var("ESC_CHECK") ?? "") == "1"
         for i in 0..repetitions {
-            let options = esc.EvalMode { checking, show_secrets, rotate, rotate_paths: rotate_paths.clone() }
-            let evaluation = esc.evaluate_with_host(source, name, environments, context, options)
+            let options = escape.EvalMode { checking, show_secrets, rotate, rotate_paths: rotate_paths.clone() }
+            let evaluation = escape.evaluate_with_host(source, name, environments, context, options)
             if i + 1 == repetitions { result = std.json.encode(evaluation) }
         }
     }
@@ -61,6 +61,6 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, esc.Providers } fails { std.sys
     std.sys.Stdio.write_out("\n")?
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, esc.RewriteError } {
-    provide { std.sys.Host, esc.NoProviders } { run()? }
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, escape.RewriteError } {
+    provide { std.sys.Host, escape.NoProviders } { run()? }
 }

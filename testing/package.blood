@@ -1,0 +1,7 @@
+// Definitions and providers for tests, fuzzing and the upstream comparison.
+Package {
+    name: "escape_testing"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "escape", source: .Path { path: ".." }, caps: [] }]
+}

@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Source positions, diagnostics and the typed syntax tree of an environment,
 // after syntax/encoding/yaml.go and ast/*.go in the pinned SDK.

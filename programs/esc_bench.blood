@@ -17,7 +17,7 @@ pub fn bench_parse_yaml(mut b: std.perf.Bencher) -> u64 {
     let source = document(200)
     let nodes = 0u64
     while b.step() {
-        let tree = esc.parse_yaml(source) catch { esc.YamlFault { .. } => return 0 }
+        let tree = escape.parse_yaml(source) catch { escape.YamlFault { .. } => return 0 }
         nodes = nodes.wrapping_add(tree.nodes.len())
     }
     nodes
@@ -27,9 +27,9 @@ pub fn bench_load(mut b: std.perf.Bencher) -> u64 {
     let source = document(200)
     let nodes = 0u64
     while b.step() {
-        let ast = esc.Ast.new()
-        let diags = Vec.new<esc.Diag>()
-        let _ = esc.load(source, "bench", mut ast, mut diags)
+        let ast = escape.Ast.new()
+        let diags = Vec.new<escape.Diag>()
+        let _ = escape.load(source, "bench", mut ast, mut diags)
         nodes = nodes.wrapping_add(ast.nodes.len() + diags.len())
     }
     nodes
@@ -44,9 +44,9 @@ pub fn bench_evaluate(mut b: std.perf.Bencher) -> u64 {
     let source = document(200)
     let none = no_members()
     let values = 0u64
-    provide { esc.NoProviders } {
+    provide { escape.NoProviders } {
         while b.step() {
-            let run = esc.evaluate_environment(source, "bench", none, none, esc.EvalMode {})
+            let run = escape.evaluate_environment(source, "bench", none, none, escape.EvalMode {})
             values = values.wrapping_add(run.graph.values.len() + run.diags.len())
         }
     }
@@ -58,10 +58,10 @@ pub fn bench_environment(mut b: std.perf.Bencher) -> u64 {
     let source = document(200)
     let none = no_members()
     let bytes = 0u64
-    provide { esc.NoProviders } {
+    provide { escape.NoProviders } {
         while b.step() {
-            let run = esc.evaluate_environment(source, "bench", none, none, esc.EvalMode {})
-            bytes = bytes.wrapping_add(esc.environment_json(move run).len())
+            let run = escape.evaluate_environment(source, "bench", none, none, escape.EvalMode {})
+            bytes = bytes.wrapping_add(escape.environment_json(move run).len())
         }
     }
     bytes
@@ -76,10 +76,10 @@ pub fn bench_import_merge(mut b: std.perf.Bencher) -> u64 {
     let source = "imports: [first, second]\n${document(50)}"
     let none = no_members()
     let bytes = 0u64
-    provide { esc.NoProviders } {
+    provide { escape.NoProviders } {
         while b.step() {
-            let run = esc.evaluate_environment(source, "bench", environments, none, esc.EvalMode {})
-            bytes = bytes.wrapping_add(esc.environment_json(move run).len())
+            let run = escape.evaluate_environment(source, "bench", environments, none, escape.EvalMode {})
+            bytes = bytes.wrapping_add(escape.environment_json(move run).len())
         }
     }
     bytes

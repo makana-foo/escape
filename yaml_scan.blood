@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // The tokenizer of gopkg.in/yaml.v3 (scannerc.go), which upstream parses definitions with, so that
 // what is accepted agrees. Tokens are copied values that point into the source; only text that is

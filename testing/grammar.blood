@@ -1,4 +1,4 @@
-namespace esc_grammar
+namespace escape_testing
 
 // Draws definitions from the whole ESC grammar: every top-level field, every builtin of upstream's
 // ast/expr.go in each of its forms, property accesses, and the YAML styles they can be written in.

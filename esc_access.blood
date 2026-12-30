@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Property access parsing and value formatting, mirroring ast/property.go,
 // internal/spell and value.toString in the pinned SDK.

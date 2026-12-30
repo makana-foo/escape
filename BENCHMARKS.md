@@ -26,9 +26,9 @@ Each engine does the same work in a loop inside one process:
 |---|---|
 | Go | `runBench` in [reference_test.go](tools/esc-reference/reference_test.go), compiled into the pinned SDK's own test package |
 | Blood | the `ESC_BENCH` branch of [main.blood](main.blood), built with `--release` |
-| Driver | `bench` in [esc_harness.blood](esc_harness.blood) |
+| Driver | `bench` in [programs/esc_harness.blood](programs/esc_harness.blood) |
 
-Both use upstream's test providers and crypter (Blood's copies are in [esc_fixture.blood](esc_fixture.blood))
+Both use upstream's test providers and crypter (Blood's copies are in [testing/fixture.blood](testing/fixture.blood))
 and serve imports from memory. The reference is `github.com/pulumi/pulumi/sdk/v3`, pinned by version, commit
 and module checksum at the top of the driver.
 

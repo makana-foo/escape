@@ -675,7 +675,7 @@ priv fn fuzz(rig: Rig, seed: u64, count: u64, replay: str, exact: bool) -> bool 
     for case in syntax_cases()? { if !case.is_empty() { corpus.push(case.clone()) } }
     let proof = verify.check(name: "esc_differential", seed: seed, trials: count, shrink_replays: 512, replay: replay.clone()) { mut t =>
         // Half are valid by construction, so that evaluation is reached; half are damaged.
-        let document = esc_grammar.definition(mut t)
+        let document = escape_testing.definition(mut t)
         if t.bool() {
             if t.bool() { document = corpus[t.pick(corpus.len())].clone() }
             document = mutated(mut t, move document)
@@ -866,7 +866,7 @@ priv fn chart(report: Report) -> str {
     }
     let y = height - 26
     out.push("<text x=\"20\" y=\"$y\" fill=\"#59636e\">${escaped(report.cpu)} · revision ${report.revision} · <a href=\"../BENCHMARKS.md\"><tspan fill=\"#0969da\">method: BENCHMARKS.md</tspan></a></text>\n")
-    out.push("<text x=\"20\" y=\"${y + 18}\" fill=\"#59636e\">reproduce: blood run esc_harness.main -- bench · source: <a href=\"../esc_harness.blood\"><tspan fill=\"#0969da\">esc_harness.blood</tspan></a></text>\n</svg>\n")
+    out.push("<text x=\"20\" y=\"${y + 18}\" fill=\"#59636e\">reproduce: blood run esc_harness.main -- bench · source: <a href=\"../programs/esc_harness.blood\"><tspan fill=\"#0969da\">programs/esc_harness.blood</tspan></a></text>\n</svg>\n")
     out
 }
 

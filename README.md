@@ -6,7 +6,7 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 
 [![Median time per operation, Go and Blood](benchmarks/results.svg)](BENCHMARKS.md)
 
-[Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](esc_harness.blood)
+[Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](programs/esc_harness.blood)
 · reproduce with `blood run esc_harness.main -- bench`. These time the evaluator with trivial test providers; see the
 [caveats](BENCHMARKS.md#caveats).
 
@@ -16,8 +16,8 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
   expressions, schemas, execution context and diagnostics with source ranges.
 - Reads YAML with a port of go-yaml's scanner and parser, so it accepts and refuses the same documents.
 - Encrypts and decrypts `fn::secret` values and writes rotation patches. Unlike upstream, which re-marshals the
-  whole document, only the changed bytes are edited: your layout and comments stay. As upstream,
-  only the first document is kept, and aliases are refused.
+  whole document, only the changed bytes are edited: your layout and comments stay. As upstream, only the first document is
+  kept, and aliases are refused.
 
 ## Build and test
 
@@ -30,7 +30,7 @@ blood run esc_harness.main -- test    # everything below except fuzzing
 
 ## Using it
 
-As a library, `namespace esc` offers:
+As a library, the `escape` package offers, in `namespace escape`:
 
 | Function | Does |
 |---|---|
@@ -60,11 +60,11 @@ resolved name appears in ranges and `currentEnvironment` and is the one decrypti
 The budget is not a measure of memory or of output: a value takes several times what is charged for it, and the
 exported JSON with traces is many times larger again. A host that runs definitions it did not write should lower it.
 
-The `escape.main` program reads a definition from standard input and prints its values as JSON. It has no
+The `escape_cli.main` program, in [programs](programs), reads a definition from standard input and prints its values as JSON. It has no
 providers, so `fn::open` and `fn::rotate` report an unknown provider:
 
 ```sh
-printf 'values:\n  a: hello\n  b: ${a} world\n' | blood run escape.main
+printf 'values:\n  a: hello\n  b: ${a} world\n' | blood run escape_cli.main
 ```
 
 It is configured through `ESC_NAME`, `ESC_ENVIRONMENTS` (a JSON object of name to definition, for imports),
@@ -86,7 +86,7 @@ The aim is a drop-in replacement, so values, schemas, traces, patches, and which
 agree. How a diagnostic is worded and where it points may differ; `--exact` compares those too.
 
 `blood run esc_harness.main -- fuzz [--seed N] [--count N]` does the same for definitions drawn from the whole ESC
-grammar by [esc_grammar.blood](esc_grammar.blood), half of them then damaged. A failure is shrunk and printed with a
+grammar by [grammar](testing/grammar.blood), half of them then damaged. A failure is shrunk and printed with a
 `--replay` token. It is not part of `test`.
 
 `blood test` needs no Go. It checks [properties](esc_property_tests.blood) of the reader, writer, patches and

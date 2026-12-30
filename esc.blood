@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // The evaluator, after eval/eval.go and eval/value.go in the pinned SDK. An
 // expression graph and a value graph are kept in two arenas and linked by index,

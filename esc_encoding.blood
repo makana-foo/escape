@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 pub fn encode_base64(value: str) -> str { std.enc.base64_str(value, .Standard) }
 

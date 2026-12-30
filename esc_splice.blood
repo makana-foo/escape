@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Changing parts of a definition in place. Upstream re-marshals the whole
 // document with go-yaml; replacing only the bytes of what changed leaves the

@@ -1,0 +1,93 @@
+namespace escape_testing
+
+priv fn schema_fixture() -> std.json.Value {
+    std.json.Value.parse(r#"{"type":"object","$defs":{"defRecord":{"type":"object","properties":{"baz":{"type":"string","const":"qux"}},"required":["baz"]}},"properties":{"null":{"type":"null"},"boolean":{"type":"boolean"},"false":{"type":"boolean","const":false},"true":{"type":"boolean","const":true},"number":{"type":"number"},"pi":{"type":"number","const":3.14},"string":{"type":"string"},"hello":{"type":"string","const":"hello"},"array":{"type":"array","items":true},"tuple":{"type":"array","prefixItems":[{"type":"string","const":"hello"},{"type":"string","const":"world"}],"items":false},"map":{"type":"object","additionalProperties":true},"record":{"type":"object","properties":{"foo":{"type":"string"}},"required":["foo"]},"anyOf":{"anyOf":[{"type":"string"},{"type":"number"}]},"oneOf":{"oneOf":[{"type":"string"},{"type":"number"}]},"ref":{"$ref":"\u0023/$defs/defRecord"},"const-array":{"type":"array","const":["hello",42]},"const-object":{"type":"object","const":{"hello":"world"}},"enum":{"type":"string","enum":["foo","bar"]},"never":false,"always":true,"double":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false},"triple":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false},"dependentReq":{"type":"object","properties":{"foo":{"type":"string"},"bar":{"type":"number"}},"dependentRequired":{"foo":["bar"]}},"multiple":{"type":"number","multipleOf":2},"minimum":{"type":"number","minimum":1},"exclusiveMinimum":{"type":"number","exclusiveMinimum":1},"maximum":{"type":"number","maximum":1},"exclusiveMaximum":{"type":"number","exclusiveMaximum":1},"minLength":{"type":"string","minLength":1},"maxLength":{"type":"string","maxLength":1},"pattern":{"type":"string","pattern":"^foo[0-9]+$"},"minItems":{"type":"array","minItems":3},"maxItems":{"type":"array","maxItems":2},"minProperties":{"type":"object","minProperties":1},"maxProperties":{"type":"object","maxProperties":1}}}"#) ?? std.json.Value.Bool(true)
+}
+
+pub layer FixtureProviders: escape.Providers {
+    fn decrypt(_environment: str, ciphertext: [u8]) -> std.bytes.Bytes {
+        // The upstream test host in crypt_test.go flips the high bit.
+        let plaintext = std.bytes.Bytes.with_capacity(ciphertext.len())
+        for b in ciphertext { plaintext.push_byte(b ^ 128) }
+        move plaintext
+    }
+
+    fn encrypt(_environment: str, plaintext: [u8]) -> std.bytes.Bytes {
+        let ciphertext = std.bytes.Bytes.with_capacity(plaintext.len())
+        for b in plaintext { ciphertext.push_byte(b ^ 128) }
+        move ciphertext
+    }
+
+    // The swap and echo rotators of the upstream eval_test.go.
+    fn rotator(name: str) -> escape.RotatorSchema fails { escape.ProviderError } {
+        let pair = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#) ?? std.json.Value.Bool(true)
+        match name {
+            "swap" => escape.RotatorSchema { inputs: std.json.Value.Bool(true), state: pair.clone(), outputs: move pair },
+            "echo" => {
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"next":{"type":"string"}},"required":["next"],"rotateOnly":["next"]}"#) ?? std.json.Value.Bool(true)
+                let state = std.json.Value.parse(r#"{"type":"object","properties":{"current":{"type":"string"},"previous":{"type":"string"}},"required":["current"]}"#) ?? std.json.Value.Bool(true)
+                escape.RotatorSchema { inputs: move input, state: state.clone(), outputs: move state }
+            },
+            _ => fail escape.ProviderError { message: "unknown rotator ${std.json.encode(name)}" },
+        }
+    }
+
+    fn rotator_open(name: str, inputs: escape.ProviderValue, state: escape.ProviderValue) -> escape.ProviderValue fails { escape.ProviderError } {
+        if name == "echo" {
+            let next = inputs.member("next")
+            let current = state.member("current")
+            if !next.is_unknown() && next.value != current.value {
+                fail escape.ProviderError { message: "oh no! inputs were evaluated outside of rotation" }
+            }
+        }
+        if state.value.is_null() { return escape.ProviderValue.object(Vec.new<(str, escape.ProviderValue)>()) }
+        state.clone()
+    }
+
+    fn rotate(name: str, inputs: escape.ProviderValue, state: escape.ProviderValue) -> escape.ProviderValue fails { escape.ProviderError } {
+        let next = Vec.new<(str, escape.ProviderValue)>()
+        if name == "echo" {
+            let value = inputs.member("next")
+            if value.is_unknown() {
+                fail escape.ProviderError { message: "oh no! rotateOnly inputs were not evaluated during rotation" }
+            }
+            next.push(("current", move value))
+            next.push(("previous", state.member("current")))
+        } else {
+            next.push(("a", state.member("b")))
+            next.push(("b", state.member("a")))
+        }
+        escape.ProviderValue.object(next)
+    }
+
+    fn schema(name: str) -> escape.ProviderSchema fails { escape.ProviderError } {
+        let unrestricted = std.json.Value.Bool(true)
+        match name {
+            "test" | "secret-wrapper" | "bench" => escape.ProviderSchema { inputs: unrestricted.clone(), outputs: move unrestricted },
+            "error" => {
+                let input = std.json.Value.parse(r#"{"type":"object","properties":{"why":{"type":"string"}},"required":["why"]}"#) ?? std.json.Value.Bool(true)
+                escape.ProviderSchema { inputs: move input, outputs: move unrestricted }
+            },
+            "schema" => {
+                let schema = schema_fixture()
+                escape.ProviderSchema { inputs: schema.clone(), outputs: move schema }
+            },
+            _ => fail escape.ProviderError { message: "unknown provider ${std.json.encode(name)}" },
+        }
+    }
+
+    fn open(name: str, inputs: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        match name {
+            "test" | "schema" => escape.ProviderValue { value: inputs.value.clone(), secret_paths: inputs.secret_paths.clone() },
+            "bench" => escape.ProviderValue { value: std.json.Value.Str("0s") },
+            "secret-wrapper" => escape.ProviderValue { value: inputs.value.clone(), secret: true },
+            "error" => {
+                let why = inputs.value.get("why") ?? std.json.Value.Null
+                let message = why.as_str() ?? "expected a reason"
+                fail escape.ProviderError { message: move message }
+            },
+            _ => fail escape.ProviderError { message: "unknown provider ${std.json.encode(name)}" },
+        }
+    }
+}
+

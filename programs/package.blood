@@ -1,0 +1,10 @@
+// The command-line program, the harness and the benchmarks, with their host access.
+Package {
+    name: "escape_programs"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "escape", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "escape_testing", source: .Path { path: "../testing" }, caps: [] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // Writing rotated state back into a definition, after eval/patch.go and
 // YAMLSyntax.Set. Secret parts are wrapped in `fn::secret`. Only the patched

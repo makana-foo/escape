@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // EncryptSecrets and DecryptSecrets of eval/crypt.go. Only the argument of each
 // `fn::secret` is replaced. The result is parsed again and compared with the

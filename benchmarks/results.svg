@@ -32,5 +32,5 @@
 <rect x="200" y="560" width="500.0" height="17" fill="#2f81f7"/><text x="708.0" y="573" fill="#1f2328">34,992.1 µs</text>
 <rect x="200" y="580" width="79.2" height="17" fill="#e8590c"/><text x="287.2" y="593" fill="#1f2328">5,542.0 µs (0.16× Go)</text>
 <text x="20" y="626" fill="#59636e">AMD Ryzen 9 3900X 12-Core Processor · revision 4fd7ab848fa7 · <a href="../BENCHMARKS.md"><tspan fill="#0969da">method: BENCHMARKS.md</tspan></a></text>
-<text x="20" y="644" fill="#59636e">reproduce: blood run esc_harness.main -- bench · source: <a href="../esc_harness.blood"><tspan fill="#0969da">esc_harness.blood</tspan></a></text>
+<text x="20" y="644" fill="#59636e">reproduce: blood run esc_harness.main -- bench · source: <a href="../programs/esc_harness.blood"><tspan fill="#0969da">programs/esc_harness.blood</tspan></a></text>
 </svg>

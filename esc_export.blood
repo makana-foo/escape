@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // The serialized forms: `esc.Environment` as eval/expr.go and eval/value.go
 // export it, diagnostics and patches as the upstream tests marshal them, and a

@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 pub struct ProviderSchema {
     inputs: std.json.Value,

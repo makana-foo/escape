@@ -1,0 +1,102 @@
+namespace escape
+
+// Rewriting, patches and check mode against the upstream test providers.
+
+test "rewriting keeps comments and flow layout, and reverses" {
+    let plain = "values:\n  a: {'fn::secret': first}\n  b:\n    # header\n    fn::secret: second # line\n"
+    provide { escape_testing.FixtureProviders } {
+        let sealed = encrypt_secrets(plain, "test")?
+        assert !sealed.contains("second") && sealed.contains("# header") && sealed.contains("# line")
+        assert decrypt_secrets(sealed, "test")? == plain
+    }
+}
+
+// Encrypts `plain`, expecting `sealed` around the ciphertext of `hunter2`.
+priv fn seals(plain: str, sealed: str) -> bool fails { RewriteError } {
+    // The fixture's crypter flips the high bit.
+    let flipped = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("hunter2") { flipped.push_byte(b ^ 128) }
+    let cipher = encode_ciphertext(flipped.view_of())
+    provide { escape_testing.FixtureProviders } {
+        let out = encrypt_secrets(plain, "test")?
+        out == sealed.replace("CIPHER", cipher) && !decrypt_secrets(out, "test")?.contains("ciphertext")
+    }
+}
+
+test "rewriting refuses an alias and says where it is" {
+    let source = "values:\n  a: &p hunter2\n  b: {fn::secret: *p}\n"
+    provide { escape_testing.FixtureProviders } {
+        for encrypting in [true, false] {
+            let outcome = if encrypting { try encrypt_secrets(source, "test") } else { try decrypt_secrets(source, "test") }
+            let .Err(.Invalid { diags }) = outcome else { assert false; return }
+            assert diags.len() == 1 && diags[0].summary == "alias nodes are not supported"
+            let span = diags[0].span ?? { assert false; return }
+            assert span.begin.line == 3 && span.begin.column == 19
+        }
+    }
+}
+
+test "rewriting drops later documents" {
+    let first = "values: {a: 1}\n"
+    provide { escape_testing.FixtureProviders } {
+        for later in ["---\nvalues:\n  b: {fn::secret: hunter2}\n", "--- {b: {fn::secret: hunter2}}\n"] {
+            assert encrypt_secrets("$first$later", "test")? == first
+            assert decrypt_secrets("$first$later", "test")? == first
+            assert apply_patches("$first$later", [])? == first
+        }
+        // The marker that ends the document goes too.
+        for ending in ["...\n---\nb: hunter2\n", "...\nb: hunter2\n", "...\n"] {
+            assert encrypt_secrets("$first$ending", "test")? == first
+        }
+        // What is not another document stays.
+        for whole in ["---\n$first", "values:\n  a: |\n    x\n    ---\n    y\n", "# only a comment\n"] {
+            assert encrypt_secrets(whole, "test")? == whole
+        }
+    }
+}
+
+test "rewriting replaces a secret's tag and anchor with it" {
+    for argument in ["!!str hunter2", "!!str 'hunter2'", "&a hunter2", "&a !!str hunter2", "!!str &a hunter2", "!!str |-\n      hunter2", "!!str\n      hunter2"] {
+        assert seals("values:\n  a:\n    fn::secret: $argument\n  b: 1\n", "values:\n  a:\n    fn::secret:\n      ciphertext: CIPHER\n  b: 1\n")?
+    }
+    assert seals("values:\n  a: {fn::secret: !!str hunter2}\n", "values:\n  a: {fn::secret: {ciphertext: CIPHER}}\n")?
+    // A tag with nothing after it is replaced too.
+    provide { escape_testing.FixtureProviders } {
+        let sealed = encrypt_secrets("values:\n  a:\n    fn::secret: !!str\n", "test")?
+        assert !sealed.contains("!!str") && sealed.contains("ciphertext: ")
+    }
+    assert seals("values:\n  a:\n    fn::secret: # note\n      !!str hunter2\n", "values:\n  a:\n    fn::secret: # note\n      ciphertext: CIPHER\n")?
+}
+
+test "rewriting tells a failing crypter from an invalid definition" {
+    provide { NoProviders } {
+        assert (try encrypt_secrets("values: {a: {fn::secret: x}}", "test")) is .Err(.Crypter { .. })
+        assert (try encrypt_secrets("values: [", "test")) is .Err(.Invalid { .. })
+        assert (try decrypt_secrets("values: {a: {fn::secret: {ciphertext: x}}}", "test")) is .Err(.Invalid { .. })
+        assert (try apply_patches("values: {a: 1}", [Patch { path: "values[0]", state: ProviderValue { value: std.json.Value.Null } }])) is .Err(.Path { .. })
+    }
+}
+
+test "patches change only the state they replace" {
+    let source = "# keep\nvalues:\n\n  a:\n    fn::rotate::swap:\n      inputs: {}\n      state: null # old\n\n  b: 1\n"
+    let state = std.json.Value.parse(r#"{"x":"1","y":"s"}"#)?
+    let secrets = Vec.new<str>()
+    secrets.push("y")
+    let patches = Vec.new<Patch>()
+    patches.push(Patch { path: r#"values.a["fn::rotate::swap"].state"#, state: ProviderValue { value: state, secret_paths: secrets } })
+    let out = apply_patches(source, patches)?
+    assert out == "# keep\nvalues:\n\n  a:\n    fn::rotate::swap:\n      inputs: {}\n      state: # old\n          x: \"1\"\n          \"y\":\n              fn::secret: s\n\n  b: 1\n"
+}
+
+test "checking an open never calls the provider" {
+    let doc = r#"{"values":{"result":{"fn::open::error":{"why":"open was called"}}}}"#
+    let empty = std.json.Value.parse("{}")?
+    provide { escape_testing.FixtureProviders } {
+        let checked = evaluate_with_host(doc, "root", empty, empty, EvalMode { checking: true })
+        assert checked.unknowns.contains("result")
+        assert checked.diagnostics.is_empty()
+        let opened = evaluate_with_host(doc, "root", empty, empty, EvalMode {})
+        assert opened.unknowns.contains("result")
+        assert opened.diagnostics.contains("values.result: open was called")
+    }
+}

@@ -1,4 +1,4 @@
-namespace esc
+namespace escape
 
 // The parser of gopkg.in/yaml.v3 (parserc.go, decode.go), by recursive descent: the tree of the first
 // document, as one array of copied nodes that refer to each other by index.
