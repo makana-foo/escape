@@ -67,8 +67,10 @@ pub enum Task {
         @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
         @cli.Command(help: "Processes per engine", default: "7") samples: u64,
         @cli.Command(help: "Target milliseconds per sample", default: "1000") millis: u64,
-        @cli.Command(help: "Write benchmarks/results.json, results.svg and RESULTS.md") write: bool,
+        @cli.Command(help: "Write what it measured to benchmarks/") write: bool,
     },
+    /// Redraw the charts and page in benchmarks/ from results.json, without measuring
+    Chart,
 }
 
 pub struct Trouble { message: str }
@@ -797,22 +799,6 @@ priv fn wasm_limits(wasm: Wasm, requested: Vec<str>) -> bool needs { std.sys.Env
 
 // ---- Benchmark
 
-@derive(std.Json)
-struct Row {
-    name: str,
-    go_ns: f64, go_min_ns: f64, go_max_ns: f64, go_repeats: u64,
-    blood_ns: f64, blood_min_ns: f64, blood_max_ns: f64, blood_repeats: u64,
-    wasm_ns: f64, wasm_min_ns: f64, wasm_max_ns: f64, wasm_repeats: u64,
-    // The most memory each process or instance had, and the most of the module's stack in use.
-    go_bytes: u64, blood_bytes: u64, wasm_bytes: u64, wasm_stack: u64,
-}
-
-@derive(std.Json)
-struct Report {
-    revision: str, cpu: str, threads: u64, os: str, go: str, blood: str, node: str, reference: str, samples: u64,
-    wasm_size: u64, workloads: Vec<Row>,
-}
-
 @derive(Copy)
 struct Timing { median: f64, least: f64, most: f64, repeats: u64, bytes: u64 }
 
@@ -873,22 +859,6 @@ priv fn measure_wasm(wasm: Wasm, work: Workload, written: str, samples: u64, mil
     (timing_of(found.ns.clone(), found.repeats, found.memory), found.stack)
 }
 
-priv fn micros(ns: f64) -> str {
-    let plain = std.text.fmt_f64_fixed(ns / 1000.0, 1)
-    let whole = plain.len() - 2
-    let out = ""
-    for i in 0..whole {
-        if i != 0 && (whole - i) % 3 == 0 { out.push(",") }
-        out.push(plain[i..i + 1])
-    }
-    out.push(plain[whole..plain.len()])
-    out
-}
-
-priv fn ratio(row: Row) -> str { std.text.fmt_f64_fixed(row.blood_ns / row.go_ns, 2) }
-
-priv fn mebibytes(bytes: u64) -> str { std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1) }
-
 // The definitions a shape imports, as files for the Go side to read.
 priv fn write_environments(root: str, environments: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/p")?
@@ -903,7 +873,7 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
             "generated-200", "chain-1000", "nested-100", "imports-20", "copies-100",
         ]
     } else { requested.clone() }
-    let rows = Vec.new<Row>()
+    let rows = Vec.new<esc_results.Row>()
     for name in names {
         let work = Workload { name: name.clone(), root: rig.empty.clone(), imports: "{}", source: "" }
         if esc_shapes.shape(name) is .Some(shape) {
@@ -925,15 +895,16 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
         let go = measure(rig, work, true, samples, millis)?
         let blood = measure(rig, work, false, samples, millis)?
         let (module, stack) = measure_wasm(wasm, work, actual, samples, millis)?
-        let row = Row {
+        let row = esc_results.Row {
             name: name.clone(),
             go_ns: go.median, go_min_ns: go.least, go_max_ns: go.most, go_repeats: go.repeats,
             blood_ns: blood.median, blood_min_ns: blood.least, blood_max_ns: blood.most, blood_repeats: blood.repeats,
             wasm_ns: module.median, wasm_min_ns: module.least, wasm_max_ns: module.most, wasm_repeats: module.repeats,
             go_bytes: go.bytes, blood_bytes: blood.bytes, wasm_bytes: module.bytes, wasm_stack: stack,
         }
-        say("$name: Go ${micros(row.go_ns)} µs/op; Blood ${micros(row.blood_ns)} µs/op; Blood/Go ${ratio(row)}x; WebAssembly ${micros(row.wasm_ns)} µs/op")?
-        say("  peak memory: Go ${mebibytes(row.go_bytes)} MiB; Blood ${mebibytes(row.blood_bytes)} MiB; WebAssembly ${mebibytes(row.wasm_bytes)} MiB, stack ${row.wasm_stack / 1024} KiB")?
+        let faster = esc_results.times(row.go_ns / row.blood_ns)
+        say("$name: Go ${esc_results.duration(row.go_ns)}; Blood ${esc_results.duration(row.blood_ns)}, $faster as fast; WebAssembly ${esc_results.duration(row.wasm_ns)}")?
+        say("  peak memory: Go ${esc_results.mebibytes(row.go_bytes)}; Blood ${esc_results.mebibytes(row.blood_bytes)}; WebAssembly ${esc_results.mebibytes(row.wasm_bytes)}, stack ${row.wasm_stack / 1024} KiB")?
         rows.push(move row)
     }
     if write { publish(wasm, move rows, samples)? }
@@ -947,10 +918,10 @@ priv fn cpu_name() -> str needs { std.sys.Fs } {
     "unknown CPU"
 }
 
-priv fn publish(wasm: Wasm, move rows: Vec<Row>, samples: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
+priv fn publish(wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Trouble } {
     let head = tool("git", ["rev-parse", "--short=12", "HEAD"], [], "")?
     let dirty = tool("git", ["status", "--porcelain", "--untracked-files=no", "--", "*.blood", "tools"], [], "")?
-    let report = Report {
+    let report = esc_results.Report {
         revision: "${head.trim()}${if dirty.trim().is_empty() { "" } else { "-dirty" }}",
         cpu: cpu_name(),
         threads: std.num.parse_u64(tool("nproc", [], [], "")?.trim())?,
@@ -964,83 +935,21 @@ priv fn publish(wasm: Wasm, move rows: Vec<Row>, samples: u64) needs { std.sys.F
     std.sys.Fs.make_dir_all("benchmarks")?
     let text = std.json.format_pretty(std.json.encode(report)) ?? { fail trouble("cannot format the report") }
     std.sys.write_text("benchmarks/results.json", "$text\n")?
-    std.sys.write_text("benchmarks/results.svg", chart(report))?
-    std.sys.write_text("benchmarks/RESULTS.md", results_table(report))?
+    present(report)?
 }
 
-priv fn escaped(text: str) -> str {
-    let amp = text.replace("&", "&amp;")
-    let less = amp.replace("<", "&lt;")
-    less.replace(">", "&gt;")
+// Writes the charts and the page of a report.
+priv fn present(report: esc_results.Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("benchmarks/results.svg", esc_results.time_chart(report))?
+    std.sys.write_text("benchmarks/memory.svg", esc_results.memory_chart(report))?
+    std.sys.write_text("benchmarks/RESULTS.md", esc_results.page(report))?
 }
 
-// Median time per operation, each workload scaled to its slower engine.
-priv fn chart(report: Report) -> str {
-    let height = 130 + 78 * report.workloads.len()
-    let out = """
-        <svg xmlns="http://www.w3.org/2000/svg" width="900" height="$height" viewBox="0 0 900 $height" font-family="system-ui, sans-serif" font-size="13">
-        <rect width="100%" height="100%" fill="#ffffff"/>
-        <text x="20" y="28" font-size="18" font-weight="600" fill="#1f2328">ESC evaluation: median time per operation (lower is better)</text>
-        <text x="20" y="50" fill="#59636e">Parse, evaluate with full traces, serialize the whole environment. Bars are scaled per workload.</text>
-        <rect x="20" y="64" width="12" height="12" fill="#2f81f7"/><text x="38" y="75" fill="#1f2328">Go (pulumi/esc)</text>
-        <rect x="160" y="64" width="12" height="12" fill="#e8590c"/><text x="178" y="75" fill="#1f2328">Blood (this repo)</text>
-        <rect x="320" y="64" width="12" height="12" fill="#8250df"/><text x="338" y="75" fill="#1f2328">Blood in WebAssembly</text>
-
-        """
-    for i in 0..report.workloads.len() {
-        let row = report.workloads[i]
-        let y = 96 + 78 * i
-        let slowest = std.num.max(std.num.max(row.go_ns, row.blood_ns), row.wasm_ns)
-        out.push("<text x=\"20\" y=\"${y + 35}\" fill=\"#1f2328\">${escaped(row.name)}</text>\n")
-        for (top, ns, color, label) in [
-            (y, row.go_ns, "#2f81f7", "${micros(row.go_ns)} µs"),
-            (y + 20, row.blood_ns, "#e8590c", "${micros(row.blood_ns)} µs (${ratio(row)}× Go)"),
-            (y + 40, row.wasm_ns, "#8250df", "${micros(row.wasm_ns)} µs"),
-        ] {
-            let width = 500.0 * ns / slowest
-            out.push("<rect x=\"200\" y=\"$top\" width=\"${std.text.fmt_f64_fixed(width, 1)}\" height=\"17\" fill=\"$color\"/>")
-            out.push("<text x=\"${std.text.fmt_f64_fixed(208.0 + width, 1)}\" y=\"${top + 13}\" fill=\"#1f2328\">$label</text>\n")
-        }
+priv fn redraw() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Trouble } {
+    let report = std.json.decode<esc_results.Report>(std.sys.Fs.read_text("benchmarks/results.json")?) catch {
+        _ => fail trouble("benchmarks/results.json is not a report of this version"),
     }
-    let y = height - 26
-    out.push("<text x=\"20\" y=\"$y\" fill=\"#59636e\">${escaped(report.cpu)} · revision ${report.revision} · <a href=\"../BENCHMARKS.md\"><tspan fill=\"#0969da\">method: BENCHMARKS.md</tspan></a></text>\n")
-    out.push("<text x=\"20\" y=\"${y + 18}\" fill=\"#59636e\">reproduce: blood run esc_harness.main -- bench · source: <a href=\"../programs/esc_harness.blood\"><tspan fill=\"#0969da\">programs/esc_harness.blood</tspan></a></text>\n</svg>\n")
-    out
-}
-
-priv fn results_table(report: Report) -> str {
-    let out = """
-        # Benchmark results
-
-        Generated by `blood run esc_harness.main -- bench --write`; do not edit. Method and caveats: [BENCHMARKS.md](../BENCHMARKS.md).
-
-        ![Median time per operation, Go and Blood](results.svg)
-
-        - Revision: `${report.revision}`
-        - CPU: ${report.cpu} (${report.threads} threads)
-        - OS: ${report.os}
-        - Go: `${report.go}`
-        - Blood: `${report.blood}`
-        - WebAssembly: Node `${report.node}`; the module is ${report.wasm_size / 1024} KiB
-        - Reference: `${report.reference}`
-        - Samples per engine: ${report.samples}
-
-        ## Time
-
-        | Workload | Go µs/op (min–max) | Blood µs/op (min–max) | Blood / Go | WebAssembly µs/op (min–max) |
-        |---|---:|---:|---:|---:|
-
-        """
-    for row in report.workloads {
-        out.push("| ${row.name} | ${micros(row.go_ns)} (${micros(row.go_min_ns)}–${micros(row.go_max_ns)}) ")
-        out.push("| ${micros(row.blood_ns)} (${micros(row.blood_min_ns)}–${micros(row.blood_max_ns)}) | ${ratio(row)} ")
-        out.push("| ${micros(row.wasm_ns)} (${micros(row.wasm_min_ns)}–${micros(row.wasm_max_ns)}) |\n")
-    }
-    out.push("\n## Peak memory\n\n| Workload | Go MiB | Blood MiB | WebAssembly MiB | of it stack KiB |\n|---|---:|---:|---:|---:|\n")
-    for row in report.workloads {
-        out.push("| ${row.name} | ${mebibytes(row.go_bytes)} | ${mebibytes(row.blood_bytes)} | ${mebibytes(row.wasm_bytes)} | ${row.wasm_stack / 1024} |\n")
-    }
-    out
+    present(report)?
 }
 
 // ---- Entry
@@ -1084,6 +993,7 @@ priv fn perform(task: Task, temp: str) -> bool needs { std.sys.Fs, std.sys.Env, 
             bench(prepare(temp, blood_bin)?, prepare_wasm(temp)?, workloads, samples, millis, write)?
             true
         },
+        .Chart => { redraw()?; true },
     }
 }
 

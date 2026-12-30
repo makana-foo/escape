@@ -8,6 +8,7 @@ Results: [benchmarks/RESULTS.md](benchmarks/RESULTS.md), raw data in [benchmarks
 blood run esc_harness.main -- setup          # Go and Node, checksum-pinned
 blood run esc_harness.main -- bench          # print timings
 blood run esc_harness.main -- bench --write  # also regenerate benchmarks/
+blood run esc_harness.main -- chart          # redraw benchmarks/ from results.json, without measuring
 ```
 
 A Blood toolchain is also needed; the published results record its version. To time a subset, name the
