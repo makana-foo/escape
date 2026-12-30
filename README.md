@@ -36,7 +36,8 @@ As a library, the `escape` package offers, in `namespace escape`:
 |---|---|
 | `evaluate_environment` | evaluate, check or rotate, with imports from a map; returns the evaluation graph |
 | `evaluate_with_loader` | the same, with imports from the host's `Environments` |
-| `environment_json` | serialize that result as an `esc.Environment` |
+| `environment_json` | serialize that result's diagnostics and `esc.Environment` |
+| `evaluated_environment_json` | serialize the `esc.Environment` alone |
 | `evaluate_with_host` | values, secret and unknown paths, diagnostics and patches only |
 | `encrypt_secrets`, `decrypt_secrets` | rewrite `fn::secret` arguments |
 | `apply_patches` | write rotated state into a definition |

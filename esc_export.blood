@@ -589,6 +589,15 @@ pub fn ProviderValue.from_esc_json(exported: std.json.Value) -> ProviderValue {
     out
 }
 
+/// The `esc.Environment` of an evaluation alone, without its diagnostics; none
+/// when nothing was evaluated.
+pub fn evaluated_environment_json(move run: Outcome) -> Option<str> {
+    let value = run.value ?? { return .None }
+    let out = std.json.Writer.new()
+    write_environment(mut out, mut run, value)
+    .Some(std.json.Writer.finish(move out))
+}
+
 /// The whole `esc.Environment` of an evaluation and its diagnostics.
 pub fn environment_json(move run: Outcome) -> str {
     let out = std.json.Writer.new()
@@ -801,6 +810,17 @@ priv fn doubled(levels: u64) -> str {
 priv fn exported(source: str, mode: EvalMode) -> str {
     let none = no_environments()
     provide { NoProviders } { environment_json(evaluate_environment(source, "test", none, none, mode)) }
+}
+
+test "the environment can be serialized without its diagnostics" {
+    let none = no_environments()
+    provide { NoProviders } {
+        let source = "values: {a: 1, b: {fn::open::nothing: {}}}"
+        let alone = evaluated_environment_json(evaluate_environment(source, "test", none, none, EvalMode {})) ?? "none"
+        let whole = exported(source, EvalMode {})
+        assert whole.starts_with("{\"evalDiags\":") && whole.ends_with(",\"eval\":$alone}")
+        assert evaluated_environment_json(evaluate_environment("values: [", "test", none, none, EvalMode {})) is .None
+    }
 }
 
 test "values that double at every level stay within the budget, exported too" {
