@@ -4,7 +4,7 @@ A [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment evaluator written i
 [Blood](https://github.com/anomalyco/blood), checked against the Go evaluator in
 `github.com/pulumi/pulumi/sdk/v3` v3.283.0.
 
-[![Time per operation of Go, Blood and Blood in WebAssembly](benchmarks/results.svg)](benchmarks/RESULTS.md)
+[![Time per operation of escape, escape as WebAssembly and Pulumi ESC](benchmarks/results.svg)](benchmarks/RESULTS.md)
 
 [Method](BENCHMARKS.md) · [Numbers](benchmarks/RESULTS.md) · [Benchmark source](programs/esc_harness.blood)
 · reproduce with `blood run esc_harness.main -- bench`. These time the evaluator with trivial test providers; see the

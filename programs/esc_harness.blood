@@ -61,7 +61,7 @@ pub enum Task {
     Wasm {
         @cli.Command(positional: true, help: "Shapes, such as chain-1000 (default: all)") shapes: Vec<str>,
     },
-    /// Time both engines on the same work, and measure their memory
+    /// Time escape and Pulumi ESC on the same work, and measure their memory
     Bench {
         @cli.Command(positional: true, help: "Fixture names or shapes, such as generated-200") workloads: Vec<str>,
         @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
@@ -741,7 +741,11 @@ struct WasmRequest {
 
 @derive(std.Json)
 struct WasmResult {
-    checksum: str, error: str, memory: u64, stack: u64, ns: Vec<f64>, repeats: u64,
+    checksum: str, error: str, ns: Vec<f64>, repeats: u64,
+    // The memory of an instance before and after it was used and reused, and the most of its stack in use.
+    at_rest: u64, used: u64, stack: u64,
+    // The most memory the whole process had while it was timed.
+    process: u64,
 }
 
 priv fn prepare_wasm(temp: str) -> Wasm needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
@@ -786,9 +790,9 @@ priv fn wasm_limits(wasm: Wasm, requested: Vec<str>) -> bool needs { std.sys.Env
                 name: name.clone(), source: shape.source.clone(), environments: listed(shape.environments), context: CONTEXT,
                 budget: budget * MIB, output: 32 * MIB, samples: 0, millis: 0,
             })?
-            let fits = found.error.is_empty() && found.memory <= WASM_MEMORY && found.stack <= WASM_STACK / 2
+            let fits = found.error.is_empty() && found.used <= WASM_MEMORY && found.stack <= WASM_STACK / 2
             if !fits { ok = false }
-            line.push("; budget $budget MiB: ${found.memory / MIB} MiB, stack ${found.stack / 1024} KiB")
+            line.push("; budget $budget MiB: ${found.used / MIB} MiB, stack ${found.stack / 1024} KiB")
             if !found.error.is_empty() { line.push(", ${found.error}") }
             if !fits { line.push(" FAIL") }
         }
@@ -847,7 +851,7 @@ priv fn measure(rig: Rig, work: Workload, go: bool, samples: u64, millis: u64) -
 }
 
 // The same work in WebAssembly, which has to write what the native build wrote.
-priv fn measure_wasm(wasm: Wasm, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, u64) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+priv fn measure_wasm(wasm: Wasm, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
     let mode = escape.EvalMode {}
     let found = run_wasm(wasm, WasmRequest {
         name: work.name.clone(), source: work.source.clone(), environments: work.imports.clone(), context: CONTEXT,
@@ -856,7 +860,7 @@ priv fn measure_wasm(wasm: Wasm, work: Workload, written: str, samples: u64, mil
     if !found.error.is_empty() { fail trouble("${work.name} in WebAssembly: ${found.error}") }
     let native = std.text.fmt_hex_u64(escape_testing.checksum(written.trim_end()), 16)
     if found.checksum != native { fail trouble("${work.name}: WebAssembly wrote something else than the native build") }
-    (timing_of(found.ns.clone(), found.repeats, found.memory), found.stack)
+    (timing_of(found.ns.clone(), found.repeats, found.process), move found)
 }
 
 // The definitions a shape imports, as files for the Go side to read.
@@ -891,20 +895,22 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
         let (_, expected, _) = timed(rig, work, true, 1)?
         let (_, actual, _) = timed(rig, work, false, 1)?
         let found = compared(golden(expected, false)?, golden(actual, false)?)
-        if !found.is_empty() { fail trouble("$name: the engines disagree: ${found[0]}") }
+        if !found.is_empty() { fail trouble("$name: escape and Pulumi ESC disagree: ${found[0]}") }
         let go = measure(rig, work, true, samples, millis)?
         let blood = measure(rig, work, false, samples, millis)?
-        let (module, stack) = measure_wasm(wasm, work, actual, samples, millis)?
+        let (module, instance) = measure_wasm(wasm, work, actual, samples, millis)?
         let row = esc_results.Row {
             name: name.clone(),
-            go_ns: go.median, go_min_ns: go.least, go_max_ns: go.most, go_repeats: go.repeats,
-            blood_ns: blood.median, blood_min_ns: blood.least, blood_max_ns: blood.most, blood_repeats: blood.repeats,
+            pulumi_ns: go.median, pulumi_min_ns: go.least, pulumi_max_ns: go.most, pulumi_repeats: go.repeats,
+            escape_ns: blood.median, escape_min_ns: blood.least, escape_max_ns: blood.most, escape_repeats: blood.repeats,
             wasm_ns: module.median, wasm_min_ns: module.least, wasm_max_ns: module.most, wasm_repeats: module.repeats,
-            go_bytes: go.bytes, blood_bytes: blood.bytes, wasm_bytes: module.bytes, wasm_stack: stack,
+            pulumi_bytes: go.bytes, escape_bytes: blood.bytes, node_bytes: module.bytes,
+            wasm_rest_bytes: instance.at_rest, wasm_bytes: instance.used, wasm_stack: instance.stack,
         }
-        let faster = esc_results.times(row.go_ns / row.blood_ns)
-        say("$name: Go ${esc_results.duration(row.go_ns)}; Blood ${esc_results.duration(row.blood_ns)}, $faster as fast; WebAssembly ${esc_results.duration(row.wasm_ns)}")?
-        say("  peak memory: Go ${esc_results.mebibytes(row.go_bytes)}; Blood ${esc_results.mebibytes(row.blood_bytes)}; WebAssembly ${esc_results.mebibytes(row.wasm_bytes)}, stack ${row.wasm_stack / 1024} KiB")?
+        let faster = esc_results.times(row.pulumi_ns / row.escape_ns)
+        say("$name: Pulumi ESC ${esc_results.duration(row.pulumi_ns)}; escape ${esc_results.duration(row.escape_ns)}, $faster as fast; as WebAssembly ${esc_results.duration(row.wasm_ns)}")?
+        say("  peak memory: Pulumi ESC ${esc_results.mebibytes(row.pulumi_bytes)}; escape ${esc_results.mebibytes(row.escape_bytes)}; Node running escape ${esc_results.mebibytes(row.node_bytes)}")?
+        say("  instance: ${esc_results.mebibytes(row.wasm_rest_bytes)} at rest, ${esc_results.mebibytes(row.wasm_bytes)} used; stack ${row.wasm_stack / 1024} KiB")?
         rows.push(move row)
     }
     if write { publish(wasm, move rows, samples)? }
@@ -930,7 +936,7 @@ priv fn publish(wasm: Wasm, move rows: Vec<esc_results.Row>, samples: u64) needs
         blood: tool(std.sys.Env.var("BLOOD") ?? "blood", ["--version"], [], "")?.trim().clone(),
         node: tool(wasm.node, ["--version"], [], "")?.trim().clone(),
         reference: "$MODULE@$VERSION ($REVISION)",
-        samples, wasm_size: wasm.size, workloads: move rows,
+        samples, wasm_size: wasm.size, node_idle_bytes: std.num.parse_u64(tool(wasm.node, ["tools/esc-wasm/run.mjs", "--idle"], [], "")?.trim())?, workloads: move rows,
     }
     std.sys.Fs.make_dir_all("benchmarks")?
     let text = std.json.format_pretty(std.json.encode(report)) ?? { fail trouble("cannot format the report") }

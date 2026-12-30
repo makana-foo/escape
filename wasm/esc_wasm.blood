@@ -12,6 +12,8 @@ pub fn esc_run(name: [u8], source: [u8], environments: [u8], context: [u8], budg
     let written = 0u64
     provide { escape_testing.FixtureProviders } {
         for _ in 0..repeats {
+            // Not kept while the next is made, as a host would not.
+            last = ""
             let run = escape.evaluate_environment(text, title, imports, given, escape.EvalMode { budget, max_output: output })
             last = escape.environment_json(move run)
             written += last.len()

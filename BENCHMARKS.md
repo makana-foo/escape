@@ -1,4 +1,4 @@
-# Benchmark methodology
+# How escape is compared with Pulumi ESC
 
 Results: [benchmarks/RESULTS.md](benchmarks/RESULTS.md), raw data in [benchmarks/results.json](benchmarks/results.json).
 
@@ -28,18 +28,18 @@ Each engine does the same work in a loop inside one process:
 
 | | Source |
 |---|---|
-| Go | `runBench` in [reference_test.go](tools/esc-reference/reference_test.go), compiled into the pinned SDK's own test package |
-| Blood | the `ESC_BENCH` branch of [programs/main.blood](programs/main.blood), built with `--release` |
-| WebAssembly | [wasm/esc_wasm.blood](wasm/esc_wasm.blood), built with `--release` for `wasm32-unknown-unknown`, run by [tools/esc-wasm/run.mjs](tools/esc-wasm/run.mjs) in Node |
+| Pulumi ESC | `runBench` in [reference_test.go](tools/esc-reference/reference_test.go), compiled into the pinned SDK's own test package |
+| escape | the `ESC_BENCH` branch of [programs/main.blood](programs/main.blood), built with `--release` |
+| escape as WebAssembly | [wasm/esc_wasm.blood](wasm/esc_wasm.blood), built with `--release` for `wasm32-unknown-unknown`, run by [tools/esc-wasm/run.mjs](tools/esc-wasm/run.mjs) in Node |
 | Driver | `bench` in [programs/esc_harness.blood](programs/esc_harness.blood) |
 
-All use upstream's test providers and crypter (Blood's copies are in [testing/fixture.blood](testing/fixture.blood))
+All use upstream's test providers and crypter (escape's copies are in [testing/fixture.blood](testing/fixture.blood))
 and serve imports from memory. The reference is `github.com/pulumi/pulumi/sdk/v3`, pinned by version, commit
 and module checksum at the top of the driver.
 
 ## Measurement
 
-- Before timing a workload, the outputs of Go and Blood are compared as parsed JSON, and the checksum of what
+- Before timing a workload, the outputs of escape and Pulumi ESC are compared as parsed JSON, and the checksum of what
   WebAssembly wrote with that of the native build. A difference aborts the run.
 - A sample is the wall time of one process divided by its repetitions. Repetitions are calibrated per engine
   so that a sample takes about a second, which makes process startup a small part of it.
@@ -49,10 +49,12 @@ and module checksum at the top of the driver.
 
 ## Memory
 
-- Native: the peak resident memory (`VmHWM`) each process reports about itself after its repetitions, the largest of
-  the samples. It includes the runtime and the program, and for Go what its garbage collector lets accumulate.
-- WebAssembly: the size of the instance's memory after one evaluation in a fresh instance. It never shrinks, so that is
-  its peak. It includes the 1 MiB stack and the definition.
+- The peak resident memory (`VmHWM`) each process reports about itself after its repetitions, the largest of the
+  samples. It includes the runtime and the program, and for Go what its garbage collector lets accumulate. For
+  WebAssembly it is that of Node, most of which Node takes before the module is loaded.
+- A WebAssembly instance is measured apart, as what it adds to a host that runs anyway: the size of all its memory
+  before evaluating anything and after 11 evaluations in separate calls. It never shrinks, so that is its peak. It
+  includes 1 MiB set aside for the stack. Pulumi ESC has no counterpart, so this is not compared with it.
 - Stack: the free part of the module's stack is filled with a pattern first, and the lowest byte that changed shows how
   far it was used. That call is one that could be suspended, which gives it the smaller engine stack such calls get.
 
@@ -76,7 +78,9 @@ Those without a number are upstream evaluator fixtures, unchanged. The others ar
 
 - Providers are trivial test doubles, so these figures measure the evaluator. With real providers, network
   calls would dominate.
-- Go runs with its default garbage collector settings and may use other cores for collection. Blood's
+- Pulumi ESC runs with Go's default garbage collector settings and may use other cores for collection. escape's
   evaluation is single-threaded. Only wall time is measured, not CPU time.
 - One machine, under WSL2, with no CPU pinning or frequency control. Expect ratios to move on other hardware.
+- WebAssembly is timed in Node, whose engine is V8. JavaScriptCore, in Bun 1.5.0, was 4% to 13% faster on five of the
+  workloads, with the same output and the same instance memory.
 - The two serializers order object members differently; the content is the same.

@@ -6,17 +6,20 @@ namespace esc_results
 @derive(std.Json)
 pub struct Row {
     name: str,
-    go_ns: f64, go_min_ns: f64, go_max_ns: f64, go_repeats: u64,
-    blood_ns: f64, blood_min_ns: f64, blood_max_ns: f64, blood_repeats: u64,
+    pulumi_ns: f64, pulumi_min_ns: f64, pulumi_max_ns: f64, pulumi_repeats: u64,
+    escape_ns: f64, escape_min_ns: f64, escape_max_ns: f64, escape_repeats: u64,
     wasm_ns: f64, wasm_min_ns: f64, wasm_max_ns: f64, wasm_repeats: u64,
-    // The most memory each process or instance had, and the most of the module's stack in use.
-    go_bytes: u64, blood_bytes: u64, wasm_bytes: u64, wasm_stack: u64,
+    // The most memory each process had, for WebAssembly all of Node.
+    pulumi_bytes: u64, escape_bytes: u64, node_bytes: u64,
+    // The memory of a module instance before and after it was used, and the most of its stack in use.
+    wasm_rest_bytes: u64, wasm_bytes: u64, wasm_stack: u64,
 }
 
 @derive(std.Json)
 pub struct Report {
     revision: str, cpu: str, threads: u64, os: str, go: str, blood: str, node: str, reference: str, samples: u64,
-    wasm_size: u64, workloads: Vec<Row>,
+    // The module, and the memory of a Node process that does nothing.
+    wasm_size: u64, node_idle_bytes: u64, workloads: Vec<Row>,
 }
 
 // ---- Numbers
@@ -39,6 +42,9 @@ priv fn versus(ratio: f64, better: str, worse: str) -> (str, str) {
     if ratio >= 1.0 { (times(ratio), better.clone()) } else { (times(1.0 / ratio), worse.clone()) }
 }
 
+// A ratio beside others that say how much better escape is.
+priv fn beside(ratio: f64, worse: str) -> str { if ratio >= 1.0 { times(ratio) } else { "${times(1.0 / ratio)} $worse" } }
+
 priv fn median(move values: Vec<f64>) -> f64 {
     values.sort_by { (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
     let middle = values.len() / 2
@@ -47,14 +53,14 @@ priv fn median(move values: Vec<f64>) -> f64 {
 
 priv fn median_ratio(marks: Vec<Mark>, wasm: bool) -> f64 {
     let ratios = Vec.new<f64>()
-    for mark in marks { ratios.push(mark.go / (if wasm { mark.wasm } else { mark.blood })) }
+    for mark in marks { ratios.push(mark.pulumi / (if wasm { mark.wasm } else { mark.escape })) }
     median(move ratios)
 }
 
 // ---- Charts
 
-priv const GO: str = "#38bdf8"
-priv const BLOOD: str = "#ff4d5e"
+priv const PULUMI: str = "#38bdf8"
+priv const ESCAPE: str = "#ff4d5e"
 priv const WASM: str = "#a78bfa"
 priv const MEMORY: str = "#4ade80"
 priv const BRIGHT: str = "#f0f6fc"
@@ -65,7 +71,7 @@ priv const LEFT: f64 = 190.0
 priv const WIDTH: f64 = 530.0
 
 // One workload in one chart, in nanoseconds or bytes.
-struct Mark { name: str, go: f64, blood: f64, wasm: f64 }
+struct Mark { name: str, pulumi: f64, escape: f64, wasm: f64 }
 
 // A figure above a chart.
 struct Tile { value: str, color: str, label: str, detail: str }
@@ -73,8 +79,12 @@ struct Tile { value: str, color: str, label: str, detail: str }
 struct Chart {
     title: str,
     subtitle: str,
-    // What the ratios at the right say about Blood.
+    // What the ratios at the right say about escape, and what they say where it is worse.
     better: str,
+    worse: str,
+    // What it is called in WebAssembly, in the legend and above the ratios.
+    wasm: str,
+    wasm_ratio: str,
     tiles: Vec<Tile>,
     marks: Vec<Mark>,
     label: fn(f64) -> str,
@@ -95,12 +105,12 @@ priv fn label_at(mut out: str, x: f64, y: f64, size: u64, weight: u64, color: st
     out.push("<text x='${px(x)}' y='${px(y)}' font-size='$size' font-weight='$weight' fill='$color' text-anchor='$anchor'>${escaped(text)}</text>\n")
 }
 
-priv fn go_dot(mut out: str, x: f64, y: f64) {
-    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='6' fill='#0d1117' stroke='$GO' stroke-width='3'/>\n")
+priv fn pulumi_dot(mut out: str, x: f64, y: f64) {
+    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='6' fill='#0d1117' stroke='$PULUMI' stroke-width='3'/>\n")
 }
 
-priv fn blood_dot(mut out: str, x: f64, y: f64) {
-    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='13' fill='$BLOOD' opacity='0.2'/><circle cx='${px(x)}' cy='${px(y)}' r='7' fill='$BLOOD'/>\n")
+priv fn escape_dot(mut out: str, x: f64, y: f64) {
+    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='13' fill='$ESCAPE' opacity='0.2'/><circle cx='${px(x)}' cy='${px(y)}' r='7' fill='$ESCAPE'/>\n")
 }
 
 priv fn wasm_dot(mut out: str, x: f64, y: f64) {
@@ -118,8 +128,8 @@ priv fn draw(chart: Chart) -> str {
     let least = std.f64.MAX
     let most: f64 = 0.0
     for mark in chart.marks {
-        least = std.f64.min(least, std.f64.min(mark.go, std.f64.min(mark.blood, mark.wasm)))
-        most = std.f64.max(most, std.f64.max(mark.go, std.f64.max(mark.blood, mark.wasm)))
+        least = std.f64.min(least, std.f64.min(mark.pulumi, std.f64.min(mark.escape, mark.wasm)))
+        most = std.f64.max(most, std.f64.max(mark.pulumi, std.f64.max(mark.escape, mark.wasm)))
     }
     let first = (least / chart.unit).log10().floor()
     let decades = std.f64.max((most / chart.unit).log10().ceil() - first, 1.0)
@@ -137,23 +147,23 @@ priv fn draw(chart: Chart) -> str {
                 y += 26.0
                 any = true
             }
-            let go = scale.place(mark.go)
-            let blood = scale.place(mark.blood)
+            let pulumi = scale.place(mark.pulumi)
+            let escape = scale.place(mark.escape)
             let wasm = scale.place(mark.wasm)
-            let low = std.f64.min(go, std.f64.min(blood, wasm))
-            let high = std.f64.max(go, std.f64.max(blood, wasm))
+            let low = std.f64.min(pulumi, std.f64.min(escape, wasm))
+            let high = std.f64.max(pulumi, std.f64.max(escape, wasm))
             label_at(mut rows, 32.0, y + 5.0, 14, 500, BRIGHT, "start", mark.name)
-            rows.push("<rect x='${px(low)}' y='${px(y - 2.0)}' width='${px(high - low)}' height='4' rx='2' fill='${if high == go { "url(#link)" } else { "#484f58" }}'/>\n")
-            go_dot(mut rows, go, y)
+            rows.push("<rect x='${px(low)}' y='${px(y - 2.0)}' width='${px(high - low)}' height='4' rx='2' fill='url(#${if high == pulumi { "link" } else { "wasm" }})'/>\n")
+            pulumi_dot(mut rows, pulumi, y)
             wasm_dot(mut rows, wasm, y)
-            blood_dot(mut rows, blood, y)
+            escape_dot(mut rows, escape, y)
             // The two ends are named, in the color of the engine they are of.
             for (at, right) in [(low, false), (high, true)] {
-                let (value, color) = if at == blood { (mark.blood, BLOOD) } else if at == go { (mark.go, GO) } else { (mark.wasm, WASM) }
+                let (value, color) = if at == escape { (mark.escape, ESCAPE) } else if at == pulumi { (mark.pulumi, PULUMI) } else { (mark.wasm, WASM) }
                 label_at(mut rows, if right { at + 16.0 } else { at - 16.0 }, y + 4.0, 12, 500, color, if right { "start" } else { "end" }, (chart.label)(value))
             }
-            label_at(mut rows, 856.0, y + 5.0, 16, 700, BLOOD, "end", times(mark.go / mark.blood))
-            label_at(mut rows, 928.0, y + 5.0, 14, 600, WASM, "end", times(mark.go / mark.wasm))
+            label_at(mut rows, 848.0, y + 5.0, 16, 700, ESCAPE, "end", beside(mark.pulumi / mark.escape, chart.worse))
+            label_at(mut rows, 928.0, y + 5.0, if mark.wasm > mark.pulumi { 12 } else { 14 }, 600, WASM, "end", beside(mark.pulumi / mark.wasm, chart.worse))
             y += 32.0
         }
     }
@@ -162,17 +172,18 @@ priv fn draw(chart: Chart) -> str {
 
     let out = """
         <svg xmlns='http://www.w3.org/2000/svg' width='960' height='${px(height)}' viewBox='0 0 960 ${px(height)}' role='img' font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
-        <title>${escaped(chart.title)}</title>
+        <title>escape vs Pulumi ESC: ${escaped(chart.title)}</title>
         <desc>${escaped(chart.subtitle)}</desc>
         <defs>
         <linearGradient id='card' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#1c1220'/><stop offset='0.45' stop-color='#0d1117'/><stop offset='1' stop-color='#0b1524'/></linearGradient>
-        <linearGradient id='link' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='$BLOOD'/><stop offset='1' stop-color='$GO'/></linearGradient>
+        <linearGradient id='link' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='$ESCAPE'/><stop offset='1' stop-color='$PULUMI'/></linearGradient>
+        <linearGradient id='wasm' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='$ESCAPE'/><stop offset='1' stop-color='$WASM'/></linearGradient>
         <linearGradient id='tile' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#ffffff' stop-opacity='0.08'/><stop offset='1' stop-color='#ffffff' stop-opacity='0.03'/></linearGradient>
         </defs>
         <rect x='0.5' y='0.5' width='959' height='${px(height - 1.0)}' rx='16' fill='url(#card)' stroke='#30363d'/>
 
         """
-    label_at(mut out, 32.0, 46.0, 24, 700, BRIGHT, "start", chart.title)
+    out.push("<text x='32' y='46' font-size='24' font-weight='700' fill='$BRIGHT'><tspan fill='$ESCAPE' font-weight='800'>escape</tspan> vs Pulumi ESC<tspan fill='$MUTED' font-weight='400'> · ${escaped(chart.title)}</tspan></text>\n")
     label_at(mut out, 32.0, 70.0, 14, 400, MUTED, "start", chart.subtitle)
     for i in 0..chart.tiles.len() {
         let x = 32.0 + 304.0 * i.to_f64()
@@ -181,15 +192,15 @@ priv fn draw(chart: Chart) -> str {
         label_at(mut out, x + 142.0, 128.0, 15, 600, BRIGHT, "start", chart.tiles[i].label)
         label_at(mut out, x + 142.0, 148.0, 12, 400, MUTED, "start", chart.tiles[i].detail)
     }
-    blood_dot(mut out, 45.0, 206.0)
-    label_at(mut out, 64.0, 211.0, 13, 500, BRIGHT, "start", "Blood")
+    escape_dot(mut out, 45.0, 206.0)
+    label_at(mut out, 64.0, 211.0, 13, 500, BRIGHT, "start", "escape")
     wasm_dot(mut out, 136.0, 206.0)
-    label_at(mut out, 151.0, 211.0, 13, 500, BRIGHT, "start", "Blood in WebAssembly")
-    go_dot(mut out, 326.0, 206.0)
-    label_at(mut out, 341.0, 211.0, 13, 500, BRIGHT, "start", "Go (upstream)")
+    label_at(mut out, 151.0, 211.0, 13, 500, BRIGHT, "start", chart.wasm)
+    pulumi_dot(mut out, 340.0, 206.0)
+    label_at(mut out, 355.0, 211.0, 13, 500, BRIGHT, "start", "Pulumi ESC")
     label_at(mut out, 928.0, 211.0, 12, 600, MUTED, "end", chart.better)
-    label_at(mut out, 856.0, 240.0, 12, 600, BLOOD, "end", "native")
-    label_at(mut out, 928.0, 240.0, 12, 600, WASM, "end", "wasm")
+    label_at(mut out, 848.0, 240.0, 12, 600, ESCAPE, "end", "native")
+    label_at(mut out, 928.0, 240.0, 12, 600, WASM, "end", chart.wasm_ratio)
     for i in 0..=decades.to_u64() {
         let value = chart.unit * std.f64.pow(10.0, first + i.to_f64())
         let x = scale.place(value)
@@ -211,19 +222,19 @@ priv fn round_label(text: str) -> str {
 }
 
 priv fn footer(report: Report, of: str) -> str {
-    "Logarithmic scale · $of of ${report.samples} samples · ${report.cpu} · revision ${report.revision}"
+    "Ratios above are medians · logarithmic scale · $of of ${report.samples} samples · ${report.cpu} · revision ${report.revision}"
 }
 
 priv fn time_marks(report: Report) -> Vec<Mark> {
     let out = Vec.new<Mark>()
-    for row in report.workloads { out.push(Mark { name: row.name.clone(), go: row.go_ns, blood: row.blood_ns, wasm: row.wasm_ns }) }
+    for row in report.workloads { out.push(Mark { name: row.name.clone(), pulumi: row.pulumi_ns, escape: row.escape_ns, wasm: row.wasm_ns }) }
     out
 }
 
 priv fn memory_marks(report: Report) -> Vec<Mark> {
     let out = Vec.new<Mark>()
     for row in report.workloads {
-        out.push(Mark { name: row.name.clone(), go: row.go_bytes.to_f64(), blood: row.blood_bytes.to_f64(), wasm: row.wasm_bytes.to_f64() })
+        out.push(Mark { name: row.name.clone(), pulumi: row.pulumi_bytes.to_f64(), escape: row.escape_bytes.to_f64(), wasm: row.node_bytes.to_f64() })
     }
     out
 }
@@ -238,13 +249,16 @@ pub fn time_chart(report: Report) -> str {
     let marks = time_marks(report)
     let memory = memory_marks(report)
     draw(Chart {
-        title: "Evaluating Pulumi ESC environments",
-        subtitle: "Parse, evaluate with full traces, serialize everything. Time per operation, further left is faster.",
-        better: "times as fast as Go",
+        title: "speed",
+        subtitle: "The same environments: parsed, evaluated with full traces, serialized. Time per operation, further left is faster.",
+        better: "times as fast as Pulumi ESC",
+        worse: "slower",
+        wasm: "escape as WebAssembly",
+        wasm_ratio: "wasm",
         tiles: [
-            tile(median_ratio(marks, false), BLOOD, "faster than Go", "slower than Go", "median workload"),
-            tile(median_ratio(marks, true), WASM, "faster than Go", "slower than Go", "in WebAssembly"),
-            tile(median_ratio(memory, false), MEMORY, "less memory", "more memory", "than Go, at its peak"),
+            tile(median_ratio(marks, false), ESCAPE, "faster", "slower", "than Pulumi ESC"),
+            tile(median_ratio(marks, true), WASM, "faster", "slower", "as WebAssembly"),
+            tile(median_ratio(memory, false), MEMORY, "less memory", "more memory", "than Pulumi ESC"),
         ],
         marks: move marks, label: duration, unit: 1000.0, footer: footer(report, "median"),
     })
@@ -253,16 +267,20 @@ pub fn time_chart(report: Report) -> str {
 /// The peak memory of each engine for each workload, as SVG.
 pub fn memory_chart(report: Report) -> str {
     let marks = memory_marks(report)
-    let stack = 0u64
-    for row in report.workloads { stack = std.num.max(stack, row.wasm_stack) }
+    let instances = Vec.new<f64>()
+    for row in report.workloads { instances.push(row.wasm_bytes.to_f64()) }
+    let instance = median(move instances).to_u64()
     draw(Chart {
-        title: "Peak memory",
-        subtitle: "Of the whole process, or of the WebAssembly instance. Further left is less.",
-        better: "times less than Go",
+        title: "peak memory",
+        subtitle: "Of the whole process, which for WebAssembly is all of Node. Further left is less.",
+        better: "times less than Pulumi ESC",
+        worse: "more",
+        wasm: "Node running escape",
+        wasm_ratio: "in Node",
         tiles: [
-            tile(median_ratio(marks, false), BLOOD, "less than Go", "more than Go", "median workload"),
-            tile(median_ratio(marks, true), WASM, "less than Go", "more than Go", "in WebAssembly"),
-            Tile { value: "${stack / 1024}K", color: BRIGHT.clone(), label: "most stack used", detail: "of 1 MiB, as wasm" },
+            tile(median_ratio(marks, false), ESCAPE, "less memory", "more memory", "than Pulumi ESC"),
+            tile(median_ratio(marks, true), WASM, "less memory", "more memory", "with all of Node"),
+            Tile { value: std.text.fmt_f64_fixed(instance.to_f64() / 1048576.0, 1), color: MEMORY.clone(), label: "MiB an instance", detail: "in a running host" },
         ],
         marks: move marks, label: { (bytes: f64) -> str => mebibytes(bytes.to_u64()) }, unit: 1048576.0, footer: footer(report, "peak"),
     })
@@ -274,38 +292,65 @@ priv fn range(least: f64, most: f64) -> str { "${duration(least)} – ${duration
 
 /// benchmarks/RESULTS.md.
 pub fn page(report: Report) -> str {
-    let (faster, speed) = versus(median_ratio(time_marks(report), false), "faster than Go", "slower than Go")
+    let (faster, speed) = versus(median_ratio(time_marks(report), false), "faster", "slower")
     let (smaller, size) = versus(median_ratio(memory_marks(report), false), "less memory", "more memory")
     let (portable, module) = versus(median_ratio(time_marks(report), true), "faster", "slower")
     let out = """
-        # Benchmark results
+        # escape vs Pulumi ESC
 
-        **$faster $speed** and **$smaller $size**, natively. As a WebAssembly module, still **$portable $module** than native Go.
+        **`escape` is $faster $speed than Pulumi ESC, with $smaller $size.** As a WebAssembly module in Node it is still $portable $module.
         These are medians over ${report.workloads.len()} workloads, measured as [BENCHMARKS.md](../BENCHMARKS.md) describes and with its
         [caveats](../BENCHMARKS.md#caveats).
 
         ## Time
 
-        ![Time per operation of Go, Blood and Blood in WebAssembly](results.svg)
+        ![Time per operation of escape, escape as WebAssembly and Pulumi ESC](results.svg)
 
-        | Workload | Go | Blood | vs Go | WebAssembly | vs Go |
+        | Workload | Pulumi ESC | escape | times as fast | escape as WebAssembly | times as fast |
         |---|---:|---:|---:|---:|---:|
 
         """
     for row in report.workloads {
-        out.push("| `${row.name}` | ${duration(row.go_ns)} | ${duration(row.blood_ns)} | **${times(row.go_ns / row.blood_ns)}** ")
-        out.push("| ${duration(row.wasm_ns)} | **${times(row.go_ns / row.wasm_ns)}** |\n")
+        out.push("| `${row.name}` | ${duration(row.pulumi_ns)} | ${duration(row.escape_ns)} | **${beside(row.pulumi_ns / row.escape_ns, "slower")}** ")
+        out.push("| ${duration(row.wasm_ns)} | **${beside(row.pulumi_ns / row.wasm_ns, "slower")}** |\n")
     }
-    out.push("\n<details>\n<summary>Fastest and slowest sample</summary>\n\n| Workload | Go | Blood | WebAssembly |\n|---|---:|---:|---:|\n")
+    out.push("\n<details>\n<summary>Fastest and slowest sample</summary>\n\n| Workload | Pulumi ESC | escape | escape as WebAssembly |\n|---|---:|---:|---:|\n")
     for row in report.workloads {
-        out.push("| `${row.name}` | ${range(row.go_min_ns, row.go_max_ns)} | ${range(row.blood_min_ns, row.blood_max_ns)} | ${range(row.wasm_min_ns, row.wasm_max_ns)} |\n")
+        out.push("| `${row.name}` | ${range(row.pulumi_min_ns, row.pulumi_max_ns)} | ${range(row.escape_min_ns, row.escape_max_ns)} | ${range(row.wasm_min_ns, row.wasm_max_ns)} |\n")
     }
-    out.push("\n</details>\n\n## Peak memory\n\n![Peak memory of Go, Blood and Blood in WebAssembly](memory.svg)\n\n")
-    out.push("| Workload | Go | Blood | vs Go | WebAssembly | vs Go | Its stack |\n|---|---:|---:|---:|---:|---:|---:|\n")
+    out.push("""
+
+        </details>
+
+        ## Peak memory
+
+        ![Peak memory of escape, Node running escape and Pulumi ESC](memory.svg)
+
+        Of the whole process, which is what compares. For WebAssembly that is all of Node, which takes ${mebibytes(report.node_idle_bytes)} before
+        it does anything.
+
+        | Workload | Pulumi ESC | escape | times less | Node running escape | times less |
+        |---|---:|---:|---:|---:|---:|
+
+        """)
     for row in report.workloads {
-        let go = row.go_bytes.to_f64()
-        out.push("| `${row.name}` | ${mebibytes(row.go_bytes)} | ${mebibytes(row.blood_bytes)} | **${times(go / row.blood_bytes.to_f64())}** ")
-        out.push("| ${mebibytes(row.wasm_bytes)} | **${times(go / row.wasm_bytes.to_f64())}** | ${row.wasm_stack / 1024} KiB |\n")
+        let pulumi = row.pulumi_bytes.to_f64()
+        out.push("| `${row.name}` | ${mebibytes(row.pulumi_bytes)} | ${mebibytes(row.escape_bytes)} | **${beside(pulumi / row.escape_bytes.to_f64(), "more")}** ")
+        out.push("| ${mebibytes(row.node_bytes)} | ${beside(pulumi / row.node_bytes.to_f64(), "more")} |\n")
+    }
+    out.push("""
+
+        ## A WebAssembly instance
+
+        What each instance adds to a host that is running anyway: all of its memory, including 1 MiB set aside for its stack.
+        It has no counterpart in Pulumi ESC, so it is not compared.
+
+        | Workload | Before evaluating | After evaluating 11 times | Stack used |
+        |---|---:|---:|---:|
+
+        """)
+    for row in report.workloads {
+        out.push("| `${row.name}` | ${mebibytes(row.wasm_rest_bytes)} | ${mebibytes(row.wasm_bytes)} | ${row.wasm_stack / 1024} KiB |\n")
     }
     out.push("""
 
@@ -316,10 +361,9 @@ pub fn page(report: Report) -> str {
         | Revision | `${report.revision}` |
         | CPU | ${report.cpu}, ${report.threads} threads |
         | OS | ${report.os} |
-        | Go | `${report.go}` |
-        | Blood | `${report.blood}` |
+        | escape | built with `${report.blood}` |
+        | Pulumi ESC | `${report.reference}`, built with `${report.go}` |
         | WebAssembly | Node `${report.node}`, module of ${report.wasm_size / 1024} KiB |
-        | Reference | `${report.reference}` |
         | Samples | ${report.samples} for each engine |
 
         Generated by `blood run esc_harness.main -- bench --write` from [results.json](results.json); do not edit.
