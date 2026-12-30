@@ -237,8 +237,9 @@ priv fn check_value(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value:
     if is_never(accept) { return false }
     if depth >= 64 { return true }
     if g.values[value].unknown {
-        let check = Check { accept_root: root.clone(), value_root: g.values[value].schema.clone() }
-        return check_schema(g, mut diags, check, g.values[value].schema, accept, loc, depth)
+        let schema = schema_json(g.schemas, g.values[value].schema)
+        let check = Check { accept_root: root.clone(), value_root: schema.clone() }
+        return check_schema(g, mut diags, check, schema, accept, loc, depth)
     }
     let ref_ok = true
     if referenced(accept, root) is .Some(target) {
@@ -325,8 +326,9 @@ priv fn check_kind(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: 
             let prefix = branches_of(accept, "prefixItems")
             let rest = items_of(accept)
             for i in 0..items.len() {
-                let rule = if i < prefix.len() { prefix[i].clone() } else { rest.clone() }
-                if !check_value(g, mut diags, root, items[i], rule, depth + 1) { ok = false }
+                let fits = if i < prefix.len() { check_value(g, mut diags, root, items[i], prefix[i], depth + 1) }
+                    else { check_value(g, mut diags, root, items[i], rest, depth + 1) }
+                if !fits { ok = false }
             }
             ok
         },

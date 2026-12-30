@@ -207,7 +207,7 @@ pub fn s_record(names: Vec<str>, schemas: Vec<std.json.Value>, additional: Optio
         let properties = std.json.object()
         let required = Vec.with_capacity<std.json.Value>(names.len())
         for i in 0..names.len() {
-            properties.push(names[i], schemas[i].clone())
+            properties.push(names[i], schemas[i])
             required.push(std.json.Value.Str(names[i].clone()))
         }
         o.push("properties", std.json.ObjectBuilder.finish(move properties))
@@ -248,11 +248,10 @@ pub fn schema_kind(schema: std.json.Value) -> str {
 priv fn union(move candidates: Vec<std.json.Value>) -> std.json.Value {
     let kept = Vec.new<std.json.Value>()
     for candidate in move candidates {
-        if !is_never(candidate) { kept.push(candidate.clone()) }
+        if !is_never(candidate) { kept.push(move candidate) }
     }
-    if kept.is_empty() { return s_never() }
-    if kept.len() == 1 { return kept[0].clone() }
-    s_one_of(move kept)
+    if kept.len() > 1 { return s_one_of(move kept) }
+    kept.pop() ?? s_never()
 }
 
 priv fn union_branches(schema: std.json.Value) -> Vec<std.json.Value> {
@@ -331,6 +330,186 @@ pub fn merged_schema(base: std.json.Value, top: std.json.Value) -> std.json.Valu
         additional = if additional.is_none() { .Some(extra.to_owned()) } else { .Some(s_always()) }
     }
     s_record(names, schemas, additional)
+}
+
+// The schemas of expressions and values are nodes in one array, referring to each
+// other by index. A node never changes once added, so values share them instead of
+// copying whole trees.
+
+/// Index of `schema.Always`, which every array of nodes starts with.
+pub const ALWAYS: u64 = 0u64
+
+pub enum SchemaNode {
+    // A provider's schema, or `Always`, as it stands.
+    Json(std.json.Value),
+    Type(str),
+    Const { kind: str, value: std.json.Value },
+    Array(u64),
+    // `schema.Tuple`, which admits no further elements.
+    Tuple(Vec<u64>),
+    // `schema.Record`: every property is required, and `names` are sorted.
+    Record { names: Vec<str>, ids: Vec<u64>, additional: Option<u64> },
+}
+
+/// The kind a node's `type` names, or nothing.
+pub fn schema_node_type(nodes: Vec<SchemaNode>, id: u64) -> str {
+    match nodes[id] {
+        .Json(json) => schema_kind(json),
+        .Type(kind) => kind.clone(),
+        .Const { kind, .. } => kind.clone(),
+        .Array(_) | .Tuple(_) => "array",
+        .Record { .. } => "object",
+    }
+}
+
+/// The whole schema at `id`, for what reads one as JSON.
+pub fn schema_json(nodes: Vec<SchemaNode>, id: u64) -> std.json.Value {
+    match nodes[id] {
+        .Json(json) => json.clone(),
+        .Type(kind) => s_type(kind),
+        .Const { kind, value } => s_const(kind, value),
+        .Array(items) => s_array(schema_json(nodes, items)),
+        .Tuple(ids) => {
+            let prefix = Vec.with_capacity<std.json.Value>(ids.len())
+            for i in 0..ids.len() { prefix.push(schema_json(nodes, ids[i])) }
+            s_tuple(move prefix)
+        },
+        .Record { names, ids, additional } => {
+            let schemas = Vec.with_capacity<std.json.Value>(ids.len())
+            for i in 0..ids.len() { schemas.push(schema_json(nodes, ids[i])) }
+            let extra: Option<std.json.Value> = .None
+            if additional is .Some(rest) { extra = .Some(schema_json(nodes, rest)) }
+            s_record(names, schemas, extra)
+        },
+    }
+}
+
+/// Writes what `schema_json` would build, without building it.
+pub fn write_schema_node(mut out: std.json.Writer, nodes: Vec<SchemaNode>, id: u64) {
+    match nodes[id] {
+        .Json(json) => out.value(json),
+        .Type(kind) => {
+            out.begin_object()
+            out.field_str("type", kind)
+            out.end_object()
+        },
+        .Const { kind, value } => {
+            out.begin_object()
+            out.field_str("type", kind)
+            out.key("const")
+            out.value(value)
+            out.end_object()
+        },
+        .Array(items) => {
+            out.begin_object()
+            out.field_str("type", "array")
+            out.key("items")
+            write_schema_node(mut out, nodes, items)
+            out.end_object()
+        },
+        .Tuple(ids) => {
+            out.begin_object()
+            out.field_str("type", "array")
+            if !ids.is_empty() {
+                out.key("prefixItems")
+                out.begin_array()
+                for i in 0..ids.len() { write_schema_node(mut out, nodes, ids[i]) }
+                out.end_array()
+            }
+            out.key("items")
+            out.bool(false)
+            out.end_object()
+        },
+        .Record { names, ids, additional } => {
+            out.begin_object()
+            out.field_str("type", "object")
+            if !names.is_empty() {
+                out.key("properties")
+                out.begin_object()
+                for i in 0..names.len() {
+                    out.key(names[i])
+                    write_schema_node(mut out, nodes, ids[i])
+                }
+                out.end_object()
+                out.key("required")
+                out.begin_array()
+                for i in 0..names.len() { out.str(names[i]) }
+                out.end_array()
+            }
+            if additional is .Some(extra) {
+                out.key("additionalProperties")
+                write_schema_node(mut out, nodes, extra)
+            }
+            out.end_object()
+        },
+    }
+}
+
+/// `s_property` of the node at `id`.
+pub fn schema_node_property(nodes: Vec<SchemaNode>, id: u64, name: str) -> std.json.Value {
+    if nodes[id] is .Json(json) { return s_property(json, name) }
+    s_property(schema_json(nodes, id), name)
+}
+
+pub fn add_schema_node(mut nodes: Vec<SchemaNode>, move node: SchemaNode) -> u64 {
+    nodes.push(move node)
+    nodes.len() - 1
+}
+
+/// `merged_schema` of two nodes.
+pub fn merged_schema_node(mut nodes: Vec<SchemaNode>, base: u64, top: u64) -> u64 {
+    let below_names = Vec.new<str>()
+    let below = Vec.new<u64>()
+    let below_extra: Option<u64> = .None
+    if nodes[base] is .Record { names, ids, additional } {
+        below_names = names.clone()
+        below = ids.clone()
+        below_extra = additional
+    }
+    let above_names = Vec.new<str>()
+    let above = Vec.new<u64>()
+    let above_extra: Option<u64> = .None
+    if nodes[top] is .Record { names, ids, additional } {
+        above_names = names.clone()
+        above = ids.clone()
+        above_extra = additional
+    }
+    if !(nodes[base] is .Record { .. }) || !(nodes[top] is .Record { .. }) {
+        if schema_node_type(nodes, top) != "object" || schema_node_type(nodes, base) != "object" { return top }
+        let merged = merged_schema(schema_json(nodes, base), schema_json(nodes, top))
+        return add_schema_node(mut nodes, .Json(move merged))
+    }
+    let names = Vec.new<str>()
+    let ids = Vec.new<u64>()
+    let i = 0u64
+    let j = 0u64
+    while i < below.len() || j < above.len() {
+        let order = if i == below.len() { Ordering.Greater }
+            else if j == above.len() { Ordering.Less }
+            else { std.text.cmp(below_names[i], above_names[j]) }
+        match order {
+            .Less => {
+                names.push(below_names[i].clone())
+                ids.push(below[i])
+                i = i + 1
+            },
+            .Greater => {
+                names.push(above_names[j].clone())
+                ids.push(above[j])
+                j = j + 1
+            },
+            .Equal => {
+                names.push(below_names[i].clone())
+                ids.push(merged_schema_node(mut nodes, below[i], above[j]))
+                i = i + 1
+                j = j + 1
+            },
+        }
+    }
+    let additional = if below_extra.is_none() { above_extra }
+        else if above_extra.is_none() { below_extra }
+        else { Option.Some(ALWAYS) }
+    add_schema_node(mut nodes, .Record { names: move names, ids: move ids, additional })
 }
 
 /// Why a schema cannot be compiled, as `Schema.Compile` reports it.

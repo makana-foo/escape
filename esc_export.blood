@@ -242,7 +242,8 @@ priv fn write_builtin(mut out: std.json.Writer, g: Graph, x: u64, node: u64, env
 priv fn write_expr_head(mut out: std.json.Writer, g: Graph, x: u64, environment: str, depth: u64) {
     out.key("range")
     write_range(mut out, g, expr_span(g, x), environment)
-    write_schema(mut out, "schema", g.exprs[x].schema)
+    out.key("schema")
+    write_schema_node(mut out, g.schemas, g.exprs[x].schema)
     if g.exprs[x].base is .Some(below) && depth < 128 {
         out.key("base")
         write_expr(mut out, g, g.values[below].def, environment, depth + 1)
@@ -412,16 +413,18 @@ priv fn write_environment(mut out: std.json.Writer, mut run: Outcome, value: u64
         out.key("properties")
         write_properties(mut out, mut run.graph, value, name)
     }
-    let schema = run.graph.values[value].schema.clone()
+    let schema = run.graph.values[value].schema
     if run.graph.values[value].base is .Some(below) {
-        schema = merged_schema(run.graph.values[below].schema, schema)
+        schema = merged_schema_node(mut run.graph.schemas, run.graph.values[below].schema, schema)
     }
-    write_schema(mut out, "schema", schema)
+    out.key("schema")
+    write_schema_node(mut out, run.graph.schemas, schema)
     out.key("executionContext")
     out.begin_object()
     out.key("properties")
     write_properties(mut out, mut run.graph, run.context, name)
-    write_schema(mut out, "schema", run.graph.values[run.context].schema)
+    out.key("schema")
+    write_schema_node(mut out, run.graph.schemas, run.graph.values[run.context].schema)
     out.end_object()
     out.end_object()
 }

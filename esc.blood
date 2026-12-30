@@ -16,7 +16,8 @@ pub struct Expr {
     node: Option<u64>,
     path: str,
     base: Option<u64>,
-    schema: std.json.Value,
+    // Index into `Graph.schemas`.
+    schema: u64,
     state: ExprState = .Declared,
     secret: bool = false,
     value: Option<u64> = .None,
@@ -44,7 +45,7 @@ pub enum Data {
 pub struct Value {
     def: u64,
     base: Option<u64> = .None,
-    schema: std.json.Value,
+    schema: u64,
     unknown: bool = false,
     rotate_only: bool = false,
     secret: bool = false,
@@ -59,6 +60,7 @@ pub struct Graph {
     ast: Ast,
     exprs: Vec<Expr>,
     values: Vec<Value>,
+    schemas: Vec<SchemaNode>,
 }
 
 struct Context {
@@ -135,6 +137,8 @@ priv fn new_expr(mut r: Run, move expr: Expr) -> u64 {
     r.g.exprs.len() - 1
 }
 
+priv fn new_schema(mut r: Run, move node: SchemaNode) -> u64 { add_schema_node(mut r.g.schemas, move node) }
+
 pub fn expr_span(g: Graph, expr: u64) -> Option<Span> {
     let node = g.exprs[expr].node ?? { return .None }
     g.ast.nodes[node].span
@@ -190,6 +194,7 @@ pub fn own_member(g: Graph, value: u64, key: str) -> Option<u64> {
 pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
     let out = Vec.new<str>()
     if g.values[value].data is .Object { keys, .. } {
+        out.reserve(keys.len())
         for i in 0..keys.len() { out.push(keys[i].clone()) }
     } else {
         return out
@@ -199,7 +204,7 @@ pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
         let added = false
         let own = out.len()
         for key in move below {
-            if own_member(g, value, key).is_none() { out.push(key.clone()); added = true }
+            if own_member(g, value, key).is_none() { out.push(move key); added = true }
         }
         if added { out.sort() }
     }
@@ -228,13 +233,14 @@ priv fn property(mut r: Run, value: u64, node: Option<u64>, key: str, depth: u64
         return property(mut r, base, node, key, depth + 1)
     }
     if !r.g.values[value].unknown || depth >= 64 { return .None }
-    let schema = s_property(r.g.values[value].schema, key)
+    let found = schema_node_property(r.g.schemas, r.g.values[value].schema, key)
+    let schema = new_schema(mut r, .Json(move found))
     let base: Option<u64> = .None
     if r.g.values[value].base is .Some(below) { base = property(mut r, below, node, key, depth + 1) }
     let def = new_expr(mut r, Expr {
-        kind: .Access, node, path: key.clone(), base, schema: schema.clone(), state: .Done, receiver: value,
+        kind: .Access, node, path: key.clone(), base, schema, state: .Done, receiver: value,
     })
-    .Some(new_value(mut r, Value { def, base, schema: move schema, unknown: true }))
+    .Some(new_value(mut r, Value { def, base, schema, unknown: true }))
 }
 
 priv fn contains_unknowns(g: Graph, value: u64) -> bool {
@@ -367,25 +373,32 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
     let secret = all || r.g.exprs[def].secret || (!source.secret_paths.is_empty() && source.secret_paths.contains(path))
     let unknown = !source.unknown_paths.is_empty() && source.unknown_paths.contains(path)
     match json {
-        .Null => new_value(mut r, Value { def, schema: if unknown { s_always() } else { s_type("null") }, secret, unknown }),
-        .Bool(truth) => new_value(mut r, Value {
-            def, schema: s_const("boolean", json), secret, data: .Bool(truth),
-        }),
-        .Number(_) => new_value(mut r, Value {
-            def, schema: s_const("number", json), secret, data: .Number(json.encode()),
-        }),
-        .Str(text) => new_value(mut r, Value {
-            def, schema: s_const("string", json), secret, data: .Str(text.clone()),
-        }),
+        .Null => {
+            let schema = if unknown { ALWAYS } else { new_schema(mut r, .Type("null")) }
+            new_value(mut r, Value { def, schema, secret, unknown })
+        },
+        .Bool(truth) => {
+            let schema = new_schema(mut r, .Const { kind: "boolean", value: json.clone() })
+            new_value(mut r, Value { def, schema, secret, data: .Bool(truth) })
+        },
+        .Number(_) => {
+            let schema = new_schema(mut r, .Const { kind: "number", value: json.clone() })
+            new_value(mut r, Value { def, schema, secret, data: .Number(json.encode()) })
+        },
+        .Str(text) => {
+            let schema = new_schema(mut r, .Const { kind: "string", value: json.clone() })
+            new_value(mut r, Value { def, schema, secret, data: .Str(text.clone()) })
+        },
         .List(items) => {
             let ids = Vec.with_capacity<u64>(items.len())
-            let schemas = Vec.with_capacity<std.json.Value>(items.len())
+            let schemas = Vec.with_capacity<u64>(items.len())
             for i in 0..items.len() {
                 let child = unexport(mut r, items[i], def, "$path[$i]", source, all)
-                schemas.push(r.g.values[child].schema.clone())
+                schemas.push(r.g.values[child].schema)
                 ids.push(child)
             }
-            new_value(mut r, Value { def, schema: s_tuple(move schemas), secret, data: .List(move ids) })
+            let schema = new_schema(mut r, .Tuple(move schemas))
+            new_value(mut r, Value { def, schema, secret, data: .List(move ids) })
         },
         .Object { keys, values } => {
             let order = Vec.with_capacity<u64>(keys.len())
@@ -393,21 +406,21 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
             order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
             let names = Vec.with_capacity<str>(keys.len())
             let ids = Vec.with_capacity<u64>(keys.len())
-            let schemas = Vec.with_capacity<std.json.Value>(keys.len())
+            let schemas = Vec.with_capacity<u64>(keys.len())
             for i in order {
                 // A repeated member keeps its last value.
                 if !names.is_empty() && names[names.len() - 1] == keys[i] {
                     let _ = names.pop() ?? ""
                     let _ = ids.pop() ?? 0u64
-                    let _ = schemas.pop() ?? s_never()
+                    let _ = schemas.pop() ?? ALWAYS
                 }
                 let child = unexport(mut r, values[i], def, property_path(path, keys[i]), source, all)
-                schemas.push(r.g.values[child].schema.clone())
+                schemas.push(r.g.values[child].schema)
                 ids.push(child)
                 names.push(keys[i].clone())
             }
-            let schema = s_record(names, schemas, .None)
-            new_value(mut r, Value { def, schema: move schema, secret, data: .Object { keys: move names, ids: move ids } })
+            let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
+            new_value(mut r, Value { def, schema, secret, data: .Object { keys: move names, ids: move ids } })
         },
     }
 }
@@ -489,8 +502,8 @@ priv fn merge(mut r: Run, value: u64, base: Option<u64>, depth: u64) {
             merge(mut r, members[i], inherited, depth + 1)
         }
     }
-    let schema = merged_schema(r.g.values[under].schema, r.g.values[value].schema)
-    r.g.values[value].schema = move schema
+    let schema = merged_schema_node(mut r.g.schemas, r.g.values[under].schema, r.g.values[value].schema)
+    r.g.values[value].schema = schema
 }
 
 priv fn copy_value(mut r: Run, value: u64, mut memo: Map<u64, u64>, depth: u64) -> u64 {
@@ -523,11 +536,13 @@ priv fn copy_value(mut r: Run, value: u64, mut memo: Map<u64, u64>, depth: u64) 
         base = .Some(copy_value(mut r, below, mut memo, depth + 1))
     }
     let out = new_value(mut r, Value {
-        def: r.g.values[value].def, base, schema: r.g.values[value].schema.clone(),
+        def: r.g.values[value].def, base, schema: r.g.values[value].schema,
         unknown: r.g.values[value].unknown, secret: r.g.values[value].secret,
         final: r.g.values[value].final, data: move data,
     })
-    memo.insert(value, out)
+    // Nothing below the value being copied can refer back to it, and a memo
+    // that is never written to costs nothing.
+    if depth != 0 { memo.insert(value, out) }
     out
 }
 
@@ -536,17 +551,17 @@ priv fn copy(mut r: Run, value: u64) -> u64 {
     copy_value(mut r, value, mut memo, 0)
 }
 
-priv fn literal_schema(kind: NodeKind, text: str) -> std.json.Value {
+priv fn literal_schema(kind: NodeKind, move text: str) -> SchemaNode {
     match kind {
-        .Null => s_type("null"),
-        .Bool => s_const("boolean", std.json.Value.Bool(text == "true")),
-        .Number => s_const("number", std.json.Value.parse(text) ?? std.json.Value.Str(text.clone())),
-        _ => s_const("string", std.json.Value.Str(text.clone())),
+        .Null => .Type("null"),
+        .Bool => .Const { kind: "boolean", value: std.json.Value.Bool(text == "true") },
+        .Number => .Const { kind: "number", value: std.json.Value.parse(text) ?? std.json.Value.Str(text.clone()) },
+        _ => .Const { kind: "string", value: std.json.Value.Str(move text) },
     }
 }
 
 priv fn missing_expr(mut r: Run, path: str, base: Option<u64>) -> u64 {
-    new_expr(mut r, Expr { kind: .Missing, node: .None, path: path.clone(), base, schema: s_always() })
+    new_expr(mut r, Expr { kind: .Missing, node: .None, path: path.clone(), base, schema: ALWAYS })
 }
 
 priv fn declare_operand(mut r: Run, operand: Option<u64>, depth: u64) -> u64 {
@@ -566,17 +581,17 @@ priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, d
     let secret_child = false
     let schema = match kind {
         .Null | .Bool | .Number | .Str => {
-            let schema = literal_schema(kind, r.g.ast.text_of(node))
+            let schema = add_schema_node(mut r.g.schemas, literal_schema(kind, r.g.ast.text_of(node).to_owned()))
             return new_expr(mut r, Expr { kind: .Literal, node: syntax, path: path.clone(), base, schema })
         },
-        .Interpolate => s_type("string"),
-        .Symbol => s_always(),
+        .Interpolate => new_schema(mut r, .Type("string")),
+        .Symbol => ALWAYS,
         .Array => {
             for i in 0..r.g.ast.count(node) {
                 let element = r.g.ast.element(node, i)
                 items.push(declare(mut r, "$path[$i]", .Some(element), .None, depth + 1))
             }
-            s_array(s_always())
+            new_schema(mut r, .Array(ALWAYS))
         },
         .Object => {
             let count = r.g.ast.count(node)
@@ -604,14 +619,14 @@ priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, d
                 items.push(declare(mut r, join_key(path, key), .Some(value), inherited, depth + 1))
                 names.push(move key)
             }
-            s_open_object()
+            new_schema(mut r, .Record { names: [], ids: [], additional: .Some(ALWAYS) })
         },
         .Secret => {
             let plain = r.g.ast.operand(node, 0)
             let operand = if plain.is_some() { plain } else { r.g.ast.operand(node, 1) }
             items.push(declare_operand(mut r, operand, depth))
             secret_child = true
-            s_type("string")
+            new_schema(mut r, .Type("string"))
         },
         _ => {
             for i in 0..r.g.ast.count(node) {
@@ -619,10 +634,13 @@ priv fn declare(mut r: Run, path: str, syntax: Option<u64>, base: Option<u64>, d
                 items.push(declare_operand(mut r, operand, depth))
             }
             match kind {
-                .Concat => s_array(s_always()),
-                .Split => s_array(s_type("string")),
-                .FromBase64 | .Join | .ToBase64 | .ToJson | .ToYaml | .ToString => s_type("string"),
-                _ => s_always(),
+                .Concat => new_schema(mut r, .Array(ALWAYS)),
+                .Split => {
+                    let text = new_schema(mut r, .Type("string"))
+                    new_schema(mut r, .Array(text))
+                },
+                .FromBase64 | .Join | .ToBase64 | .ToJson | .ToYaml | .ToString => new_schema(mut r, .Type("string")),
+                _ => ALWAYS,
             }
         },
     }
@@ -672,7 +690,7 @@ priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_on
 }
 
 priv fn unknown_value(mut r: Run, def: u64) -> u64 {
-    new_value(mut r, Value { def, schema: s_always(), unknown: true })
+    new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
 }
 
 priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only: bool) -> u64 needs { Providers } {
@@ -682,18 +700,18 @@ priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotat
         let path = r.g.exprs[x].path.clone()
         let base = r.g.exprs[x].base
         let def = missing_expr(mut r, path, base)
-        return new_value(mut r, Value { def, schema: s_always(), unknown: true, rotate_only: true })
+        return new_value(mut r, Value { def, schema: ALWAYS, unknown: true, rotate_only: true })
     }
     let base = r.g.exprs[x].base
     if base is .Some(below) && r.g.values[below].final {
         let span = expr_span(r.g, x)
         let path = node_path(r.g, x)
         r.diags.push(Diag { severity: 2, summary: "cannot override final value", span, path: move path })
-        r.g.exprs[x].schema = r.g.values[below].schema.clone()
+        r.g.exprs[x].schema = r.g.values[below].schema
         return below
     }
     let out = match r.g.exprs[x].kind {
-        .Missing => new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone(), unknown: true }),
+        .Missing => new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema, unknown: true }),
         .Literal => literal(mut r, x),
         .Access => unknown_value(mut r, x),
         .Node => builtin(mut r, ctx, x, accept, rotate_only),
@@ -701,7 +719,7 @@ priv fn evaluate_new(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotat
     if rotate_only { r.g.values[out].rotate_only = true }
     if r.g.exprs[x].secret { r.g.values[out].secret = true }
     merge(mut r, out, r.g.exprs[x].base, 0)
-    r.g.exprs[x].schema = r.g.values[out].schema.clone()
+    r.g.exprs[x].schema = r.g.values[out].schema
     out
 }
 
@@ -713,7 +731,7 @@ priv fn literal(mut r: Run, x: u64) -> u64 {
         .Str => Data.Str(r.g.ast.text_of(node).to_owned()),
         _ => Data.Null,
     }
-    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone(), data: move data })
+    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema, data: move data })
 }
 
 priv fn node_kind(g: Graph, x: u64) -> NodeKind {
@@ -736,27 +754,28 @@ priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_onl
         .Array => {
             let elements = r.g.exprs[x].items.clone()
             let ids = Vec.with_capacity<u64>(elements.len())
-            let schemas = Vec.with_capacity<std.json.Value>(elements.len())
+            let schemas = Vec.with_capacity<u64>(elements.len())
             for i in 0..elements.len() {
                 let child = evaluate(mut r, ctx, elements[i], s_item(accept, i), rotate_only)
-                schemas.push(r.g.values[child].schema.clone())
+                schemas.push(r.g.values[child].schema)
                 ids.push(child)
             }
-            new_value(mut r, Value { def: x, schema: s_tuple(move schemas), data: .List(move ids) })
+            let schema = new_schema(mut r, .Tuple(move schemas))
+            new_value(mut r, Value { def: x, schema, data: .List(move ids) })
         },
         .Object => {
             let names = r.g.exprs[x].keys.clone()
             let members = r.g.exprs[x].items.clone()
             let ids = Vec.with_capacity<u64>(members.len())
-            let schemas = Vec.with_capacity<std.json.Value>(members.len())
+            let schemas = Vec.with_capacity<u64>(members.len())
             for i in 0..members.len() {
                 let (inner, only) = member_accept(accept, rotate_only, names[i])
                 let child = evaluate(mut r, ctx, members[i], inner, only)
-                schemas.push(r.g.values[child].schema.clone())
+                schemas.push(r.g.values[child].schema)
                 ids.push(child)
             }
-            let schema = s_record(names, schemas, .None)
-            new_value(mut r, Value { def: x, schema: move schema, data: .Object { keys: move names, ids: move ids } })
+            let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
+            new_value(mut r, Value { def: x, schema, data: .Object { keys: move names, ids: move ids } })
         },
         .Secret => secret(mut r, ctx, x),
         .Open => open(mut r, ctx, x),
@@ -784,7 +803,7 @@ priv fn builtin(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_onl
 
 // A builtin's value before its operands are known, typed by the expression.
 priv fn result(mut r: Run, x: u64) -> u64 {
-    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema.clone() })
+    new_value(mut r, Value { def: x, schema: r.g.exprs[x].schema })
 }
 
 priv fn unknown_result(mut r: Run, value: u64) -> u64 {
@@ -817,11 +836,11 @@ priv fn interpolate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
 // Resolves one property access of `x` to a private copy of the value.
 priv fn access_value(mut r: Run, ctx: u64, x: u64, part: u64, accept: std.json.Value) -> u64 needs { Providers } {
     let node = r.g.exprs[x].node ?? { return unknown_value(mut r, x) }
+    // Copied because following it can import, which adds to the syntax tree.
     let accessors = r.g.ast.part(node, part).access.clone()
-    let spans = r.g.ast.part(node, part).spans.clone()
     while r.g.exprs[x].access.len() <= part { r.g.exprs[x].access.push(Vec.new<u64>()) }
     r.g.exprs[x].access[part] = Vec.filled<u64>(accessors.len(), std.u64.MAX)
-    let walk = Walk { ctx, x, part, node: .Some(node), accessors: move accessors, spans: move spans }
+    let walk = Walk { ctx, x, part, node, accessors: move accessors }
     let found = expr_access(mut r, walk, accept)
     let out = copy(mut r, found)
     r.g.values[out].def = x
@@ -832,9 +851,8 @@ struct Walk {
     ctx: u64,
     x: u64,
     part: u64,
-    node: Option<u64>,
+    node: u64,
     accessors: Vec<Accessor>,
-    spans: Vec<Option<Span>>,
 }
 
 priv fn resolve(mut r: Run, walk: Walk, at: u64, value: u64) {
@@ -842,19 +860,20 @@ priv fn resolve(mut r: Run, walk: Walk, at: u64, value: u64) {
 }
 
 priv fn error_at(mut r: Run, walk: Walk, at: u64, move summary: str) {
-    accessor_error(mut r, walk.node, walk.spans[at], move summary)
+    let span = r.g.ast.part(walk.node, walk.part).spans[at]
+    accessor_error(mut r, .Some(walk.node), span, move summary)
 }
 
 priv fn literal_def(mut r: Run, node: Option<u64>) -> u64 {
-    new_expr(mut r, Expr { kind: .Literal, node, path: "", base: .None, schema: s_always(), state: .Done })
+    new_expr(mut r, Expr { kind: .Literal, node, path: "", base: .None, schema: ALWAYS, state: .Done })
 }
 
 // Resolves the remaining accessors to unknown values.
 priv fn invalid(mut r: Run, walk: Walk, start: u64) -> u64 {
     let last = 0u64
     for i in start..walk.accessors.len() {
-        let def = literal_def(mut r, walk.node)
-        last = new_value(mut r, Value { def, schema: s_always(), unknown: true })
+        let def = literal_def(mut r, .Some(walk.node))
+        last = new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
         resolve(mut r, walk, i, last)
     }
     last
@@ -911,7 +930,9 @@ priv fn unknown_property(mut r: Run, walk: Walk, at: u64, key: str, candidates: 
 
 priv fn is_object_value(g: Graph, value: u64) -> bool {
     if g.values[value].unknown {
-        return is_always(g.values[value].schema) || schema_kind(g.values[value].schema) == "object"
+        let id = g.values[value].schema
+        if g.schemas[id] is .Json(json) && is_always(json) { return true }
+        return schema_node_type(g.schemas, id) == "object"
     }
     g.values[value].data is .Object { .. }
 }
@@ -974,7 +995,7 @@ priv fn expr_access(mut r: Run, walk: Walk, accept: std.json.Value) -> u64 needs
             return walk_value(mut r, walk, found, at)
         }
         let step = new_value(mut r, Value {
-            def: receiver, base: r.g.exprs[receiver].base, schema: r.g.exprs[receiver].schema.clone(),
+            def: receiver, base: r.g.exprs[receiver].base, schema: r.g.exprs[receiver].schema,
         })
         resolve(mut r, walk, at, step)
         at = at + 1
@@ -989,9 +1010,9 @@ priv fn environment_access(mut r: Run, walk: Walk) -> u64 needs { Providers } {
     let environment = object_key(mut r, walk, 2)
     let owner = project ?? { return invalid(mut r, walk, 0) }
     let name = environment ?? { return invalid(mut r, walk, 0) }
-    let imported = evaluate_import(mut r, walk.ctx, walk.node, "$owner/$name") ?? {
+    let imported = evaluate_import(mut r, walk.ctx, .Some(walk.node), "$owner/$name") ?? {
         let def = missing_expr(mut r, "", .None)
-        new_value(mut r, Value { def, schema: s_always(), unknown: true })
+        new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
     }
     let inner = wrap(mut r, walk.x, name, imported)
     let projects = wrap(mut r, walk.x, owner, inner)
@@ -1006,10 +1027,10 @@ priv fn wrap(mut r: Run, def: u64, key: str, child: u64) -> u64 {
     keys.push(key.clone())
     let ids = Vec.new<u64>()
     ids.push(child)
-    let schemas = Vec.new<std.json.Value>()
-    schemas.push(r.g.values[child].schema.clone())
-    let schema = s_record(keys, schemas, .None)
-    new_value(mut r, Value { def, schema: move schema, data: .Object { keys: move keys, ids: move ids } })
+    let schemas = Vec.new<u64>()
+    schemas.push(r.g.values[child].schema)
+    let schema = new_schema(mut r, .Record { names: keys.clone(), ids: move schemas, additional: .None })
+    new_value(mut r, Value { def, schema, data: .Object { keys: move keys, ids: move ids } })
 }
 
 priv fn walk_value(mut r: Run, walk: Walk, start: u64, from: u64) -> u64 {
@@ -1017,7 +1038,7 @@ priv fn walk_value(mut r: Run, walk: Walk, start: u64, from: u64) -> u64 {
     let at = from
     while at < walk.accessors.len() {
         if r.g.values[receiver].unknown {
-            return walk_unknown(mut r, walk, r.g.values[receiver].schema.clone(), at)
+            return walk_unknown(mut r, walk, schema_json(r.g.schemas, r.g.values[receiver].schema), at)
         }
         if r.g.values[receiver].data is .List(items) {
             let count = items.len()
@@ -1065,8 +1086,9 @@ priv fn walk_unknown(mut r: Run, walk: Walk, move schema: std.json.Value, from: 
                 return invalid(mut r, walk, at)
             }
         }
-        let def = literal_def(mut r, walk.node)
-        out = new_value(mut r, Value { def, schema: schema.clone(), unknown: true })
+        let def = literal_def(mut r, .Some(walk.node))
+        let id = new_schema(mut r, .Json(schema.clone()))
+        out = new_value(mut r, Value { def, schema: id, unknown: true })
         resolve(mut r, walk, at, out)
     }
     out
@@ -1109,21 +1131,22 @@ priv fn operand_text(g: Graph, x: u64, at: u64) -> Option<str> {
 }
 
 priv fn open(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
-    let out = new_value(mut r, Value { def: x, schema: s_always() })
+    let out = new_value(mut r, Value { def: x, schema: ALWAYS })
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let loaded = true
     let loading = try { Providers.schema(provider)? }
     match loading {
         .Ok(schema) => {
             r.g.exprs[x].input_schema = schema.inputs.clone()
-            r.g.exprs[x].schema = schema.outputs.clone()
+            let outputs = new_schema(mut r, .Json(schema.outputs.clone()))
+            r.g.exprs[x].schema = outputs
         },
         .Err(e) => {
             expr_error(mut r, x, e.message.clone())
             loaded = false
         },
     }
-    r.g.values[out].schema = r.g.exprs[x].schema.clone()
+    r.g.values[out].schema = r.g.exprs[x].schema
     let operand = r.g.exprs[x].items[1]
     let accept = r.g.exprs[x].input_schema.clone()
     let (inputs, ok) = typed(mut r, ctx, operand, accept, false)
@@ -1145,7 +1168,7 @@ priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
 }
 
 priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
-    let out = new_value(mut r, Value { def: x, schema: s_always() })
+    let out = new_value(mut r, Value { def: x, schema: ALWAYS })
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let loaded = true
     let loading = try { Providers.rotator(provider)? }
@@ -1156,14 +1179,15 @@ priv fn rotate(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
             branches.push(schema.state.clone())
             branches.push(s_type("null"))
             r.g.exprs[x].state_schema = s_one_of(move branches)
-            r.g.exprs[x].schema = schema.outputs.clone()
+            let outputs = new_schema(mut r, .Json(schema.outputs.clone()))
+            r.g.exprs[x].schema = outputs
         },
         .Err(e) => {
             expr_error(mut r, x, e.message.clone())
             loaded = false
         },
     }
-    r.g.values[out].schema = r.g.exprs[x].schema.clone()
+    r.g.values[out].schema = r.g.exprs[x].schema
     let doc_path = node_path(r.g, x)
     let inputs_expr = r.g.exprs[x].items[1]
     let state_expr = r.g.exprs[x].items[2]
@@ -1271,8 +1295,9 @@ priv fn split(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
             parts = text.split(separator)
         }
         let ids = Vec.with_capacity<u64>(parts.len())
+        let schema = new_schema(mut r, .Type("string"))
         for part in move parts {
-            ids.push(new_value(mut r, Value { def: x, schema: s_type("string"), data: .Str(part.clone()) }))
+            ids.push(new_value(mut r, Value { def: x, schema, data: .Str(move part) }))
         }
         r.g.values[out].data = .List(move ids)
     }
@@ -1298,7 +1323,7 @@ priv fn adopt(mut r: Run, x: u64, inner: u64) -> u64 {
         .List(items) => Data.List(items.clone()),
         .Object { keys, ids } => Data.Object { keys: keys.clone(), ids: ids.clone() },
     }
-    new_value(mut r, Value { def: x, schema: r.g.values[inner].schema.clone(), data: move data })
+    new_value(mut r, Value { def: x, schema: r.g.values[inner].schema, data: move data })
 }
 
 priv fn validate_builtin(mut r: Run, ctx: u64, x: u64) -> u64 needs { Providers } {
@@ -1477,7 +1502,7 @@ priv fn named_def(mut r: Run, name: str) -> u64 {
     parts.push(Part { text: "", access: move access, spans: move spans })
     let node = r.g.ast.add_parts(.Symbol, .None, ROOT_PATH, move parts)
     new_expr(mut r, Expr {
-        kind: .Node, node: .Some(node), path: "", base: .None, schema: s_always(),
+        kind: .Node, node: .Some(node), path: "", base: .None, schema: ALWAYS,
     })
 }
 
@@ -1499,17 +1524,17 @@ priv fn evaluate_imports(mut r: Run, ctx: u64) needs { Providers } {
     }
     names.sort()
     let ids = Vec.with_capacity<u64>(names.len())
-    let schemas = Vec.with_capacity<std.json.Value>(names.len())
+    let schemas = Vec.with_capacity<u64>(names.len())
     for name in names {
         let id = mine.lookup(name.clone()) ?? 0u64
-        schemas.push(r.g.values[id].schema.clone())
+        schemas.push(r.g.values[id].schema)
         ids.push(id)
     }
-    let schema = s_record(names, schemas, .None)
+    let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
     let def = named_def(mut r, "imports")
-    r.g.exprs[def].schema = schema.clone()
+    r.g.exprs[def].schema = schema
     r.g.exprs[def].state = .Done
-    let value = new_value(mut r, Value { def, schema: move schema, data: .Object { keys: move names, ids: move ids } })
+    let value = new_value(mut r, Value { def, schema, data: .Object { keys: move names, ids: move ids } })
     r.g.exprs[def].value = .Some(value)
     r.contexts[ctx].my_imports = value
 }
@@ -1553,8 +1578,9 @@ priv fn evaluate_context(mut r: Run, ctx: u64) -> u64 needs { Providers } {
         }
     }
     let node = r.g.ast.add(Node { kind: .Object })
+    let schema = new_schema(mut r, .Record { names: [], ids: [], additional: .Some(ALWAYS) })
     let root = new_expr(mut r, Expr {
-        kind: .Node, node: .Some(node), path: "<$name>", base, schema: s_open_object(),
+        kind: .Node, node: .Some(node), path: "<$name>", base, schema,
         items: move items, keys: move names,
     })
     r.contexts[ctx].root = root
@@ -1597,7 +1623,9 @@ priv fn canonical_path(requested: str) -> str {
 /// Evaluates, checks or rotates the environment `source` defines. Imports are
 /// looked up in `environments`, a map of name to definition.
 pub fn evaluate_environment(source: str, name: str, environments: std.json.Value, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers } {
-    let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>() }
+    let schemas = Vec.new<SchemaNode>()
+    schemas.push(.Json(s_always()))
+    let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>(), schemas: move schemas }
     let r = Run {
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         environments: environments.clone(), context: context.clone(), validating: mode.checking,
@@ -1624,6 +1652,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
             ast: std.mem.replace(mut r.g.ast, Ast.new()),
             exprs: std.mem.take(mut r.g.exprs),
             values: std.mem.take(mut r.g.values),
+            schemas: std.mem.take(mut r.g.schemas),
         },
         name: name.clone(), value, context: my_context, root,
         diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),

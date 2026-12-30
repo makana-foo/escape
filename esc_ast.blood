@@ -713,6 +713,9 @@ pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Optio
         return .None
     }
     ast.files.push(name.clone())
+    // Close to one node, and one path, for each node of the YAML tree.
+    ast.nodes.reserve(tree.nodes.len())
+    ast.paths.reserve(tree.nodes.len())
     let r = Reader { lines: lines_of(source), file: ast.files.len() - 1, diags: [] }
     let readable = decodable(tree, tree.root, 0)
     if readable { parse_environment(mut r, mut ast, tree, mut decl) }
