@@ -43,7 +43,54 @@ priv fn ratio_label(ratio: f64) -> str {
     if ratio < 0.01 { "<0.01×" }
     else if ratio >= 0.995 && ratio < 1.0 { "<1.0×" }
     else if ratio < 1.0 { "${std.text.fmt_f64_fixed(ratio, 2)}×" }
+    else if ratio > 1.0 && ratio < 1.05 { ">1.0×" }
     else { times(ratio) }
+}
+
+priv fn savings_label(savings: f64) -> str {
+    if savings == 0.0 { return "0%" }
+    let amount = if savings < 0.0 { -savings } else { savings }
+    let percent = if amount < 0.1 { "<0.1%" } else { "${std.text.fmt_f64_fixed(amount, 1)}%" }
+    if savings < 0.0 { "$percent more" } else { percent }
+}
+
+@derive(Copy)
+enum Metric { Time, Memory, Size }
+
+priv fn Metric.heading(metric: Metric) -> str {
+    match metric {
+        Metric.Time => "Speedup",
+        Metric.Memory => "Memory saved",
+        Metric.Size => "Size saved",
+    }
+}
+
+priv fn Metric.measurement(metric: Metric, value: f64) -> str {
+    match metric {
+        Metric.Time => duration(value),
+        _ => bytes_label(value),
+    }
+}
+
+priv fn Metric.benefit(metric: Metric, mark: Mark) -> f64 {
+    match metric {
+        Metric.Time => mark.pulumi / mark.escape,
+        _ => 100.0 * (mark.pulumi - mark.escape) / mark.pulumi,
+    }
+}
+
+priv fn Metric.benefit_label(metric: Metric, value: f64) -> str {
+    match metric {
+        Metric.Time => ratio_label(value),
+        _ => savings_label(value),
+    }
+}
+
+priv fn Metric.wins(metric: Metric, value: f64) -> bool {
+    match metric {
+        Metric.Time => value > 1.0,
+        _ => value > 0.0,
+    }
 }
 
 priv fn median(move values: Vec<f64>) -> f64 {
@@ -52,20 +99,20 @@ priv fn median(move values: Vec<f64>) -> f64 {
     if values.len() % 2 == 1 { values[middle] } else { (values[middle - 1] + values[middle]) / 2.0 }
 }
 
-priv fn median_ratio(marks: Vec<Mark>) -> f64 {
-    let ratios = Vec.new<f64>()
-    for mark in marks { ratios.push(mark.pulumi / mark.escape) }
-    median(move ratios)
+priv fn median_benefit(marks: Vec<Mark>, metric: Metric) -> f64 {
+    let values = Vec.new<f64>()
+    for mark in marks { values.push(metric.benefit(mark)) }
+    median(move values)
 }
 
 // ---- Charts
 
 priv const PULUMI: str = "#38bdf8"
-priv const ESCAPE: str = "#ff4d5e"
+priv const ESCAPE: str = "#7ee787"
 priv const BRIGHT: str = "#f0f6fc"
 priv const MUTED: str = "#8b949e"
 
-// Where the scale is, and where the names and ratios beside it are.
+// Position and width of the horizontal scale.
 priv const LEFT: f64 = 220.0
 priv const WIDTH: f64 = 500.0
 
@@ -78,7 +125,7 @@ struct Chart {
     // Whether the rows are workloads, which are listed by where they come from.
     grouped: bool = true,
     marks: Vec<Mark>,
-    label: fn(f64) -> str,
+    metric: Metric,
     tick_label: fn(f64) -> str,
     // The unit the scale's powers of ten are of.
     unit: f64,
@@ -98,7 +145,7 @@ priv fn label_at(mut out: str, x: f64, y: f64, size: u64, weight: u64, color: st
 }
 
 priv fn pulumi_dot(mut out: str, x: f64, y: f64) {
-    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='7' fill='#0d1117' stroke='$PULUMI' stroke-width='2'/>\n")
+    out.push("<circle cx='${px(x)}' cy='${px(y)}' r='7' fill='none' stroke='$PULUMI' stroke-width='2'/>\n")
 }
 
 priv fn escape_dot(mut out: str, x: f64, y: f64) {
@@ -135,17 +182,18 @@ priv fn draw(chart: Chart) -> str {
                 y += 26.0
                 any = true
             }
-            let pulumi = scale.place(mark.pulumi)
             let escape = scale.place(mark.escape)
+            let pulumi = scale.place(mark.pulumi)
+            let won = mark.escape < mark.pulumi
             label_at(mut rows, 32.0, y + 5.0, 14, 500, BRIGHT, "start", mark.name)
-            rows.push("<line x1='${px(pulumi)}' y1='${px(y)}' x2='${px(escape)}' y2='${px(y)}' stroke='$MUTED' stroke-width='2'/>\n")
-            pulumi_dot(mut rows, pulumi, y)
+            rows.push("<line x1='${px(escape)}' y1='${px(y)}' x2='${px(pulumi)}' y2='${px(y)}' stroke='$MUTED' stroke-width='2'/>\n")
             escape_dot(mut rows, escape, y)
-            let pulumi_first = pulumi <= escape
-            for (at, value, color, right) in [(pulumi, mark.pulumi, PULUMI, !pulumi_first), (escape, mark.escape, ESCAPE, pulumi_first)] {
-                label_at(mut rows, if right { at + 16.0 } else { at - 16.0 }, y + 4.0, 12, 500, color, if right { "start" } else { "end" }, (chart.label)(value))
+            pulumi_dot(mut rows, pulumi, y)
+            let escape_right = escape > pulumi
+            for (at, value, color, right, highlighted) in [(escape, mark.escape, if won { ESCAPE } else { BRIGHT }, escape_right, won), (pulumi, mark.pulumi, PULUMI, !escape_right, false)] {
+                label_at(mut rows, if right { at + 16.0 } else { at - 16.0 }, y + 4.0, 12, if highlighted { 700 } else { 500 }, color, if right { "start" } else { "end" }, chart.metric.measurement(value))
             }
-            label_at(mut rows, 928.0, y + 5.0, 16, 700, BRIGHT, "end", ratio_label(mark.pulumi / mark.escape))
+            label_at(mut rows, 928.0, y + 5.0, 16, if won { 700 } else { 500 }, if won { ESCAPE } else { BRIGHT }, "end", chart.metric.benefit_label(chart.metric.benefit(mark)))
             y += 32.0
         }
     }
@@ -161,11 +209,11 @@ priv fn draw(chart: Chart) -> str {
         """
     label_at(mut out, 32.0, 44.0, 24, 700, BRIGHT, "start", chart.title)
     label_at(mut out, 32.0, 68.0, 14, 400, MUTED, "start", chart.subtitle)
-    pulumi_dot(mut out, 40.0, 102.0)
-    label_at(mut out, 56.0, 107.0, 13, 500, BRIGHT, "start", "Pulumi ESC")
-    escape_dot(mut out, 150.0, 102.0)
-    label_at(mut out, 164.0, 107.0, 13, 500, BRIGHT, "start", "escape")
-    label_at(mut out, 928.0, 107.0, 13, 600, BRIGHT, "end", "Pulumi ESC / escape")
+    escape_dot(mut out, 40.0, 102.0)
+    label_at(mut out, 56.0, 107.0, 13, 700, ESCAPE, "start", "escape")
+    pulumi_dot(mut out, 122.0, 102.0)
+    label_at(mut out, 138.0, 107.0, 13, 500, BRIGHT, "start", "Pulumi ESC")
+    label_at(mut out, 928.0, 107.0, 13, 600, BRIGHT, "end", chart.metric.heading())
     for i in 0..=decades.to_u64() {
         let value = chart.unit * std.f64.pow(10.0, first + i.to_f64())
         let x = scale.place(value)
@@ -223,7 +271,7 @@ pub fn time_chart(report: Report) -> str {
     draw(Chart {
         title: "Native time per operation",
         subtitle: "Parse, evaluate with full traces, and write JSON. Median of ${report.samples} samples per engine and workload.",
-        marks: time_marks(report, false), label: duration, tick_label: time_tick, unit: 1000.0, revision: report.revision.clone(),
+        marks: time_marks(report, false), metric: Metric.Time, tick_label: time_tick, unit: 1000.0, revision: report.revision.clone(),
     })
 }
 
@@ -232,46 +280,65 @@ pub fn memory_chart(report: Report) -> str {
     draw(Chart {
         title: "Native peak process memory",
         subtitle: "Highest peak resident memory across ${report.samples} samples per engine and workload.",
-        marks: memory_marks(report, false), label: bytes_label, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
+        marks: memory_marks(report, false), metric: Metric.Memory, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
     })
 }
 
 /// The time each WASM module takes for each workload, as SVG.
 pub fn wasm_time_chart(report: Report) -> str {
     draw(Chart {
-        title: "WASM time per operation",
+        title: "WebAssembly time per operation",
         subtitle: "Both modules run in Node. Median of ${report.samples} samples per engine and workload.",
-        marks: time_marks(report, true), label: duration, tick_label: time_tick, unit: 1000.0, revision: report.revision.clone(),
+        marks: time_marks(report, true), metric: Metric.Time, tick_label: time_tick, unit: 1000.0, revision: report.revision.clone(),
     })
 }
 
 /// The memory of an instance of each WASM module, as SVG.
 pub fn wasm_memory_chart(report: Report) -> str {
     draw(Chart {
-        title: "WASM instance memory",
+        title: "WebAssembly instance memory",
         subtitle: "Linear memory after 11 evaluations per instance. Excludes the Node process.",
-        marks: memory_marks(report, true), label: bytes_label, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
+        marks: memory_marks(report, true), metric: Metric.Memory, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
     })
 }
 
 /// The size of each WASM module, as SVG.
 pub fn wasm_size_chart(report: Report) -> str {
     draw(Chart {
-        title: "WASM module size",
+        title: "WebAssembly module size",
         subtitle: "Module file size before and after gzip compression.",
         grouped: false,
-        marks: size_marks(report), label: bytes_label, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
+        marks: size_marks(report), metric: Metric.Size, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
     })
 }
 
 // ---- The page
 
-priv fn range(least: f64, most: f64) -> str { "${duration(least)} – ${duration(most)}" }
+priv fn bold_if(move text: str, won: bool) -> str {
+    if won { "**$text**" } else { move text }
+}
 
-priv fn compared(mut out: str, marks: Vec<Mark>, shown: fn(f64) -> str) {
-    out.push("| Workload | Pulumi ESC | escape | Pulumi ESC / escape |\n|---|---:|---:|---:|\n")
+priv fn range_pair(escape_min: f64, escape_max: f64, pulumi_min: f64, pulumi_max: f64) -> (str, str) {
+    (
+        "${bold_if(duration(escape_min), escape_min < pulumi_min)} – ${bold_if(duration(escape_max), escape_max < pulumi_max)}",
+        "${duration(pulumi_min)} – ${duration(pulumi_max)}",
+    )
+}
+
+priv fn summary(marks: Vec<Mark>, metric: Metric) -> str {
+    let value = median_benefit(marks, metric)
+    bold_if(metric.benefit_label(value), metric.wins(value))
+}
+
+priv fn compared(mut out: str, marks: Vec<Mark>, metric: Metric) {
+    let (item, quote) = match metric {
+        Metric.Size => ("Format", ""),
+        _ => ("Workload", "`"),
+    }
+    out.push("| $item | escape | Pulumi ESC | ${metric.heading()} |\n|---|---:|---:|---:|\n")
     for mark in marks {
-        out.push("| `${mark.name}` | ${shown(mark.pulumi)} | ${shown(mark.escape)} | ${ratio_label(mark.pulumi / mark.escape)} |\n")
+        let won = mark.escape < mark.pulumi
+        out.push("| $quote${mark.name}$quote | ${bold_if(metric.measurement(mark.escape), won)} | ${metric.measurement(mark.pulumi)} | ${bold_if(metric.benefit_label(metric.benefit(mark)), won)} |\n")
     }
 }
 
@@ -284,15 +351,17 @@ pub fn page(report: Report) -> str {
     let out = """
         # escape vs Pulumi ESC benchmark results
 
-        Both engines parse and evaluate each workload with full traces, then write JSON.
-        Ratios divide Pulumi ESC's measurement by escape's. Above 1× means escape took less time, used less memory, or had a smaller module.
+        ## At a glance
 
-        | Median ratio across ${report.workloads.len()} workloads | Native | WASM |
+        | Median across ${report.workloads.len()} workloads | Native | WebAssembly |
         |---|---:|---:|
-        | Time per operation | ${ratio_label(median_ratio(native_time))} | ${ratio_label(median_ratio(wasm_time))} |
-        | Memory | ${ratio_label(median_ratio(native_memory))} | ${ratio_label(median_ratio(wasm_memory))} |
+        | Speedup | ${summary(native_time, Metric.Time)} | ${summary(wasm_time, Metric.Time)} |
+        | Memory saved | ${summary(native_memory, Metric.Memory)} | ${summary(wasm_memory, Metric.Memory)} |
 
-        Native memory is peak process memory. WASM memory is linear memory after 11 evaluations, excluding the Node process.
+        Both engines parse and evaluate each workload with full traces, then write JSON.
+        Speedup divides Pulumi ESC's time by escape's; above 1× favors escape.
+        Memory and size savings are percentages of Pulumi ESC's measurements.
+        Native memory is peak process memory. WebAssembly memory is linear memory after 11 evaluations, excluding the Node process.
         See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#caveats).
 
         ## Native
@@ -303,20 +372,20 @@ pub fn page(report: Report) -> str {
 
 
         """
-    compared(mut out, native_time, duration)
+    compared(mut out, native_time, Metric.Time)
     out.push("\n### Peak process memory\n\n![Native peak process memory](memory.svg)\n\n")
-    compared(mut out, native_memory, bytes_label)
-    out.push("\n## WASM\n\n### Time per operation\n\n![WASM time per operation](wasm.svg)\n\n")
-    compared(mut out, wasm_time, duration)
-    out.push("\n### Instance memory\n\n![WASM instance memory](wasm-memory.svg)\n\n")
-    compared(mut out, wasm_memory, bytes_label)
-    out.push("\n### Module size\n\n![WASM module size](wasm-size.svg)\n\n| Format | Pulumi ESC | escape | Pulumi ESC / escape |\n|---|---:|---:|---:|\n")
-    for mark in size_marks(report) {
-        out.push("| ${mark.name} | ${bytes_label(mark.pulumi)} | ${bytes_label(mark.escape)} | ${ratio_label(mark.pulumi / mark.escape)} |\n")
-    }
-    out.push("\n<details>\n<summary>Time per operation: minimum and maximum samples</summary>\n\n| Workload | Pulumi ESC, native | escape, native | Pulumi ESC, WASM | escape, WASM |\n|---|---:|---:|---:|---:|\n")
+    compared(mut out, native_memory, Metric.Memory)
+    out.push("\n## WebAssembly\n\n### Time per operation\n\n![WebAssembly time per operation](wasm.svg)\n\n")
+    compared(mut out, wasm_time, Metric.Time)
+    out.push("\n### Instance memory\n\n![WebAssembly instance memory](wasm-memory.svg)\n\n")
+    compared(mut out, wasm_memory, Metric.Memory)
+    out.push("\n### Module size\n\n![WebAssembly module size](wasm-size.svg)\n\n")
+    compared(mut out, size_marks(report), Metric.Size)
+    out.push("\n<details>\n<summary>Time per operation: minimum and maximum samples</summary>\n\n| Workload | escape, native | escape, WebAssembly | Pulumi ESC, native | Pulumi ESC, WebAssembly |\n|---|---:|---:|---:|---:|\n")
     for row in report.workloads {
-        out.push("| `${row.name}` | ${range(row.pulumi_min_ns, row.pulumi_max_ns)} | ${range(row.escape_min_ns, row.escape_max_ns)} | ${range(row.pulumi_wasm_min_ns, row.pulumi_wasm_max_ns)} | ${range(row.escape_wasm_min_ns, row.escape_wasm_max_ns)} |\n")
+        let (escape_native, pulumi_native) = range_pair(row.escape_min_ns, row.escape_max_ns, row.pulumi_min_ns, row.pulumi_max_ns)
+        let (escape_wasm, pulumi_wasm) = range_pair(row.escape_wasm_min_ns, row.escape_wasm_max_ns, row.pulumi_wasm_min_ns, row.pulumi_wasm_max_ns)
+        out.push("| `${row.name}` | $escape_native | $escape_wasm | $pulumi_native | $pulumi_wasm |\n")
     }
     let stack = 0u64
     for row in report.workloads { stack = std.num.max(stack, row.escape_stack_bytes) }

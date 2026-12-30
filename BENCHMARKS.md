@@ -1,6 +1,6 @@
 # Benchmark escape and Pulumi ESC
 
-See the [results and charts](benchmarks/RESULTS.md) or download the [raw data](benchmarks/results.json).
+escape's median speedup over Pulumi ESC across 13 workloads was **9.3× native** and **22.6× on WebAssembly**. See the [results and charts](benchmarks/RESULTS.md) or download the [raw data](benchmarks/results.json).
 
 ## Run the benchmarks
 
@@ -24,17 +24,15 @@ Each operation parses the definition and every imported environment, evaluates i
 `esc.Environment` and its diagnostics as JSON. Both engines use Pulumi ESC's test providers and crypter and serve
 imports from memory. escape's fixture code is in [testing/fixture.blood](testing/fixture.blood).
 
-Native results compare native builds. WebAssembly (WASM) results compare modules running in the same version of Node.
-Ratios divide Pulumi ESC's measurement by escape's, so a value above 1 means escape took less time, used less memory,
-or had a smaller module. Chart axes are logarithmic: equal distances represent equal ratios.
+Native results compare native builds. WebAssembly (WASM) results compare benchmark modules running in the same version of Node, not the downloadable WASI CLI.
 
-| Measurement | What the results report |
+| Result | How to read it |
 |---|---|
-| Time per operation | Median of 7 samples by default, with the minimum and maximum also reported. |
-| Native process memory | Largest peak resident memory (`VmHWM`) across samples. Includes the whole process, including the runtime and any heap the Go garbage collector lets accumulate. |
-| WASM instance memory | Linear memory after 11 evaluations in separate calls. It does not shrink, so this is the peak for those calls. It excludes the Node process, but includes Go's runtime and heap and the 1 MiB reserved for escape's stack. |
-| WASM module size | File size before and after `gzip -9`. Neither module contains debug information. |
-| escape's WASM stack use | The deepest write into the patterned stack space during a call that can suspend and therefore uses the smaller engine stack. |
+| **Speedup** | Pulumi ESC's time per operation divided by escape's. A 2× speedup means escape took half as long. Times are medians of 7 samples by default; the raw data also reports the minimum and maximum. |
+| **Memory saved** | The percentage reduction from Pulumi ESC's memory use, calculated from the raw measurements before rounding. Native memory is the largest peak resident memory (`VmHWM`) across samples and includes the whole process. WASM memory is linear memory after 11 evaluations in separate calls. It does not shrink, so this is the peak for those calls. It excludes Node but includes Go's runtime and heap and the 1 MiB reserved for escape's stack. |
+| **Size saved** | The percentage reduction from Pulumi ESC's WASM module size, calculated from raw byte counts before rounding. The results compare sizes both before and after `gzip -9`. Neither module contains debug information. |
+
+The raw data also records escape's WASM stack use: the deepest write into patterned stack space during a call that can suspend and therefore uses the smaller engine stack.
 
 A time sample is elapsed wall time divided by the number of operations. For native builds, each sample runs in a separate
 process. The repetition count is set separately for each engine so that a sample takes about a second and startup is a small
@@ -79,7 +77,7 @@ builds the others at the size in their names.
 - The test providers do little work. Real providers may spend most of their time on network calls.
 - Pulumi ESC uses Go's default garbage collector, which may use other cores. escape evaluates on one thread. The comparisons
   measure elapsed time, not CPU time.
-- Measurements came from one machine under WSL2, without CPU pinning or frequency control. Ratios can vary on other hardware.
+- Measurements came from one machine under WSL2, without CPU pinning or frequency control. Speedups and savings can vary on other hardware.
 - The WASM timing uses Node's V8 engine. In a separate comparison on five workloads, escape's module ran 4% to 13% faster
   in Bun 1.5.0 (JavaScriptCore), with the same output and instance memory.
 - Pulumi ESC's module uses the standard Go toolchain. TinyGo can produce smaller modules but was not tested.

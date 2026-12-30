@@ -1,14 +1,14 @@
 <svg xmlns='http://www.w3.org/2000/svg' width='960' height='274.0' viewBox='0 0 960 274.0' role='img' font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
-<title>escape vs Pulumi ESC: WASM module size</title>
+<title>escape vs Pulumi ESC: WebAssembly module size</title>
 <desc>Module file size before and after gzip compression.</desc>
 <rect width='960' height='274.0' fill='#0d1117'/>
-<text x='32.0' y='44.0' font-size='24' font-weight='700' fill='#f0f6fc' text-anchor='start'>WASM module size</text>
+<text x='32.0' y='44.0' font-size='24' font-weight='700' fill='#f0f6fc' text-anchor='start'>WebAssembly module size</text>
 <text x='32.0' y='68.0' font-size='14' font-weight='400' fill='#8b949e' text-anchor='start'>Module file size before and after gzip compression.</text>
-<circle cx='40.0' cy='102.0' r='7' fill='#0d1117' stroke='#38bdf8' stroke-width='2'/>
-<text x='56.0' y='107.0' font-size='13' font-weight='500' fill='#f0f6fc' text-anchor='start'>Pulumi ESC</text>
-<circle cx='150.0' cy='102.0' r='5' fill='#ff4d5e'/>
-<text x='164.0' y='107.0' font-size='13' font-weight='500' fill='#f0f6fc' text-anchor='start'>escape</text>
-<text x='928.0' y='107.0' font-size='13' font-weight='600' fill='#f0f6fc' text-anchor='end'>Pulumi ESC / escape</text>
+<circle cx='40.0' cy='102.0' r='5' fill='#7ee787'/>
+<text x='56.0' y='107.0' font-size='13' font-weight='700' fill='#7ee787' text-anchor='start'>escape</text>
+<circle cx='122.0' cy='102.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='138.0' y='107.0' font-size='13' font-weight='500' fill='#f0f6fc' text-anchor='start'>Pulumi ESC</text>
+<text x='928.0' y='107.0' font-size='13' font-weight='600' fill='#f0f6fc' text-anchor='end'>Size saved</text>
 <line x1='220.0' y1='143' x2='220.0' y2='222.0' stroke='#30363d' stroke-dasharray='2 5'/>
 <text x='220.0' y='135.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='middle'>0.10 MiB</text>
 <line x1='386.7' y1='143' x2='386.7' y2='222.0' stroke='#30363d' stroke-dasharray='2 5'/>
@@ -18,19 +18,19 @@
 <line x1='720.0' y1='143' x2='720.0' y2='222.0' stroke='#30363d' stroke-dasharray='2 5'/>
 <text x='720.0' y='135.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='middle'>100 MiB</text>
 <text x='32.0' y='169.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>Uncompressed</text>
-<line x1='631.0' y1='164.0' x2='400.8' y2='164.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='631.0' cy='164.0' r='7' fill='#0d1117' stroke='#38bdf8' stroke-width='2'/>
-<circle cx='400.8' cy='164.0' r='5' fill='#ff4d5e'/>
+<line x1='400.8' y1='164.0' x2='631.0' y2='164.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='400.8' cy='164.0' r='5' fill='#7ee787'/>
+<circle cx='631.0' cy='164.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='384.8' y='168.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>1.2 MiB</text>
 <text x='647.0' y='168.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>29.2 MiB</text>
-<text x='384.8' y='168.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>1.2 MiB</text>
-<text x='928.0' y='169.0' font-size='16' font-weight='700' fill='#f0f6fc' text-anchor='end'>24.1×</text>
+<text x='928.0' y='169.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>95.8%</text>
 <text x='32.0' y='201.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>gzip -9</text>
-<line x1='519.6' y1='196.0' x2='333.7' y2='196.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='519.6' cy='196.0' r='7' fill='#0d1117' stroke='#38bdf8' stroke-width='2'/>
-<circle cx='333.7' cy='196.0' r='5' fill='#ff4d5e'/>
+<line x1='333.7' y1='196.0' x2='519.6' y2='196.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='333.7' cy='196.0' r='5' fill='#7ee787'/>
+<circle cx='519.6' cy='196.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='317.7' y='200.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>0.5 MiB</text>
 <text x='535.6' y='200.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>6.3 MiB</text>
-<text x='317.7' y='200.0' font-size='12' font-weight='500' fill='#ff4d5e' text-anchor='end'>0.5 MiB</text>
-<text x='928.0' y='201.0' font-size='16' font-weight='700' fill='#f0f6fc' text-anchor='end'>13.1×</text>
+<text x='928.0' y='201.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>92.3%</text>
 <line x1='32' y1='234.0' x2='928' y2='234.0' stroke='#21262d'/>
 <text x='32.0' y='256.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Logarithmic scale. Revision c2cf62786e07.</text>
 </svg>
