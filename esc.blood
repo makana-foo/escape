@@ -104,7 +104,31 @@ struct Run {
     // Bytes left for values, so that repeated references cannot grow without bound.
     budget: u64,
     exhausted: bool = false,
+    // The size of each value with its shared parts counted every time, as export writes them.
+    sizes: Map<u64, u64>,
     depth: u64,
+}
+
+priv const MAX_EXPANDED: u64 = 8 * 1024 * 1024
+
+// Values share their children, so the budget does not bound what walking one costs.
+priv fn expanded_size(mut r: Run, value: u64) -> u64 {
+    if r.sizes.lookup(value) is .Some(known) { return known }
+    let size = 64u64
+    let children = Vec.new<u64>()
+    match r.g.values[value].data {
+        .Str(text) => { size = size + text.len() },
+        .List(items) => { children = items.clone() },
+        .Object { ids, .. } => { children = ids.clone() },
+        _ => (),
+    }
+    if r.g.values[value].base is .Some(below) { children.push(below) }
+    for child in children {
+        if size > MAX_EXPANDED { break }
+        size = size + expanded_size(mut r, child)
+    }
+    r.sizes.insert(value, size)
+    size
 }
 
 // Takes `size` bytes from the budget, reporting once when it runs out.
@@ -493,6 +517,7 @@ priv fn merge(mut r: Run, value: u64, base: Option<u64>, depth: u64) {
         r.g.values[value].base = base
     }
     let under = r.g.values[value].base ?? { return }
+    r.sizes.remove(value);
     if r.g.values[value].data is .Object { keys, ids } {
         let names = keys.clone()
         let members = ids.clone()
@@ -684,6 +709,15 @@ priv fn evaluate(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_on
     r.depth = r.depth + 1
     let out = evaluate_new(mut r, ctx, x, accept, rotate_only)
     r.depth = r.depth - 1
+    if expanded_size(mut r, out) > MAX_EXPANDED {
+        if !r.exhausted { expr_error(mut r, x, "evaluation output exceeds its size limit") }
+        r.exhausted = true
+        r.g.values[out].data = .Null
+        r.g.values[out].base = .None
+        r.g.values[out].schema = ALWAYS
+        r.g.values[out].unknown = true
+        r.sizes.insert(out, 64)
+    }
     r.g.exprs[x].state = .Done
     r.g.exprs[x].value = .Some(out)
     out
@@ -1630,7 +1664,7 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         environments: environments.clone(), context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
-        patches: Vec.new<Patch>(), budget: 64 * 1024 * 1024, depth: 0,
+        patches: Vec.new<Patch>(), budget: 64 * 1024 * 1024, sizes: Map.new<u64, u64>(), depth: 0,
     }
     for requested in mode.rotate_paths { r.rotate_paths.insert(canonical_path(requested)); }
     let load_diags = Vec.new<Diag>()

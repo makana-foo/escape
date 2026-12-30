@@ -716,3 +716,16 @@ test "repeated interpolation is bounded" {
     let result = provide { NoProviders } { evaluate_json(document) }
     assert result.diagnostics.len() > 0
 }
+
+test "a value that shares its parts cannot expand without bound" {
+    let document = r#"{"values":{"v00":["x"]"#.clone()
+    for i in 1..61u64 {
+        let below = if i <= 10 { "v0${i - 1}" } else { "v${i - 1}" }
+        let key = if i < 10 { "v0$i" } else { "v$i" }
+        document.push(",\"$key\":[\"$${$below}\",\"$${$below}\"]")
+    }
+    document.push("}}")
+    let result = provide { NoProviders } { evaluate_json(document) }
+    assert result.diagnostics.len() == 1
+    assert result.diagnostics[0].ends_with("evaluation output exceeds its size limit")
+}
