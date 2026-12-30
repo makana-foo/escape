@@ -39,6 +39,8 @@ pub struct YamlTree {
     root: u64,
     // No document at all: the source holds only blank lines and comments.
     empty: bool,
+    // Where a further document starts, or the marker that ends the first.
+    rest: Option<u64>,
 }
 
 priv fn YamlTree.text(tree: YamlTree, text: Lexeme) -> view str from { tree } {
@@ -560,6 +562,7 @@ pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
     let token = next_token(mut p, src)?
     let empty = token.kind == .StreamEnd
     let root = 0u64
+    let rest: Option<u64> = .None
     if empty {
         root = add_node(mut p, YamlNode { kind: .Map, style: .Flow, line: 1, column: 1, content: 0, end: 0 })
     } else {
@@ -574,12 +577,13 @@ pub fn parse_yaml(source: str) -> YamlTree fails { YamlFault } {
         let absent = explicit && token.kind is .VersionDirective | .TagDirective | .DocumentStart | .DocumentEnd | .StreamEnd
         root = if absent { missing_node(mut p, token.start) } else { parse_node(mut p, src, true, false, 0)? }
         // Later documents are not read, but the first has to end cleanly.
-        let _ = next_token(mut p, src)?
+        let following = next_token(mut p, src)?
+        if following.kind != .StreamEnd { rest = .Some(following.start.pos.to_u64()) }
     }
     let YamlParser { scanner: done, nodes, links, .. } = move p
     let Scanner { decoded, .. } = move done
     YamlTree {
-        source: source.clone(), nodes: move nodes, links: move links, root, empty,
+        source: source.clone(), nodes: move nodes, links: move links, root, empty, rest,
         decoded: std.bytes.Bytes.into_str(move decoded) ?? { fail YamlFault { message: "yaml: invalid UTF-8" } },
     }
 }
