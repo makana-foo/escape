@@ -141,6 +141,8 @@ export interface Limits {
   maxOutput?: number;
 }
 
-/** Each operation gets an instance of its own, with at most 128 MiB of memory whatever the limits are.
- * Bound how many run at the same time. Throws if the host has no `WebAssembly.Suspending`. */
+/** Operations that run at the same time each have an instance of their own, with at most 128 MiB of
+ * memory whatever the limits are. Bound how many run at once. The evaluator keeps one instance of up to
+ * 4 MiB for the next operation, after clearing its memory. Throws if the host has no
+ * `WebAssembly.Suspending`. */
 export function createEvaluator(module: WebAssembly.Module, limits?: Limits): Evaluator;

@@ -532,6 +532,99 @@ test("interleaved evaluations keep their own hosts", async () => {
   );
 });
 
+// The memories of the instances made while `work` runs.
+async function instancesOf(work) {
+  const { Instance } = WebAssembly;
+  const memories = [];
+  WebAssembly.Instance = class extends Instance {
+    constructor(...options) {
+      super(...options);
+      memories.push(this.exports.memory);
+    }
+  };
+  try {
+    await work(createEvaluator(await WebAssembly.compile(wasm)), memories);
+  } finally {
+    WebAssembly.Instance = Instance;
+  }
+}
+const holds = (memory, text) => Buffer.from(memory.buffer).includes(text);
+
+test("an instance is used again without anything of the last operation", () =>
+  instancesOf(async (own, memories) => {
+    const encrypted = await own.encryptSecrets("p/root", "values: {a: {fn::secret: hunter2}}\n", secrets);
+    let suspended;
+    const reading = host({
+      decrypt: async (...options) => {
+        suspended = holds(memories[0], "p/root");
+        return secrets.decrypt(...options);
+      },
+    });
+    const first = await own.open(request(encrypted.yaml), reading);
+    assert.match(first.environment, /hunter2/);
+    assert.equal(memories.length, 1);
+    // What is looked for is there while an operation runs, and only then.
+    assert(suspended);
+    for (const text of ["hunter2", "p/root", "fn::secret: "]) assert(!holds(memories[0], text), text);
+    assert.deepEqual(await own.open(request(encrypted.yaml), reading), first);
+    // A failure of the host ends an operation normally, unlike a crash.
+    await assert.rejects(
+      own.encryptSecrets("p/root", "values: {a: {fn::secret: hunter2}}\n", {
+        ...secrets,
+        encrypt: () => Promise.reject(new Error("offline")),
+      }),
+      /offline/,
+    );
+    assert(!holds(memories[0], "hunter2"));
+    // Memory that an operation added is cleared as well, as it stays.
+    const before = memories[0].buffer.byteLength;
+    const keys = Array.from({ length: 1_000 }, (_, i) => `  k${i}: hunter${i}\n`).join("");
+    assert.match((await own.open(request(`values:\n${keys}`), reading)).environment, /hunter999/);
+    assert(memories[0].buffer.byteLength > before);
+    assert(!holds(memories[0], "hunter"));
+    assert.deepEqual(await own.open(request(encrypted.yaml), reading), first);
+    assert.equal(memories.length, 1);
+  }));
+
+test("operations that overlap, crash or take much memory do not share an instance", () =>
+  instancesOf(async (own, memories) => {
+    const small = () => own.open(request("values: {a: ok}\n"), host());
+    // The host evaluates another environment while the module waits for it.
+    const outer = await own.open(
+      request('imports: [p/base]\nvalues: {b: "${a}"}\n'),
+      host({
+        loadEnvironment: async (name) => {
+          assert.equal(JSON.parse((await small()).environment).properties.a.value, "ok");
+          return { name, yaml: "values: {a: outer}\n" };
+        },
+      }),
+    );
+    assert.equal(JSON.parse(outer.environment).properties.b.value, "outer");
+    assert.equal(memories.length, 2);
+
+    const huge = `{"value":[${'{"value":1},'.repeat(3_000_000)}{"value":1}]}`;
+    const crash = own.open(
+      request("values: {a: {fn::open::huge: {}}}\n"),
+      host({ loadProvider: async () => ({ inputs: true, outputs: true, open: async () => huge }) }),
+    );
+    await assert.rejects(crash, EvaluatorCrash);
+    assert.equal(memories.length, 2);
+    await small();
+    assert.equal(memories.length, 3);
+
+    const keys = Array.from({ length: 5_000 }, (_, i) => `  k${i}: v\n`).join("");
+    await own.open(request(`values:\n${keys}`), host());
+    assert(memories[2].buffer.byteLength > 4 * 2 ** 20);
+    await small();
+    assert.equal(memories.length, 4);
+  }));
+
+test("a request that is no JSON is the caller's error, not a crash", async () => {
+  const context = {};
+  context.itself = context;
+  await assert.rejects(evaluator.open(request("values: {a: 1}\n", { context }), host()), TypeError);
+});
+
 // Each value holds the previous one twice.
 const doubling = (first, next, count) =>
   `values:\n  v0: ${first}\n${Array.from({ length: count }, (_, i) => `  v${i + 1}: ${next(`\${v${i}}`)}\n`).join("")}`;

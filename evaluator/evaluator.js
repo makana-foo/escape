@@ -14,6 +14,9 @@ const status = { noResult: 1, failed: 2 };
 // In bytes. An instance has 128 MiB for these and everything else.
 const defaultLimits = { budget: 64 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
 
+// The most memory, in bytes, that an instance is kept with. Restoring more takes longer than it saves.
+const keptMemory = 4 * 2 ** 20;
+
 // What providers and rotators are told about where they run, as Pulumi's `EnvExecContext`.
 function executionContext(values) {
   return {
@@ -92,15 +95,10 @@ function calls(host) {
 
 const toBytes = (answer) => (ArrayBuffer.isView(answer) ? answer : encoder.encode(answer ?? ""));
 
-// Runs one operation in an instance of its own. The instance is suspended while the host works, and
-// nothing else may enter it then.
-async function run(module, operation, request, host) {
-  const functions = calls(host);
-  let answer = encoder.encode(JSON.stringify(request));
-  let failure;
-  let reply;
-  let rotation;
-  let exports;
+// An instance of the module. It is suspended while the host works, and nothing else may enter it then.
+function instantiate(module) {
+  // What the running operation works with.
+  let operation;
   // Memory can move when it grows, so no view of it is kept.
   const view = (pointer, length) =>
     new Uint8Array(exports.memory.buffer, pointer >>> 0, length >>> 0);
@@ -108,44 +106,93 @@ async function run(module, operation, request, host) {
 
   async function call(id, a, aLength, b, bLength, c, cLength) {
     try {
-      answer = toBytes(
-        await functions[id](text(a, aLength), view(b, bLength).slice(), text(c, cLength)),
+      operation.answer = toBytes(
+        await operation.functions[id](
+          text(a, aLength),
+          view(b, bLength).slice(),
+          text(c, cLength),
+        ),
       );
-      return answer.length;
+      return operation.answer.length;
     } catch (error) {
-      failure = error;
-      answer = encoder.encode(message(error));
-      return -1 - answer.length;
+      operation.failure = error;
+      operation.answer = encoder.encode(message(error));
+      return -1 - operation.answer.length;
     }
   }
-  try {
-    ({ exports } = new WebAssembly.Instance(module, {
-      env: {
-        esc_call: new WebAssembly.Suspending(call),
-        esc_take: (pointer, length) => view(pointer, length).set(answer),
-        esc_rotation: (rotators, rotatorsLength, yaml, yamlLength) => {
-          rotation = {
-            rotators: JSON.parse(text(rotators, rotatorsLength)),
-            yaml: yamlLength ? text(yaml, yamlLength) : null,
-          };
-        },
-        esc_reply: (code, result, resultLength, diagnostics, diagnosticsLength) => {
-          reply = {
-            code,
-            result: text(result, resultLength),
-            diagnostics: JSON.parse(text(diagnostics, diagnosticsLength)),
-          };
-        },
+  const { exports } = new WebAssembly.Instance(module, {
+    env: {
+      esc_call: new WebAssembly.Suspending(call),
+      esc_take: (pointer, length) => view(pointer, length).set(operation.answer),
+      esc_rotation: (rotators, rotatorsLength, yaml, yamlLength) => {
+        operation.rotation = {
+          rotators: JSON.parse(text(rotators, rotatorsLength)),
+          yaml: yamlLength ? text(yaml, yamlLength) : null,
+        };
       },
-    }));
-    exports.__wasm_call_ctors?.();
-    await WebAssembly.promising(exports.esc_run)(operations[operation], answer.length);
-  } catch (error) {
-    throw new EvaluatorCrash(`The ESC evaluator failed: ${message(error)}`, { cause: error });
+      esc_reply: (code, result, resultLength, diagnostics, diagnosticsLength) => {
+        operation.reply = {
+          code,
+          result: text(result, resultLength),
+          diagnostics: JSON.parse(text(diagnostics, diagnosticsLength)),
+        };
+      },
+    },
+  });
+  exports.__wasm_call_ctors?.();
+  const start = WebAssembly.promising(exports.esc_run);
+
+  return {
+    memory: () => new Uint8Array(exports.memory.buffer),
+    async run(number, request, host) {
+      operation = { functions: calls(host), answer: request };
+      await start(number, request.length);
+      const { reply, rotation, failure } = operation;
+      operation = undefined;
+      return { reply, rotation, failure };
+    },
+  };
+}
+
+// Runs operations, each in an instance that no other has while it runs. Making one takes longer than
+// evaluating a small definition, so one is kept for the next operation. Its memory is all the state it
+// has, as its stack is empty between operations. Restoring that leaves nothing of the last operation.
+function createRunner(module) {
+  let idle;
+  let initial;
+
+  function take() {
+    const instance = idle ?? instantiate(module);
+    idle = undefined;
+    initial ??= instance.memory().slice();
+    return instance;
   }
-  const { code, result, diagnostics } = reply;
-  if (code === status.failed) throw new Error(result, { cause: failure });
-  return { result: code === status.noResult ? null : result, diagnostics, rotation };
+  function giveBack(instance) {
+    const memory = instance.memory();
+    if (idle || memory.length > keptMemory) return;
+    memory.set(initial);
+    memory.fill(0, initial.length);
+    idle = instance;
+  }
+  return async (operation, request, host) => {
+    const encoded = encoder.encode(JSON.stringify(request));
+    let ended;
+    try {
+      const instance = take();
+      ended = await instance.run(operations[operation], encoded, host);
+      // One that failed is not used again.
+      giveBack(instance);
+    } catch (error) {
+      throw new EvaluatorCrash(`The ESC evaluator failed: ${message(error)}`, { cause: error });
+    }
+    const { code, result, diagnostics } = ended.reply;
+    if (code === status.failed) throw new Error(result, { cause: ended.failure });
+    return {
+      result: code === status.noResult ? null : result,
+      diagnostics,
+      rotation: ended.rotation,
+    };
+  };
 }
 
 // A missing definition would read as an empty one, and paths that are no list as a request to rotate
@@ -175,15 +222,16 @@ export function createEvaluator(module, options = {}) {
   if (!WebAssembly.Suspending || !WebAssembly.promising)
     throw new Error("The ESC evaluator needs WebAssembly JavaScript Promise Integration");
   const limits = checkedLimits(options);
+  const run = createRunner(module);
 
   async function evaluate(operation, request, host) {
     checkDefinition(request);
-    const { result, diagnostics } = await run(module, operation, { ...request, limits }, host);
+    const { result, diagnostics } = await run(operation, { ...request, limits }, host);
     return { environment: result, diagnostics };
   }
   async function rewrite(operation, name, yaml, host) {
     checkDefinition({ name, yaml });
-    const { result, diagnostics } = await run(module, operation, { name, yaml }, host);
+    const { result, diagnostics } = await run(operation, { name, yaml }, host);
     return { yaml: result, diagnostics };
   }
   return {
@@ -193,7 +241,7 @@ export function createEvaluator(module, options = {}) {
       checkDefinition(request);
       checkPaths(request.paths);
       const limited = { ...request, limits };
-      const { result, diagnostics, rotation } = await run(module, "rotate", limited, host);
+      const { result, diagnostics, rotation } = await run("rotate", limited, host);
       return { environment: result, diagnostics, ...rotation };
     },
     encryptSecrets: (name, yaml, host) => rewrite("encryptSecrets", name, yaml, host),

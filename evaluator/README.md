@@ -57,6 +57,7 @@ A runtime that does not compile WebAssembly itself can import `esc-evaluator/esc
 - **Encrypt what `rotate` returns.** Its `yaml` has the new secrets in plaintext. Pass it to `encryptSecrets` before storing it.
 - **Return a `Uint8Array` from `encrypt` and `decrypt`.** WebCrypto returns an `ArrayBuffer`, which is refused.
 - **Bound the operations that run at once.** Each has an instance of its own that can take 128 MiB. One that needs more rejects with `EvaluatorCrash` and leaves the others alone.
+- **Keep the evaluator.** Making an instance takes longer than evaluating a small definition, so an evaluator keeps one for its next operation, with up to 4 MiB. It clears the memory first, so nothing of one operation is left for the next.
 - **Bound the length of definitions**, including imported ones.
 
 escape's [limits and differences](https://github.com/makana-foo/escape/blob/main/docs/compatibility.md#limits-and-differences) from Pulumi ESC apply. An evaluation has a budget of 64 MiB and writes at most 32 MiB of JSON. More than that is an error diagnostic. A definition close to these limits, such as one with 35,000 references that each wait for the next, can run out of its instance's 128 MiB first and reject with `EvaluatorCrash`. Pass lower limits to `createEvaluator` for definitions you do not control:
