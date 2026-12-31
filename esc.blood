@@ -1807,12 +1807,25 @@ priv fn encode_value(mut r: Run, f: Frame) -> u64 {
 pub fn export_marks(mut g: Graph, value: u64, environment: str) {
     if g.values[value].exported_as.is_some() { return }
     g.values[value].exported_as = .Some(environment.clone())
-    if g.values[value].data is .List(items) {
-        let children = items.clone()
-        for i in 0..children.len() { export_marks(mut g, children[i], environment) }
-    } else if g.values[value].data is .Object { .. } {
+    // Only objects with a base need a merge. Copy one child ID at a time so recursion
+    // can mark the graph without cloning the list or its keys.
+    if g.values[value].base.is_some() && g.values[value].data is .Object { .. } {
         for key in merged_keys(g, value) {
             if member(g, value, key) is .Some(child) { export_marks(mut g, child, environment) }
+        }
+    } else {
+        let count = match g.values[value].data {
+            .List(items) => items.len(),
+            .Object { ids, .. } => ids.len(),
+            _ => 0u64,
+        }
+        for i in 0..count {
+            let child = match g.values[value].data {
+                .List(items) => items[i],
+                .Object { ids, .. } => ids[i],
+                _ => break,
+            }
+            export_marks(mut g, child, environment)
         }
     }
     if g.values[value].base is .Some(below) { export_marks(mut g, below, "<import>") }

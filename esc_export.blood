@@ -25,11 +25,12 @@ priv fn write_extent(mut out: JsonText, begin: Pos, end: Pos) {
 // A range with no source names the environment it is exported from.
 priv fn write_range(mut out: JsonText, g: Graph, span: Option<Span>, environment: str) {
     out.begin_object()
+    out.text.push_str("\"environment\":")
     if span is .Some(at) {
-        out.field_str("environment", g.ast.files[at.file])
+        std.json.push_str(mut out.text, g.ast.files[at.file])
         write_extent(mut out, at.begin, at.end)
     } else {
-        out.field_str("environment", environment)
+        std.json.push_str(mut out.text, environment)
         write_extent(mut out, Pos {}, Pos {})
     }
     out.end_object()
@@ -47,58 +48,43 @@ priv fn write_number(mut out: JsonText, text: str) {
 
 // Values and expressions are left out once there is more than `Graph.output`, as what has been written
 // is then going to be discarded.
-priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: str, traced: bool) {
+// Callers mark the whole tree before writing it. Shared children keep their first export's name.
+priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) {
     if out.len() > g.output {
         out.null()
         return
     }
-    export_marks(mut g, value, environment)
-    let at = (g.values[value].exported_as ?? environment.clone()).clone()
+    let at: view str = match g.values[value].exported_as {
+        .Some(name) => name,
+        .None => environment,
+    }
     out.begin_object()
-    out.member("value")
-    let kind = 0u64
-    if g.values[value].data is .List(_) { kind = 1 }
-    if g.values[value].data is .Object { .. } { kind = 2 }
-    if kind == 1 {
-        let count = 0u64
-        if g.values[value].data is .List(items) { count = items.len() }
-        out.begin_array()
-        for i in 0..count {
-            let child = 0u64
-            if g.values[value].data is .List(items) { child = items[i] }
-            write_value(mut out, mut g, child, at, traced)
-        }
-        out.end_array()
-    } else if kind == 2 {
-        out.begin_object()
-        for key in merged_keys(g, value) {
-            if member(g, value, key) is .Some(child) {
-                out.key(key)
-                write_value(mut out, mut g, child, at, traced)
-            }
-        }
-        out.end_object()
-    } else {
-        match g.values[value].data {
-            .Bool(truth) => out.bool(truth),
-            .Number(text) => write_number(mut out, text),
-            .Str(text) => out.str(text),
-            _ => out.null(),
-        }
+    out.text.push_str("\"value\":")
+    match g.values[value].data {
+        .List(items) => {
+            out.begin_array()
+            for child in items { write_value(mut out, g, child, at, traced) }
+            out.end_array()
+        },
+        .Object { .. } => write_properties(mut out, g, value, at, traced),
+        .Bool(truth) => out.bool(truth),
+        .Number(text) => write_number(mut out, text),
+        .Str(text) => out.str(text),
+        .Null => out.null(),
     }
     if g.values[value].secret { out.field_bool("secret", true) }
     if g.values[value].unknown { out.field_bool("unknown", true) }
-    out.member("trace")
     if traced {
-        out.begin_object()
-        out.member("def")
+        out.text.push_str(",\"trace\":{\"def\":")
+        out.comma = false
         write_range(mut out, g, expr_span(g, g.values[value].def), at)
         if g.values[value].base is .Some(below) {
             out.member("base")
-            write_value(mut out, mut g, below, "<import>", true)
+            write_value(mut out, g, below, "<import>", true)
         }
         out.end_object()
     } else {
+        out.member("trace")
         write_no_trace(mut out)
     }
     out.end_object()
@@ -106,13 +92,7 @@ priv fn write_value(mut out: JsonText, mut g: Graph, value: u64, environment: st
 
 // The zero `Trace`.
 priv fn write_no_trace(mut out: JsonText) {
-    out.begin_object()
-    out.member("def")
-    out.begin_object()
-    out.field_str("environment", "")
-    write_extent(mut out, Pos {}, Pos {})
-    out.end_object()
-    out.end_object()
+    out.raw(r#"{"def":{"environment":"","begin":{"line":0,"column":0,"byte":0},"end":{"line":0,"column":0,"byte":0}}}"#)
 }
 
 @inline(never)
@@ -415,12 +395,19 @@ priv fn write_members(mut out: JsonText, g: Graph, x: u64, environment: str, dep
     out.end_object()
 }
 
-priv fn write_properties(mut out: JsonText, mut g: Graph, value: u64, environment: str, traced: bool) {
+priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) {
     out.begin_object()
-    for key in merged_keys(g, value) {
-        if member(g, value, key) is .Some(child) {
-            out.key(key)
-            write_value(mut out, mut g, child, environment, traced)
+    if g.values[value].base.is_none() && g.values[value].data is .Object { keys, ids } {
+        for i in 0..keys.len() {
+            out.key(keys[i])
+            write_value(mut out, g, ids[i], environment, traced)
+        }
+    } else {
+        for key in merged_keys(g, value) {
+            if member(g, value, key) is .Some(child) {
+                out.key(key)
+                write_value(mut out, g, child, environment, traced)
+            }
         }
     }
     out.end_object()
@@ -434,6 +421,15 @@ priv fn root_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
     std.json.ObjectBuilder.finish(move out)
 }
 
+priv fn has_properties(g: Graph, value: u64) -> bool {
+    let at = value
+    loop {
+        let .Object { keys, .. } = g.values[at].data else { return false }
+        if !keys.is_empty() { return true }
+        at = g.values[at].base ?? { return false }
+    }
+}
+
 priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
     let name = run.name.clone()
     // Upstream exports the context first, then the properties.
@@ -444,9 +440,9 @@ priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
         out.member("exprs")
         write_members(mut out, run.graph, run.root, name, 0)
     }
-    if !merged_keys(run.graph, value).is_empty() {
+    if has_properties(run.graph, value) {
         out.member("properties")
-        write_properties(mut out, mut run.graph, value, name, run.traces)
+        write_properties(mut out, run.graph, value, name, run.traces)
     }
     let schema = run.graph.values[value].schema
     if run.graph.values[value].base is .Some(below) {
@@ -457,7 +453,7 @@ priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
     out.member("executionContext")
     out.begin_object()
     out.member("properties")
-    write_properties(mut out, mut run.graph, run.context, name, run.traces)
+    write_properties(mut out, run.graph, run.context, name, run.traces)
     out.member("schema")
     write_schema_node(mut out, run.graph.schemas, run.graph.values[run.context].schema)
     out.end_object()
@@ -527,7 +523,8 @@ priv fn collect_traces(exported: std.json.DocNode, path: str, mut out: Vec<(str,
 // keeps the traces of whatever it copies.
 pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
     let writer = JsonText.new()
-    write_value(mut writer, mut g, value, environment, true)
+    export_marks(mut g, value, environment)
+    write_value(mut writer, g, value, environment, true)
     let out = provider_value(g, value)
     let text = JsonText.finish(move writer)
     let options = std.json.ParseOptions { max_depth: ESC_JSON_DEPTH }
@@ -928,6 +925,36 @@ test "traces can be left out" {
     assert !exported("values: {a: 1}", EvalMode {}).contains(zero)
     let out = exported("values: {a: 1}", EvalMode { traces: false })
     assert out.contains("\"properties\":{\"a\":{\"value\":1,$zero}}")
+}
+
+// The environment named by the range of `c.id`, in the exported value of an object.
+priv fn environment_of_id(object: std.json.Value) -> str fails { std.NotFound } {
+    let id = object.get("value")?.get("c")?.get("value")?.get("id")?
+    let named = id.get("trace")?.get("def")?.get("environment")?
+    (named.as_str() ?? "").clone()
+}
+
+test "a value reached twice is exported under its first name" {
+    // What is below `${context}` has no source, so its range names the environment it is exported from.
+    let definitions = std.json.object()
+    definitions.push("p/base", std.json.Value.Str("values: {a: {c: \"$${context.k}\"}}"))
+    let environments = std.json.ObjectBuilder.finish(move definitions)
+    let context = std.json.Value.parse(r#"{"k":{"id":1}}"#)?
+    let source = "imports: [p/base]\nvalues: {a: {b: 1}}"
+    provide { NoProviders } {
+        let run = evaluate_environment(source, "p/root", environments, context, EvalMode {})
+        let whole = std.json.Value.parse(evaluated_environment_json(move run) ?? "")?
+        let a = whole.get("properties")?.get("a")?
+        assert environment_of_id(a)? == "p/root"
+        assert environment_of_id(a.get("trace")?.get("base")?)? == "p/root"
+
+        // Rotators are given the same traces.
+        let other = evaluate_environment(source, "p/root", environments, context, EvalMode {})
+        let given = member(other.graph, other.value ?? 0u64, "a") ?? 0u64
+        let traced = traced_value(mut other.graph, given, "first")
+        assert traced.traces[0].0.is_empty()
+        assert environment_of_id(traced.traces[0].1.get("base")?)? == "first"
+    }
 }
 
 test "a definition with errors can be left unevaluated" {

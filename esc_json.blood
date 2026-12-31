@@ -175,7 +175,15 @@ pub fn JsonText.raw(mut out: JsonText, json: str) {
     out.text.push_str(json)
 }
 
-pub fn JsonText.value(mut out: JsonText, json: std.json.Value) { out.raw(json.encode()) }
+pub fn JsonText.value(mut out: JsonText, json: std.json.Value) {
+    // Literal schemas repeat these scalars throughout the expression and value trees.
+    match json {
+        .Str(text) => out.str(text),
+        .Bool(truth) => out.bool(truth),
+        .Null => out.null(),
+        _ => out.raw(json.encode()),
+    }
+}
 
 pub fn JsonText.null(mut out: JsonText) { out.raw("null") }
 
