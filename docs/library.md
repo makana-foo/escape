@@ -12,6 +12,7 @@ Use the Blood package `escape` and the `escape` namespace. Pass a definition as 
 | `evaluated_environment_json` | Serialize only the `esc.Environment`. Returns `None` if no value was evaluated or the output exceeds `max_output`. |
 | `evaluate_with_host` | Use map-based imports and return just values, secret and unknown paths, diagnostic strings, and patches. |
 | `ProviderValue.to_esc_json`, `ProviderValue.from_esc_json` | Convert provider values to and from `esc.Value` JSON. |
+| `ProviderValue.members_to_esc_json` | Serialize the inputs of a provider or rotator as a JSON map of `esc.Value`s. |
 
 The simplified result from `evaluate_with_host` lists secret paths but does not mask their values. Treat it as sensitive. `EvalMode.checking` selects symbolic checking, and `show_secrets` allows decryption during checking. `show_secrets` does not redact output or prevent normal evaluation from decrypting. `rotate` requests rotation; `rotate_paths` selects rotators by property path relative to `values`, with an empty list selecting all. If one of the paths cannot be read, that is reported and nothing is rotated. `Outcome.rotations` lists the selected rotators in document order, each with its path and, if it has no new state, the reason. A path that no rotator is at is not in the list.
 
@@ -23,7 +24,7 @@ Implement [`Providers`](../esc_provider.blood) to supply provider schemas and ev
 
 Both rotator operations receive the rotator's property path in the definition of `currentEnvironment`. Use it in `rotate` to store the new state durably before returning it. The evaluation can still fail afterwards, when the old credential may be gone.
 
-`ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
+`ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read or is not an `esc.Value` at some level, such as `{}` or a `secret` that is not a boolean. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
 
 Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
 

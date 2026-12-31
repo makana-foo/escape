@@ -578,26 +578,47 @@ pub fn ProviderValue.to_esc_json(v: ProviderValue) -> str {
     JsonText.finish(move out)
 }
 
-priv fn is_marked(exported: std.json.DocNode, mark: str) -> bool {
-    let found = exported.get(mark) ?? { return false }
-    found.as_bool() ?? false
+/// The members of an object as the JSON map of `esc.Value`s that Pulumi ESC gives providers as inputs.
+pub fn ProviderValue.members_to_esc_json(v: ProviderValue) -> str {
+    let out = JsonText.new()
+    out.begin_object()
+    if v.value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.key(keys[i])
+            write_state(mut out, values[i], v, property_path("", keys[i]), v.secret)
+        }
+    }
+    out.end_object()
+    JsonText.finish(move out)
 }
 
-priv fn read_marked(exported: std.json.DocNode, path: str, mut out: ProviderValue) -> std.json.Value {
-    if !path.is_empty() && is_marked(exported, "secret") { out.secret_paths.push(path.clone()) }
+priv fn not_esc_value(path: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(path.clone()), expected: expected.clone(), found: .Other }
+}
+
+// A mark that is there but is no boolean is refused: taken as false, it would reveal a secret.
+priv fn is_marked(exported: std.json.DocNode, path: str, mark: str) -> bool fails { std.json.Bad } {
+    let found = exported.get(mark) ?? { return false }
+    if found.kind() == .Null { return false }
+    found.as_bool() ?? { fail not_esc_value(path, "a boolean `$mark`") }
+}
+
+priv fn read_marked(exported: std.json.DocNode, path: str, mut out: ProviderValue) -> std.json.Value fails { std.json.Bad } {
+    let secret = is_marked(exported, path, "secret")?
+    if path.is_empty() { out.secret = secret } else if secret { out.secret_paths.push(path.clone()) }
     if exported.get("trace") is .Some(trace) { out.traces.push((path.clone(), value_of(trace))) }
-    if is_marked(exported, "unknown") {
+    if is_marked(exported, path, "unknown")? {
         out.unknown_paths.push(path.clone())
         return std.json.Value.Null
     }
-    let inner = exported.get("value") ?? { return std.json.Value.Null }
+    let inner = exported.get("value") ?? { fail not_esc_value(path, "an object with a `value`") }
     match inner.kind() {
         .Array => {
             let items = Vec.with_capacity<std.json.Value>(inner.len())
             let elements = inner.elems()
             while elements.next(inner) is .Some(element) {
                 let at = "$path[${items.len()}]"
-                items.push(read_marked(element, at, mut out))
+                items.push(read_marked(element, at, mut out)?)
             }
             std.json.Value.List(move items.items)
         },
@@ -607,7 +628,7 @@ priv fn read_marked(exported: std.json.DocNode, path: str, mut out: ProviderValu
             let fields = inner.fields()
             while fields.next(inner) is .Some(field) {
                 let key = field.key_str()
-                values.push(read_marked(field.value, property_path(path, key), mut out))
+                values.push(read_marked(field.value, property_path(path, key), mut out)?)
                 keys.push(move key)
             }
             std.json.Value.Object { keys: move keys.items, values: move values.items }
@@ -616,13 +637,13 @@ priv fn read_marked(exported: std.json.DocNode, path: str, mut out: ProviderValu
     }
 }
 
-/// The reverse of `to_esc_json`. It takes text because `std.json` reads values only 256 levels deep,
-/// and each level of an `esc.Value` takes two.
+/// The reverse of `to_esc_json`. Every level has to be an object with a `value` or `unknown: true`, as
+/// Pulumi ESC writes them. It takes text because `std.json` reads values only 256 levels deep, and each
+/// level of an `esc.Value` takes two.
 pub fn ProviderValue.from_esc_json(text: str) -> ProviderValue fails { std.json.Bad } {
     let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: ESC_JSON_DEPTH })?
-    let exported = doc.root()
-    let out = ProviderValue { value: std.json.Value.Null, secret: is_marked(exported, "secret") }
-    let value = read_marked(exported, "", mut out)
+    let out = ProviderValue { value: std.json.Value.Null }
+    let value = read_marked(doc.root(), "", mut out)?
     out.value = move value
     out
 }
@@ -925,6 +946,18 @@ test "a provider value survives its ESC form" {
     assert back.value == value.value && !back.secret
     assert back.secret_paths.len() == 2 && back.secret_paths.contains("c") && back.secret_paths.contains(r#"["a b"][0]"#)
     assert back.unknown_paths.len() == 1 && back.unknown_paths.contains(r#"["a b"][1]"#)
+    let members = std.json.Value.parse(value.members_to_esc_json())?
+    assert members.get("c")?.get("secret")?.as_bool() == .Some(true)
+    assert members.get("a b")?.get("value")?.at(0)?.get("value")?.as_u64() == .Some(1)
+}
+
+test "JSON that is not an ESC value is refused at any level" {
+    for text in ["{}", "[]", "null", "1", r#"{"value":{"a":1}}"#, r#"{"value":[{}]}"#, r#"{"value":[{"value":"x","secret":"yes"}]}"#, r#"{"value":1,"secret":1}"#] {
+        assert (try ProviderValue.from_esc_json(text)) is .Err(_)
+    }
+    for text in [r#"{"value":null}"#, r#"{"unknown":true}"#, r#"{"value":1,"secret":null}"#, r#"{"value":{},"other":1}"#] {
+        assert (try ProviderValue.from_esc_json(text)) is .Ok(_)
+    }
 }
 
 test "repeated interpolation is bounded" {
