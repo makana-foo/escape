@@ -1,6 +1,6 @@
 # Benchmark escape and Pulumi ESC
 
-escape's median speedup over Pulumi ESC across 13 workloads was **9.3× native** and **22.6× on WebAssembly**. See the [results and charts](benchmarks/RESULTS.md) or download the [raw data](benchmarks/results.json).
+escape's median speedup over Pulumi ESC across 13 workloads was **9.4× native** and **4.1× on WebAssembly**. See the [results and charts](benchmarks/RESULTS.md) or download the [raw data](benchmarks/results.json).
 
 ## Run the benchmarks
 
@@ -79,6 +79,8 @@ builds the others at the size in their names.
 - Pulumi ESC uses Go's default garbage collector, which may use other cores. escape evaluates on one thread. The comparisons
   measure elapsed time, not CPU time.
 - Measurements came from one machine under WSL2, without CPU pinning or frequency control. Speedups and savings can vary on other hardware.
+- About 0.3 ms of each WASM evaluation by escape does not depend on the definition; about 0.2 ms of that is making the instance.
+  It is most of the time for the smallest workloads, and little of it for `generated-200`.
 - The WASM timing uses Node's V8 engine. Other engines can differ, in particular in what a new instance and suspending cost.
 - Pulumi ESC's module uses the standard Go toolchain. TinyGo can produce smaller modules but was not tested.
 - The two engines serialize object members in different orders. The JSON content is the same.
