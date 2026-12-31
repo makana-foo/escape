@@ -14,8 +14,8 @@ const status = { noResult: 1, failed: 2 };
 // In bytes. An instance has 128 MiB for these and everything else.
 const defaultLimits = { budget: 64 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
 
-// The most memory, in bytes, that an instance is kept with. Restoring more takes longer than it saves.
-const keptMemory = 4 * 2 ** 20;
+// The most memory, in bytes, that an instance is kept with, as it never shrinks.
+const keptMemory = 16 * 2 ** 20;
 
 // What providers and rotators are told about where they run, as Pulumi's `EnvExecContext`.
 function executionContext(values) {
@@ -143,7 +143,7 @@ function instantiate(module) {
   const start = WebAssembly.promising(exports.esc_run);
 
   return {
-    memory: () => new Uint8Array(exports.memory.buffer),
+    size: () => exports.memory.buffer.byteLength,
     async run(number, request, host) {
       operation = { functions: calls(host), answer: request };
       await start(number, request.length);
@@ -154,25 +154,19 @@ function instantiate(module) {
   };
 }
 
-// Runs operations, each in an instance that no other has while it runs. Making one takes longer than
-// evaluating a small definition, so one is kept for the next operation. Its memory is all the state it
-// has, as its stack is empty between operations. Restoring that leaves nothing of the last operation.
+// Runs operations, each in an instance that no other has while it runs: they would share a stack, and
+// could end in another order than they began. Making an instance takes longer than evaluating a small
+// definition, so one is kept for the next operation.
 function createRunner(module) {
   let idle;
-  let initial;
 
   function take() {
     const instance = idle ?? instantiate(module);
     idle = undefined;
-    initial ??= instance.memory().slice();
     return instance;
   }
   function giveBack(instance) {
-    const memory = instance.memory();
-    if (idle || memory.length > keptMemory) return;
-    memory.set(initial);
-    memory.fill(0, initial.length);
-    idle = instance;
+    if (instance.size() <= keptMemory) idle = instance;
   }
   return async (operation, request, host) => {
     const encoded = encoder.encode(JSON.stringify(request));

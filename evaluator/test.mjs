@@ -548,41 +548,27 @@ async function instancesOf(work) {
     WebAssembly.Instance = Instance;
   }
 }
-const holds = (memory, text) => Buffer.from(memory.buffer).includes(text);
 
-test("an instance is used again without anything of the last operation", () =>
+test("an instance is used again whatever came of the last operation", () =>
   instancesOf(async (own, memories) => {
     const encrypted = await own.encryptSecrets("p/root", "values: {a: {fn::secret: hunter2}}\n", secrets);
-    let suspended;
-    const reading = host({
-      decrypt: async (...options) => {
-        suspended = holds(memories[0], "p/root");
-        return secrets.decrypt(...options);
-      },
-    });
-    const first = await own.open(request(encrypted.yaml), reading);
+    const read = () => own.open(request(encrypted.yaml), host());
+    const first = await read();
     assert.match(first.environment, /hunter2/);
-    assert.equal(memories.length, 1);
-    // What is looked for is there while an operation runs, and only then.
-    assert(suspended);
-    for (const text of ["hunter2", "p/root", "fn::secret: "]) assert(!holds(memories[0], text), text);
-    assert.deepEqual(await own.open(request(encrypted.yaml), reading), first);
-    // A failure of the host ends an operation normally, unlike a crash.
-    await assert.rejects(
-      own.encryptSecrets("p/root", "values: {a: {fn::secret: hunter2}}\n", {
-        ...secrets,
-        encrypt: () => Promise.reject(new Error("offline")),
-      }),
-      /offline/,
-    );
-    assert(!holds(memories[0], "hunter2"));
-    // Memory that an operation added is cleared as well, as it stays.
-    const before = memories[0].buffer.byteLength;
-    const keys = Array.from({ length: 1_000 }, (_, i) => `  k${i}: hunter${i}\n`).join("");
-    assert.match((await own.open(request(`values:\n${keys}`), reading)).environment, /hunter999/);
-    assert(memories[0].buffer.byteLength > before);
-    assert(!holds(memories[0], "hunter"));
-    assert.deepEqual(await own.open(request(encrypted.yaml), reading), first);
+    const offline = { ...secrets, encrypt: () => Promise.reject(new Error("offline")) };
+    const keys = Array.from({ length: 1_000 }, (_, i) => `  k${i}: v${i}\n`).join("");
+    const others = [
+      // A failure of the host ends an operation normally, unlike a crash.
+      () => assert.rejects(own.encryptSecrets("p/root", "values: {a: {fn::secret: x}}\n", offline), /offline/),
+      () => own.open(request("values: ["), host()),
+      () => own.open(request('values: {a: "${b}", b: "${a}"}\n'), host()),
+      () => own.open(request("imports: [p/none]\nvalues: {}\n"), host()),
+      () => own.open(request(`values:\n${keys}`), host()),
+    ];
+    for (const other of others) {
+      await other();
+      assert.deepEqual(await read(), first);
+    }
     assert.equal(memories.length, 1);
   }));
 
@@ -612,9 +598,9 @@ test("operations that overlap, crash or take much memory do not share an instanc
     await small();
     assert.equal(memories.length, 3);
 
-    const keys = Array.from({ length: 5_000 }, (_, i) => `  k${i}: v\n`).join("");
+    const keys = Array.from({ length: 15_000 }, (_, i) => `  k${i}: v\n`).join("");
     await own.open(request(`values:\n${keys}`), host());
-    assert(memories[2].buffer.byteLength > 4 * 2 ** 20);
+    assert(memories[2].buffer.byteLength > 16 * 2 ** 20);
     await small();
     assert.equal(memories.length, 4);
   }));

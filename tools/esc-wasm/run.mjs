@@ -48,8 +48,8 @@ const host = {
   decrypt: flip,
 };
 
-// `evaluate` evaluates so many times and returns the last output, `measured` is the memory and stack of
-// the instance that evaluated last.
+// `evaluate` evaluates so many times and returns the last output, `memory` is all the memory the
+// instance has that evaluated last.
 const engine = request.runtime ? await pulumi() : escape();
 
 async function pulumi() {
@@ -75,54 +75,48 @@ async function pulumi() {
 function escape() {
   // The evaluator's defaults, unless the request has limits.
   const limits = request.budget ? { budget: request.budget, maxOutput: request.output } : {};
-  let evaluator = createEvaluator(module, limits);
+  const evaluator = createEvaluator(module, limits);
   const evaluation = {
     name: request.name,
     yaml: request.source,
     context: JSON.parse(request.context),
     trace: true,
   };
-  let measured;
+  let exports;
+  let atRest;
   return {
     evaluate: async (repeats) => {
       let last;
       for (let i = 0; i < repeats; i++) last = await evaluator.open(evaluation, host);
       return last;
     },
-    // Measures the instance of an evaluation, until what this returns is called. The stack is the first
-    // MiB of its memory, growing down, so the lowest byte that changed says how much was used. The
-    // evaluator clears the memory of an instance that it keeps, so an evaluation that does not crash is
-    // measured when it replies, which it does last.
+    // Keeps the instance of an evaluation, until what this returns is called. The stack is the first
+    // MiB of its memory, growing down, so the lowest byte that changed says how much was used.
     observe: () => {
       const { Instance } = WebAssembly;
       WebAssembly.Instance = class extends Instance {
-        constructor(module, { env }) {
-          let replied;
-          const reply = (...result) => {
-            env.esc_reply(...result);
-            replied = now();
-          };
-          super(module, { env: { ...env, esc_reply: reply } });
-          const { memory } = this.exports;
-          const atRest = memory.buffer.byteLength;
-          const stack = () => new Uint8Array(memory.buffer, 0, STACK - 256);
-          if (stack().some((byte) => byte !== 0)) throw new Error("the stack is not where it is expected");
-          stack().fill(UNTOUCHED);
-          const now = () => {
-            const lowest = stack().findIndex((byte) => byte !== UNTOUCHED);
-            const used = memory.buffer.byteLength;
-            return { at_rest: atRest, used, stack: lowest < 0 ? 0 : STACK - lowest };
-          };
-          measured = () => replied ?? now();
+        constructor(...options) {
+          super(...options);
+          exports = this.exports;
+          atRest = exports.memory.buffer.byteLength;
+          const stack = new Uint8Array(exports.memory.buffer, 0, STACK - 256);
+          if (stack.some((byte) => byte !== 0)) throw new Error("the stack is not where it is expected");
+          stack.fill(UNTOUCHED);
         }
       };
       return () => {
         WebAssembly.Instance = Instance;
-        // The last one keeps the instance that measures.
-        evaluator = createEvaluator(module, limits);
       };
     },
-    measured: () => measured(),
+    measured: () => {
+      const stack = new Uint8Array(exports.memory.buffer, 0, STACK - 256);
+      const lowest = stack.findIndex((byte) => byte !== UNTOUCHED);
+      return {
+        at_rest: atRest,
+        used: exports.memory.buffer.byteLength,
+        stack: lowest < 0 ? 0 : STACK - lowest,
+      };
+    },
   };
 }
 
