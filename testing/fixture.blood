@@ -32,7 +32,7 @@ pub layer FixtureProviders: escape.Providers {
         }
     }
 
-    fn rotator_open(name: str, inputs: escape.ProviderValue, state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+    fn rotator_open(name: str, _path: str, inputs: escape.ProviderValue, state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
         if name == "echo" {
             let next = inputs.member("next")
             let current = state.member("current")
@@ -44,7 +44,7 @@ pub layer FixtureProviders: escape.Providers {
         state.clone()
     }
 
-    fn rotate(name: str, inputs: escape.ProviderValue, state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+    fn rotate(name: str, _path: str, inputs: escape.ProviderValue, state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
         let next = Vec.new<(str, escape.ProviderValue)>()
         if name == "echo" {
             let value = inputs.member("next")

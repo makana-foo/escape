@@ -26,14 +26,16 @@ layer CountingRotator: Providers {
         RotatorSchema { inputs: s_always(), state: s_type("object"), outputs: s_always() }
     }
 
-    fn rotator_open(_name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
+    fn rotator_open(_name: str, path: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
         ProviderValue.object([
             ("count", state.member("count")), ("context", ProviderValue { value: context.clone() }),
             ("traces", ProviderValue { value: std.json.Value.from_u64(inputs.traces.len()) }),
+            ("path", ProviderValue { value: std.json.Value.Str(path.clone()) }),
         ])
     }
 
-    fn rotate(_name: str, _inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
+    fn rotate(name: str, path: str, _inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
+        if name == "broken" { fail ProviderError { message: "refused at $path" } }
         let before = state.member("count").value.as_u64() ?? 0u64
         let next = std.json.object()
         next.push("count", std.json.Value.from_u64(before + 1))
@@ -84,6 +86,49 @@ test "rotators are given the execution context of the environment they are in" {
         let context = opened.values.get("a")?.get("context")?
         assert name_in(context, "user") == "me"
         assert name_in(context, "currentEnvironment") == "p/child" && name_in(context, "rootEnvironment") == "p/root"
+    }
+}
+
+priv fn outcomes(source: str, paths: Vec<str>) -> Vec<str> {
+    let none = no_environments()
+    provide { CountingRotator } {
+        let run = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true, rotate_paths: paths.clone() })
+        [ "${r.path} ${r.name} ${r.state_path}: ${r.error ?? "rotated"}" for r in run.rotations ]
+    }
+}
+
+test "each selected rotator has an outcome, in the order of the definition" {
+    // The last line has no byte offsets, so all of these are on it.
+    let source = "values: {z: {fn::rotate::counting: {inputs: {}}}, a: [{fn::rotate::broken: {inputs: {}}}], b.c: {fn::rotate::counting: {inputs: {k: \"$${nope}\"}}}}"
+    let all = outcomes(source, [])
+    assert all.len() == 3
+    assert all[0] == "z counting values.z[\"fn::rotate::counting\"].state: rotated"
+    assert all[1] == "a[0] broken values.a[0][\"fn::rotate::broken\"].state: refused at a[0]"
+    assert all[2].starts_with("[\"b.c\"] counting ") && all[2].contains("nope")
+    let one = outcomes(source, ["[\"a\"][0]"])
+    assert one.len() == 1 && one[0].starts_with("a[0] broken ")
+    // An empty path is `values` itself, not every rotator.
+    for path in ["nope", ""] { assert outcomes(source, [path.clone()]).is_empty() }
+}
+
+test "nothing is rotated when a path cannot be read" {
+    let source = "values: {a: {fn::rotate::counting: {inputs: {}, state: {count: 1}}}}"
+    let none = no_environments()
+    provide { CountingRotator } {
+        for path in ["a}typo", "a[", "a."] {
+            let run = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true, rotate_paths: ["a", path.clone()] })
+            assert run.patches.is_empty() && run.diags.len() == 1 && run.diags[0].summary.starts_with("invalid rotation path")
+            assert run.rotations.len() == 1 && run.rotations[0].error is .Some(_)
+        }
+    }
+}
+
+test "rotators are told where they are" {
+    let none = no_environments()
+    provide { CountingRotator } {
+        let source = "values: {a: [{x.y: {fn::rotate::counting: {inputs: {}, state: {count: 1}}}}]}"
+        let opened = evaluate_with_host(source, "p/root", none, none, EvalMode {})
+        assert opened.values.get("a")?.at(0)?.get("x.y")?.get("path")?.as_str() == .Some("a[0][\"x.y\"]")
     }
 }
 

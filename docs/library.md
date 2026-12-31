@@ -13,13 +13,15 @@ Use the Blood package `escape` and the `escape` namespace. Pass a definition as 
 | `evaluate_with_host` | Use map-based imports and return just values, secret and unknown paths, diagnostic strings, and patches. |
 | `ProviderValue.to_esc_json`, `ProviderValue.from_esc_json` | Convert provider values to and from `esc.Value` JSON. |
 
-The simplified result from `evaluate_with_host` lists secret paths but does not mask their values. Treat it as sensitive. `EvalMode.checking` selects symbolic checking, and `show_secrets` allows decryption during checking. `show_secrets` does not redact output or prevent normal evaluation from decrypting. `rotate` requests rotation; `rotate_paths` selects rotators by property path relative to `values`, with an empty list selecting all.
+The simplified result from `evaluate_with_host` lists secret paths but does not mask their values. Treat it as sensitive. `EvalMode.checking` selects symbolic checking, and `show_secrets` allows decryption during checking. `show_secrets` does not redact output or prevent normal evaluation from decrypting. `rotate` requests rotation; `rotate_paths` selects rotators by property path relative to `values`, with an empty list selecting all. If one of the paths cannot be read, that is reported and nothing is rotated. `Outcome.rotations` lists the selected rotators in document order, each with its path and, if it has no new state, the reason. A path that no rotator is at is not in the list.
 
 ## Supply imports, providers, and secret handling
 
 Implement [`Environments`](../esc_provider.blood) when imports need access control, name resolution, or lookup outside a map. The evaluator authorizes each import, including a lookup for an already loaded import. The loader returns the source and the resolved name, such as `p/a` for `p/a@2`. Source ranges, `currentEnvironment`, and decryption use that resolved name.
 
 Implement [`Providers`](../esc_provider.blood) to supply provider schemas and evaluation, rotator schemas and operations, and encryption and decryption. The default `NoProviders` supplies none of these. Use `ProviderValue` to pass JSON with secret and unknown paths, such as `a.b[0]`; unknown values hold `null`. Providers and rotators also receive the execution context, including `currentEnvironment` and `rootEnvironment`. Rotators return the new state to persist, which must be an object. Mark secrets on its members: a state that is secret as a whole is written in a form that cannot be read back.
+
+Both rotator operations receive the rotator's property path in the definition of `currentEnvironment`. Use it in `rotate` to store the new state durably before returning it. The evaluation can still fail afterwards, when the old credential may be gone.
 
 `ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
 

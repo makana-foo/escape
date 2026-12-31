@@ -100,6 +100,17 @@ pub struct Patch {
     state: ProviderValue,
 }
 
+/// What became of a rotator of the root definition that was asked to rotate.
+pub struct Rotation {
+    /// Its property path relative to `values`, as in `EvalMode.rotate_paths`.
+    path: str,
+    name: str,
+    /// Where its state is, as in `Patch.path`.
+    state_path: str,
+    /// Why it has no new state.
+    error: Option<str>,
+}
+
 struct Run {
     g: Graph,
     contexts: Vec<Context>,
@@ -108,8 +119,11 @@ struct Run {
     context: std.json.Value,
     validating: bool,
     show_secrets: bool,
+    // Relative to `values`.
     rotate_paths: Set<str>,
     patches: Vec<Patch>,
+    // The rotators that were called to rotate, by path, with why it failed.
+    rotated: Map<str, Option<str>>,
     // Bytes left for values, so that repeated references cannot grow without bound.
     budget: u64,
     exhausted: bool = false,
@@ -1427,6 +1441,71 @@ priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
     r.contexts[ctx].rotating && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
 }
 
+/// A property path as rotators are listed and selected by; none if it cannot be read.
+pub fn rotator_path(requested: str) -> Option<str> {
+    let text = "$requested}"
+    let parsed = parse_access(text, 0)
+    if !parsed.errors.is_empty() || parsed.end != text.len() { return .None }
+    let out = ""
+    for part in parsed.accessors {
+        match part {
+            .Key(key) => { out = join_key(out, key) },
+            .Index(index) => { out = "$out[$index]" },
+        }
+    }
+    .Some(out)
+}
+
+// A path in a definition, relative to `values`; none if it is elsewhere.
+priv fn value_path(path: str) -> Option<str> {
+    if path.starts_with("values.") { return .Some(path[7..path.len()].clone()) }
+    if path.starts_with("values[") { return .Some(path[6..path.len()].clone()) }
+    .None
+}
+
+priv fn is_before(a: Pos, b: Pos) -> bool { a.line < b.line || (a.line == b.line && a.column < b.column) }
+
+// Why a rotator was not called: the first error in it, which is in its inputs or state.
+priv fn not_evaluated(diags: Vec<Diag>, at: Span) -> str {
+    for d in diags {
+        if d.severity == 1 && d.span is .Some(span) && span.file == at.file
+            && !is_before(span.begin, at.begin) && !is_before(at.end, span.begin) {
+            return d.summary.clone()
+        }
+    }
+    "rotation was not evaluated"
+}
+
+// What became of the selected rotators of the root definition, in its order. Positions are compared by
+// line and column, as the last line has no byte offsets.
+priv fn rotations(r: Run, every: bool) -> Vec<Rotation> {
+    let ids = Vec.new<u64>()
+    for id in 0..r.g.ast.nodes.len() {
+        let node = r.g.ast.nodes[id]
+        if node.kind == .Rotate && node.span is .Some(span) && span.file == 0 { ids.push(id) }
+    }
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        let left = (r.g.ast.nodes[a].span ?? { return Ordering.Equal }).begin
+        let right = (r.g.ast.nodes[b].span ?? { return Ordering.Equal }).begin
+        if is_before(left, right) { Ordering.Less } else if is_before(right, left) { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out = Vec.new<Rotation>()
+    for id in ids {
+        let document_path = r.g.ast.path_of(id)
+        let path = value_path(document_path) ?? continue
+        if !every && !r.rotate_paths.contains(path) { continue }
+        let key = r.g.ast.name(id) ?? continue
+        let name = r.g.ast.operand(id, 0) ?? continue
+        let span = r.g.ast.nodes[id].span ?? continue
+        let error = r.rotated.get(path) ?? Option.Some(not_evaluated(r.diags, span))
+        out.push(Rotation {
+            path: move path, name: r.g.ast.text_of(name).to_owned(),
+            state_path: "${join_key(document_path, r.g.ast.text_of(key))}.state", error: move error,
+        })
+    }
+    out
+}
+
 priv fn prepare_rotate(mut r: Run, mut f: Frame) -> bool needs { Providers } {
     let x = f.x
     f.out = new_value(mut r, Value { def: x, schema: ALWAYS })
@@ -1463,12 +1542,14 @@ priv fn rotate(mut r: Run, f: Frame) -> u64 needs { Providers } {
     if refuses_non_finite(mut r, x, inputs) || refuses_non_finite(mut r, x, state) { return unknown_result(mut r, out) }
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let doc_path = node_path(r.g, x)
+    let place = value_path(doc_path) ?? { return unknown_result(mut r, out) }
     let input = traced_value(mut r.g, inputs, "")
     let current = traced_value(mut r.g, state, "")
     if !current.value.is_object() { current = nothing_marked() }
-    if should_rotate(r, ctx, doc_path) {
-        let next = try { Providers.rotate(provider, input, current, r.contexts[ctx].context_json)? } catch {
+    if should_rotate(r, ctx, place) {
+        let next = try { Providers.rotate(provider, place, input, current, r.contexts[ctx].context_json)? } catch {
             ProviderError { message } => {
+                r.rotated.insert(place.clone(), .Some(message.clone()))
                 expr_error(mut r, x, "rotate: $message")
                 return unknown_result(mut r, out)
             },
@@ -1477,11 +1558,12 @@ priv fn rotate(mut r: Run, f: Frame) -> u64 needs { Providers } {
         let name = r.g.ast.name(node) ?? return unknown_result(mut r, out)
         let path = join_key(doc_path, r.g.ast.text_of(name))
         r.patches.push(Patch { path: "$path.state", state: next.clone() })
+        r.rotated.insert(place.clone(), .None)
         // The new state is opened as if it had already been written back.
         current = next.clone()
         if !current.value.is_object() { current = nothing_marked() }
     }
-    let output = try { Providers.rotator_open(provider, input, current, r.contexts[ctx].context_json)? } catch {
+    let output = try { Providers.rotator_open(provider, place, input, current, r.contexts[ctx].context_json)? } catch {
         ProviderError { message } => {
             expr_error(mut r, x, message.clone())
             return unknown_result(mut r, out)
@@ -1917,7 +1999,8 @@ pub struct EvalMode {
     checking: bool = false,
     show_secrets: bool = false,
     rotate: bool = false,
-    // Property paths of the rotators to rotate; all of them when empty.
+    // Property paths of the rotators to rotate; all of them when empty. Nothing is rotated if one cannot
+    // be read, which is reported.
     rotate_paths: Vec<str> = [],
     /// Roughly the bytes of memory an evaluation may take, not counting what it is serialized to.
     budget: u64 = 201326592,
@@ -1944,19 +2027,9 @@ pub struct Outcome {
     diags: Vec<Diag>,
     load_diags: Vec<Diag>,
     patches: Vec<Patch>,
+    /// The rotators that were asked to rotate, in the order of the definition.
+    rotations: Vec<Rotation>,
     traces: bool,
-}
-
-priv fn canonical_path(requested: str) -> str {
-    let parsed = parse_access("$requested}", 0)
-    let out = "values"
-    for part in parsed.accessors {
-        match part {
-            .Key(key) => { out = join_key(out, key) },
-            .Index(index) => { out = "$out[$index]" },
-        }
-    }
-    out
 }
 
 /// Evaluates, checks or rotates the environment `source` defines. Imports are
@@ -1974,9 +2047,18 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
-        patches: Vec.new<Patch>(), budget: mode.budget, depth: 0, max_depth: mode.max_depth,
+        patches: Vec.new<Patch>(), rotated: Map.new<str, Option<str>>(),
+        budget: mode.budget, depth: 0, max_depth: mode.max_depth,
     }
-    for requested in mode.rotate_paths { r.rotate_paths.insert(canonical_path(requested)); }
+    let rotating = mode.rotate
+    if mode.rotate {
+        for requested in mode.rotate_paths {
+            if rotator_path(requested) is .Some(path) { r.rotate_paths.insert(path) } else {
+                rotating = false
+                r.diags.push(Diag { summary: "invalid rotation path ${go_quoted(requested)}" })
+            }
+        }
+    }
     let load_diags = Vec.new<Diag>()
     let value: Option<u64> = .None
     let ctx = 0u64
@@ -1995,7 +2077,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
             r.g.exprs.reserve(nodes - keys)
             r.g.values.reserve(nodes - keys)
             r.g.schemas.reserve(nodes - keys)
-            ctx = new_context(mut r, decl.clone(), name, name, "", true, mode.rotate)
+            ctx = new_context(mut r, decl.clone(), name, name, "", true, rotating)
             value = .Some(run(mut r, ctx))
         }
     }
@@ -2005,6 +2087,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         root = r.contexts[ctx].root
         my_context = r.contexts[ctx].my_context
     }
+    let rotated = if mode.rotate { rotations(r, mode.rotate_paths.is_empty()) } else { Vec.new<Rotation>() }
     let outcome = Outcome {
         graph: Graph {
             ast: std.mem.replace(mut r.g.ast, Ast.new()),
@@ -2016,7 +2099,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         },
         name: name.clone(), value, context: my_context, root,
         diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),
-        traces: mode.traces,
+        rotations: move rotated, traces: mode.traces,
     }
     refuse_non_finite(mut outcome)
     outcome

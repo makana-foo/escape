@@ -89,10 +89,11 @@ pub service Providers default NoProviders {
     fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
     fn encrypt(environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
     fn rotator(name: str) -> RotatorSchema fails { ProviderError }
-    // `state` is null when the definition has none. Returns the outputs.
-    fn rotator_open(name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
-    // Returns the state to persist.
-    fn rotate(name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
+    // `path` is where the rotator is in its definition, as in `EvalMode.rotate_paths`. `state` is null
+    // when the definition has none. Returns the outputs.
+    fn rotator_open(name: str, path: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
+    // Returns the state to persist. It exists only in this evaluation until the host stores it.
+    fn rotate(name: str, path: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
 }
 
 /// An environment's definition, under the name the host resolved it to, such as
@@ -142,11 +143,11 @@ pub layer NoProviders: Providers {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 
-    fn rotator_open(name: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
+    fn rotator_open(name: str, _path: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 
-    fn rotate(name: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
+    fn rotate(name: str, _path: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 }
