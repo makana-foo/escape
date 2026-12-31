@@ -34,10 +34,12 @@ jobs:
         run: |
           version=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' package.blood)
           test -n "$version"
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "Tag $TAG does not match the package version v$version" >&2
-            exit 1
-          fi
+          for found in "$version" "$(jq -r .version evaluator/package.json)"; do
+            if [[ "$TAG" != "v$found" ]]; then
+              echo "Tag $TAG does not match the package version v$found" >&2
+              exit 1
+            fi
+          done
 
   build:
     strategy:
@@ -130,9 +132,42 @@ jobs:
           path: escape-wasm32-wasi.tar.gz
           if-no-files-found: error
 
+  evaluator:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - name: Install WebAssembly link tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - uses: actions/setup-node@v4
+        with:
+          # Has WebAssembly.Suspending without a flag.
+          node-version: '26'
+      - name: Build and package the evaluator for JavaScript
+        working-directory: evaluator
+        run: |
+          npm run build
+          mv "$(npm pack --silent)" ../escape-evaluator.tgz
+      # The tests import the package by name, so here they run against the archive.
+      - name: Test archive
+        run: |
+          mkdir smoke
+          cp evaluator/test.mjs smoke
+          cd smoke
+          npm init --yes > /dev/null
+          npm install --no-audit --no-fund ../escape-evaluator.tgz
+          node --test test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escape-evaluator
+          path: escape-evaluator.tgz
+          if-no-files-found: error
+
   publish:
     if: ${{ !cancelled() && needs.checks.result == 'success' && needs.version.result == 'success' }}
-    needs: [checks, version, build, wasm]
+    needs: [checks, version, build, wasm, evaluator]
     runs-on: ubuntu-24.04
     concurrency:
       group: publish-release-${{ github.ref }}

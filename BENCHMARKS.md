@@ -24,7 +24,7 @@ Each operation parses the definition and every imported environment, evaluates i
 `esc.Environment` and its diagnostics as JSON. Both engines use Pulumi ESC's test providers and crypter and serve
 imports from memory. escape's fixture code is in [testing/fixture.blood](testing/fixture.blood).
 
-Native results compare native builds. WebAssembly (WASM) results compare benchmark modules running in the same version of Node, not the downloadable WASI CLI.
+Native results compare native builds. WebAssembly (WASM) results compare benchmark modules running in the same version of Node, not the downloadable WASI CLI or evaluator for JavaScript.
 
 | Result | How to read it |
 |---|---|

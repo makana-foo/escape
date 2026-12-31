@@ -17,6 +17,7 @@ archives=(
   escape-linux-aarch64.tar.gz
   escape-macos-aarch64.tar.gz
   escape-wasm32-wasi.tar.gz
+  escape-evaluator.tgz
 )
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT

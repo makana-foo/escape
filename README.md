@@ -19,12 +19,13 @@ escape is fast and light. You can expect an order of magnitude performance incre
 
 ## Download and run
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/makana-foo/escape/releases) and extract it:
+Download a prebuilt archive from [GitHub Releases](https://github.com/makana-foo/escape/releases):
 
 - **Native CLI:** `escape-linux-x86_64.tar.gz`, `escape-linux-aarch64.tar.gz`, or `escape-macos-aarch64.tar.gz`.
-- **WASI module:** `escape-wasm32-wasi.tar.gz`, which contains `escape.wasm` for a WASI runtime such as Wasmtime.
+- **WASI module:** `escape-wasm32-wasi.tar.gz`, which contains `escape.wasm`, the CLI for a WASI runtime such as Wasmtime.
+- **Evaluator for JavaScript:** `escape-evaluator.tgz`, an npm package with a WebAssembly module and types. Your host supplies imports, providers, rotators, and encryption. See [its guide](evaluator/README.md).
 
-Both read YAML from standard input. Try the native CLI with a short definition:
+The native CLI and the WASI module read YAML from standard input. Extract the native CLI and try a short definition:
 
 ```sh
 printf 'values:\n  greeting: hello\n' | ./escape
@@ -38,11 +39,12 @@ wasmtime run escape.wasm < environment.yaml
 
 The WASI module uses default options and requires a definition with no imports. Use the native CLI to [supply imports and context](docs/cli.md#supply-imports-and-context).
 
-**Treat the JSON output as sensitive:** it can contain plaintext secrets. Read `diagnostics` even if the command exits successfully. Neither release includes providers, rotators, or support for encrypting or decrypting secrets.
+**Treat the JSON output as sensitive:** it can contain plaintext secrets. Read `diagnostics` even if the command exits successfully. Neither the native CLI nor the WASI module includes providers, rotators, or support for encrypting or decrypting secrets.
 
 ## Guides
 
 - [CLI](docs/cli.md): pass imports and context, check a definition, and read the result safely.
-- [Library](docs/library.md): embed the evaluator, implement host services, and set resource limits.
+- [Evaluator for JavaScript](evaluator/README.md): evaluate, rotate, and encrypt from JavaScript with your own host services.
+- [Library](docs/library.md): embed the evaluator in Blood, implement host services, and set resource limits.
 - [Compatibility](docs/compatibility.md): see what is compared with the Go evaluator and where behavior differs.
 - [Development](docs/development.md): run local and CI checks, compare against newer SDK versions, and publish a release.

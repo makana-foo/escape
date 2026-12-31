@@ -72,7 +72,10 @@ Run the workflow again on the same tag to fill in missing archives. Existing rel
 | `escape-linux-aarch64.tar.gz` | `escape` |
 | `escape-macos-aarch64.tar.gz` | `escape` |
 | `escape-wasm32-wasi.tar.gz` | `escape.wasm` for a WASI runtime |
+| `escape-evaluator.tgz` | The npm package `esc-evaluator`: the WebAssembly module, its JavaScript, and its types |
 
 The WASI archive is for stdin-only evaluation of a self-contained definition with default options. Use a native archive for `ESC_` controls, including import configuration. See the [CLI guide](cli.md#run-the-wasi-release) for a Wasmtime example.
+
+The version in [`evaluator/package.json`](../evaluator/package.json) has to match the tag as well. The workflow installs the npm package from its archive and runs its tests against that.
 
 With the release archives and `SHA256SUMS` in the same directory, check them with `sha256sum -c SHA256SUMS`.
