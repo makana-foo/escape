@@ -1,5 +1,95 @@
 namespace escape
 
+priv fn unexpected(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found }
+}
+
+// Reads the JSON value at `at`, which may nest `levels` deep. `std.json`'s reader of values stops at
+// 256 levels whatever it is asked for. That of documents does not, but takes more memory.
+priv fn read_json(text: [u8], mut at: u64, levels: u64) -> std.json.Value fails { std.json.Bad } {
+    at = std.json.skip_ws(text, at)
+    let start = at
+    if peek(text, at) == '"' { return std.json.Value.Str(std.json.get_str(text, mut at)?) }
+    let token = std.json.lex(text, mut at)
+    match token {
+        .Null => std.json.Value.Null,
+        .True => std.json.Value.Bool(true),
+        .False => std.json.Value.Bool(false),
+        .Number => std.json.Value.Number(std.json.Number { text: text[start..at].to_str() ?? "" }),
+        .OpenList => {
+            if levels == 0 { fail unexpected(start, "less nesting", token) }
+            let items = Vec.new<std.json.Value>()
+            at = std.json.skip_ws(text, at)
+            if peek(text, at) == ']' {
+                at += 1
+                return std.json.Value.List(move items.items)
+            }
+            loop {
+                items.push(read_json(text, mut at, levels - 1)?)
+                let end = at
+                match std.json.lex(text, mut at) {
+                    .Comma => (),
+                    .CloseList => break,
+                    other => fail unexpected(end, "',' or ']'", other),
+                }
+            }
+            std.json.Value.List(move items.items)
+        },
+        .Open => {
+            if levels == 0 { fail unexpected(start, "less nesting", token) }
+            let keys = Vec.new<str>()
+            let values = Vec.new<std.json.Value>()
+            at = std.json.skip_ws(text, at)
+            if peek(text, at) == '}' {
+                at += 1
+                return std.json.Value.Object { keys: move keys.items, values: move values.items }
+            }
+            loop {
+                at = std.json.skip_ws(text, at)
+                keys.push(std.json.get_str(text, mut at)?)
+                let colon = at
+                let next = std.json.lex(text, mut at)
+                if next != .Colon { fail unexpected(colon, "':'", next) }
+                values.push(read_json(text, mut at, levels - 1)?)
+                let end = at
+                match std.json.lex(text, mut at) {
+                    .Comma => (),
+                    .Close => break,
+                    other => fail unexpected(end, "',' or '}'", other),
+                }
+            }
+            std.json.Value.Object { keys: move keys.items, values: move values.items }
+        },
+        _ => fail unexpected(start, "a JSON value", token),
+    }
+}
+
+// `std.json.DocNode.to_value` with numbers as they are written.
+priv fn value_of(node: std.json.DocNode) -> std.json.Value {
+    match node.kind() {
+        .Null => std.json.Value.Null,
+        .Bool => std.json.Value.Bool(node.as_bool() ?? false),
+        .Number => std.json.Value.Number(std.json.Number { text: node.raw_bytes().to_str() ?? "" }),
+        .Str => std.json.Value.Str(node.as_str() ?? ""),
+        .Array => {
+            let items = Vec.with_capacity<std.json.Value>(node.len())
+            let elements = node.elems()
+            while elements.next(node) is .Some(element) { items.push(value_of(element)) }
+            std.json.Value.List(move items.items)
+        },
+        .Object => {
+            let keys = Vec.with_capacity<str>(node.len())
+            let values = Vec.with_capacity<std.json.Value>(node.len())
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                keys.push(field.key_str())
+                values.push(value_of(field.value))
+            }
+            std.json.Value.Object { keys: move keys.items, values: move values.items }
+        },
+    }
+}
+
 // Writes JSON text. An exported environment is mostly source ranges and fixed names, which this can
 // append as they stand; `std.json.Writer` escapes every name and checks its nesting.
 

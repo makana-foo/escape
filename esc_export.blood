@@ -497,18 +497,23 @@ priv fn write_diags(mut out: JsonText, key: str, ast: Ast, diags: Vec<Diag>) {
     out.end_array()
 }
 
-priv fn collect_traces(exported: std.json.Value, path: str, mut out: Vec<(str, std.json.Value)>) {
+// How deep the JSON of an `esc.Value` nests: each of its levels, or of what it is merged over, takes
+// two, and the innermost range a few more.
+priv const ESC_JSON_DEPTH: u64 = 2 * MAX_HEIGHT + 8
+
+priv fn collect_traces(exported: std.json.DocNode, path: str, mut out: Vec<(str, std.json.Value)>) {
     let trace = exported.get("trace") ?? return
-    out.push((path.clone(), move trace))
+    out.push((path.clone(), value_of(trace)))
     let inner = exported.get("value") ?? return
-    match inner {
-        .List(items) => {
-            for i in 0..items.len() { collect_traces(items[i], "$path[$i]", mut out) }
-        },
-        .Object { keys, values } => {
-            for i in 0..keys.len() { collect_traces(values[i], property_path(path, keys[i]), mut out) }
-        },
-        _ => (),
+    let elements = inner.elems()
+    let i = 0u64
+    while elements.next(inner) is .Some(element) {
+        collect_traces(element, "$path[$i]", mut out)
+        i += 1
+    }
+    let fields = inner.fields()
+    while fields.next(inner) is .Some(field) {
+        collect_traces(field.value, property_path(path, field.key_str()), mut out)
     }
 }
 
@@ -519,9 +524,8 @@ pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue
     write_value(mut writer, mut g, value, environment, true)
     let out = provider_value(g, value)
     let text = JsonText.finish(move writer)
-    if (try { std.json.decode_value_bytes(std.bytes.of_str(text), 2 * MAX_HEIGHT + 8)? }) is .Ok(exported) {
-        collect_traces(exported, "", mut out.traces)
-    }
+    let options = std.json.ParseOptions { max_depth: ESC_JSON_DEPTH }
+    if (try std.json.Doc.parse_with(text, options)) is .Ok(exported) { collect_traces(exported.root(), "", mut out.traces) }
     out
 }
 
@@ -568,33 +572,50 @@ pub fn ProviderValue.to_esc_json(v: ProviderValue) -> str {
     JsonText.finish(move out)
 }
 
-priv fn read_marked(exported: std.json.Value, path: str, mut out: ProviderValue) -> std.json.Value {
-    if !path.is_empty() && exported.get_view("secret") is .Some(.Bool(secret)) && secret { out.secret_paths.push(path.clone()) }
-    if exported.get_view("trace") is .Some(trace) { out.traces.push((path.clone(), trace.to_owned())) }
-    if exported.get_view("unknown") is .Some(.Bool(unknown)) && unknown {
+priv fn is_marked(exported: std.json.DocNode, mark: str) -> bool {
+    let found = exported.get(mark) ?? { return false }
+    found.as_bool() ?? false
+}
+
+priv fn read_marked(exported: std.json.DocNode, path: str, mut out: ProviderValue) -> std.json.Value {
+    if !path.is_empty() && is_marked(exported, "secret") { out.secret_paths.push(path.clone()) }
+    if exported.get("trace") is .Some(trace) { out.traces.push((path.clone(), value_of(trace))) }
+    if is_marked(exported, "unknown") {
         out.unknown_paths.push(path.clone())
         return std.json.Value.Null
     }
-    let inner = exported.get("value") ?? std.json.Value.Null
-    match inner {
-        .List(items) => {
-            let elements = Vec.with_capacity<std.json.Value>(items.len())
-            for i in 0..items.len() { elements.push(read_marked(items[i], "$path[$i]", mut out)) }
-            std.json.Value.List(move elements.items)
+    let inner = exported.get("value") ?? { return std.json.Value.Null }
+    match inner.kind() {
+        .Array => {
+            let items = Vec.with_capacity<std.json.Value>(inner.len())
+            let elements = inner.elems()
+            while elements.next(inner) is .Some(element) {
+                let at = "$path[${items.len()}]"
+                items.push(read_marked(element, at, mut out))
+            }
+            std.json.Value.List(move items.items)
         },
-        .Object { keys, values } => {
-            let object = std.json.object()
-            for i in 0..keys.len() { object.push(keys[i], read_marked(values[i], property_path(path, keys[i]), mut out)) }
-            std.json.ObjectBuilder.finish(move object)
+        .Object => {
+            let keys = Vec.with_capacity<str>(inner.len())
+            let values = Vec.with_capacity<std.json.Value>(inner.len())
+            let fields = inner.fields()
+            while fields.next(inner) is .Some(field) {
+                let key = field.key_str()
+                values.push(read_marked(field.value, property_path(path, key), mut out))
+                keys.push(move key)
+            }
+            std.json.Value.Object { keys: move keys.items, values: move values.items }
         },
-        _ => inner.clone(),
+        _ => value_of(inner),
     }
 }
 
-/// The reverse of `to_esc_json`.
-pub fn ProviderValue.from_esc_json(exported: std.json.Value) -> ProviderValue {
-    let secret = exported.get_view("secret") is .Some(.Bool(marked)) && marked
-    let out = ProviderValue { value: std.json.Value.Null, secret }
+/// The reverse of `to_esc_json`. It takes text because `std.json` reads values only 256 levels deep,
+/// and each level of an `esc.Value` takes two.
+pub fn ProviderValue.from_esc_json(text: str) -> ProviderValue fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: ESC_JSON_DEPTH })?
+    let exported = doc.root()
+    let out = ProviderValue { value: std.json.Value.Null, secret: is_marked(exported, "secret") }
     let value = read_marked(exported, "", mut out)
     out.value = move value
     out
@@ -894,7 +915,7 @@ test "a provider value survives its ESC form" {
         value: std.json.Value.parse(r#"{"a b":[1,null],"c":"d"}"#)?,
         secret_paths: ["c", r#"["a b"][0]"#], unknown_paths: [r#"["a b"][1]"#],
     }
-    let back = ProviderValue.from_esc_json(std.json.Value.parse(value.to_esc_json())?)
+    let back = ProviderValue.from_esc_json(value.to_esc_json())?
     assert back.value == value.value && !back.secret
     assert back.secret_paths.len() == 2 && back.secret_paths.contains("c") && back.secret_paths.contains(r#"["a b"][0]"#)
     assert back.unknown_paths.len() == 1 && back.unknown_paths.contains(r#"["a b"][1]"#)

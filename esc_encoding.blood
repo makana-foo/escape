@@ -356,28 +356,6 @@ priv fn json_number_end(text: [u8], from: u64) -> u64 {
     at
 }
 
-// Where the JSON array or object at `from` ends, going by its brackets; all of `text` if it does not.
-priv fn json_collection_end(text: [u8], from: u64) -> u64 {
-    let open = 0u64
-    let at = from
-    while at < text.len() {
-        match text[at] {
-            '"' => {
-                at = if std.json.scan_string_span(text, at, .Replace) is .Some(span) { span.end } else { text.len() }
-                continue
-            },
-            '[' | '{' => { open += 1 },
-            ']' | '}' => {
-                open -= 1
-                if open == 0 { return at + 1 }
-            },
-            _ => (),
-        }
-        at += 1
-    }
-    text.len()
-}
-
 /// The first JSON value in `text`, as `json.Decoder.Decode` reads it: what follows it is ignored,
 /// even right after a scalar.
 pub fn decode_json_value(text: str) -> std.json.Value fails { std.json.Bad } {
@@ -389,16 +367,19 @@ pub fn decode_json_value(text: str) -> std.json.Value fails { std.json.Bad } {
         't' | 'n' => { end = std.num.min(start + 4, bytes.len()) },
         'f' => { end = std.num.min(start + 5, bytes.len()) },
         '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { end = json_number_end(bytes, start) },
-        '[' | '{' => { end = json_collection_end(bytes, start) },
+        '[' | '{' => { return read_json(bytes, mut start, MAX_HEIGHT)? },
         _ => { end = bytes.len() },
     }
-    std.json.decode_value_bytes(bytes[start..end], MAX_HEIGHT)?
+    std.json.decode_value_bytes(bytes[start..end], 0)?
 }
 
 test "the first JSON value is read whatever follows it" {
     for (text, value) in [
         ("5Li", "5"), ("01", "0"), ("-1.5e2x", "-1.5e2"), ("1 2", "1"), (" truex", "true"), ("nullnull", "null"), ("\"a\\\"b\"c", "\"a\\\"b\""),
-        ("[1]x", "[1]"), ("{\"a\":[]}}", "{\"a\":[]}"), ("falsy", ""), ("1.", ""), ("1e", ""), ("-", ""), ("", ""), ("\"a", ""), ("tru", ""), ("[1,]", ""), ("tr\u{e9}", ""),
+        ("[1]x", "[1]"), ("{\"a\":[]}}", "{\"a\":[]}"),
+        (" [ 1.50 , { \"a\" : -0 , \"a\" : [ ] , \"\\u00e9\\ud800\" : { } } ] ,", "[1.50,{\"a\":-0,\"a\":[],\"é\u{fffd}\":{}}]"),
+        ("[", ""), ("[1", ""), ("[1 2]", ""), ("[01]", ""), ("[1.]", ""), ("[,1]", ""), ("[truex]", ""), ("[1}", ""), ("[\"\\x\"]", ""), ("[\"\n\"]", ""),
+        ("{\"a\"}", ""), ("{\"a\":}", ""), ("{\"a\":1,}", ""), ("{,}", ""), ("{a:1}", ""), ("{1:1}", ""), ("{\"a\" 1}", ""), ("{\"a\":1]", ""), ("{", ""), ("falsy", ""), ("1.", ""), ("1e", ""), ("-", ""), ("", ""), ("\"a", ""), ("tru", ""), ("[1,]", ""), ("tr\u{e9}", ""),
     ] {
         let found = try decode_json_value(text)
         assert (if found is .Ok(json) { json.encode() } else { "" }) == value

@@ -21,6 +21,8 @@ Implement [`Environments`](../esc_provider.blood) when imports need access contr
 
 Implement [`Providers`](../esc_provider.blood) to supply provider schemas and evaluation, rotator schemas and operations, and encryption and decryption. The default `NoProviders` supplies none of these. Use `ProviderValue` to pass JSON with secret and unknown paths, such as `a.b[0]`; unknown values hold `null`. Rotators return the new state to persist.
 
+`ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
+
 Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
 
 ## Set limits for untrusted definitions

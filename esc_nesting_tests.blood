@@ -136,12 +136,35 @@ test "a value that is deep only because of what it overrides is limited too" {
 }
 
 test "deep values are encoded, decoded and exported whole" {
-    let source = "${leveled("[", "1", "]", 200)}  b: {fn::toJSON: \"$${a}\"}\n  c: {fn::fromJSON: \"$${b}\"}\n"
-    let result = projected_alone(source)
-    assert result.diagnostics.is_empty()
-    let (leaf, levels) = innermost(result, "c")
-    assert leaf.as_u64() == .Some(1) && levels == 200
-    assert !exported(source, EvalMode {}).contains("exceed")
+    for depth in [200u64, MAX_HEIGHT - 2] {
+        let source = "${leveled("[", "1", "]", depth)}  b: {fn::toJSON: \"$${a}\"}\n  c: {fn::fromJSON: \"$${b}\"}\n"
+        let result = projected_alone(source)
+        assert result.diagnostics.is_empty()
+        let (leaf, levels) = innermost(result, "c")
+        assert leaf.as_u64() == .Some(1) && levels == depth
+        assert !exported(source, EvalMode {}).contains("exceed")
+    }
+}
+
+test "JSON that nests past the limit is refused" {
+    for (depth, message) in [(MAX_HEIGHT, "exceeds the maximum depth of"), (MAX_HEIGHT + 1, "decoding JSON string"), (100000, "decoding JSON string")] {
+        let source = "values:\n  a: {fn::fromJSON: \"${nesting_times("[", depth)}${nesting_times("]", depth)}\"}\n"
+        let result = projected_alone(source)
+        assert result.diagnostics.len() == 1 && result.diagnostics[0].contains(message)
+    }
+}
+
+test "a provider value survives its ESC form at any depth a value can have" {
+    let value = std.json.Value.Str("end")
+    let path = ""
+    for i in 0..MAX_HEIGHT - 1 {
+        let items = Vec.new<std.json.Value>()
+        items.push(move value)
+        value = std.json.Value.List(move items.items)
+        path = "$path[0]"
+    }
+    let back = ProviderValue.from_esc_json(ProviderValue { value: value.clone(), secret_paths: [path.clone()] }.to_esc_json())?
+    assert back.value == value && back.secret_paths == [path.clone()] && back.traces.len() == MAX_HEIGHT
 }
 
 test "text that doubles at every level is stopped before it is built" {
