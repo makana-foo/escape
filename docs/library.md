@@ -26,7 +26,7 @@ Both rotator operations receive the rotator's property path in the definition of
 
 `ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read or is not an `esc.Value` at some level, such as `{}` or a `secret` that is not a boolean. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
 
-Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
+Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. As in Pulumi ESC, encryption leaves an `fn::secret` as it is when its argument is not a string, as in `fn::secret: 12345`. `unencryptable_secrets` finds these; check it before storing an encrypted definition. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
 
 ## Set limits for untrusted definitions
 

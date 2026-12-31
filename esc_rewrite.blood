@@ -117,6 +117,40 @@ priv fn checked(tree: YamlTree, move rewritten: str, known: Map<str, str>) -> st
     rewritten
 }
 
+priv fn is_sealable(tree: YamlTree, id: u64) -> bool {
+    let argument = sole_member(tree, id, "fn::secret") ?? { return false }
+    if tree.nodes[argument].kind == .Str { return true }
+    let cipher = sole_member(tree, argument, "ciphertext") ?? { return false }
+    tree.nodes[cipher].kind == .Str
+}
+
+priv fn find_unsealable(tree: YamlTree, id: u64, r: Reader, mut out: Vec<Diag>) {
+    let count = tree.count(id)
+    if tree.nodes[id].kind == .Map {
+        for i in 0..count / 2 {
+            let key = tree.child(id, i * 2)
+            if std.text.eq_ignore_ascii_case(tree.value(key), "fn::secret") && !is_sealable(tree, id) {
+                let summary = "cannot encrypt: `fn::secret` must be the only key of its object and hold a string"
+                out.push(Diag { summary, span: node_span(r, tree, key) })
+            }
+            find_unsealable(tree, tree.child(id, i * 2 + 1), r, mut out)
+        }
+    } else {
+        for i in 0..count { find_unsealable(tree, tree.child(id, i), r, mut out) }
+    }
+}
+
+/// Every `fn::secret` that `encrypt_secrets` leaves in plaintext, as Pulumi ESC does, because it is not a
+/// call with a string, such as `fn::secret: 12345`. Evaluating one below `values` is an error. Check
+/// this before storing what `encrypt_secrets` returns.
+pub fn unencryptable_secrets(source: str) -> Vec<Diag> fails { RewriteError } {
+    let tree = parsed_secrets(source)?
+    let r = Reader { lines: lines_of(source), file: 0, diags: [] }
+    let out = Vec.new<Diag>()
+    find_unsealable(tree, tree.root, r, mut out)
+    out
+}
+
 pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
     let tree = parsed_secrets(source)?
     let calls = Vec.new<SecretCall>()

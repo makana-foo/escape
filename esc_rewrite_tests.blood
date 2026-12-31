@@ -47,6 +47,18 @@ test "rewriting refuses a secret in a key that is not a string" {
     }
 }
 
+test "secrets that encryption leaves in plaintext are found" {
+    for source in [
+        "values: {b: {fn::secret: 12345}}\n", "values: {b: {fn::secret: {a: hunter2}}}\n", "values: {b: {fn::secret: [x]}}\n",
+        "values: {b: {fn::secret: hunter2, x: 1}}\n", "values: {b: {Fn::Secret: hunter2}}\n", "other: [{fn::secret: true}]\n",
+        "values: {b: {fn::secret: {ciphertext: x, y: hunter2}}}\n",
+    ] {
+        let found = unencryptable_secrets(source)?
+        assert found.len() == 1 && found[0].span is .Some(_)
+    }
+    assert unencryptable_secrets("values:\n  a: {fn::secret: x}\n  b:\n    fn::secret: {ciphertext: x}\n  c: fn::secret\n")?.is_empty()
+}
+
 test "rewriting drops later documents" {
     let first = "values: {a: 1}\n"
     provide { escape_testing.FixtureProviders } {
