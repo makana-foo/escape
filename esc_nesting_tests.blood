@@ -153,6 +153,16 @@ test "text that doubles at every level is stopped before it is built" {
     }
 }
 
+test "text that escapes the text below it is stopped before it is built" {
+    for (call, fits) in [("fn::toJSON", 6u64), ("fn::toYAML", 8)] {
+        for (levels, refused) in [(fits, false), (40u64, true)] {
+            let source = "values:\n  v0: xxxxxxxx\n"
+            for i in 1..=levels { source.push("  v$i: {$call: [\"$${v${i - 1}}\", \"$${v${i - 1}}\"]}\n") }
+            assert exported(source, EvalMode { budget: 4 * 1024 * 1024 }).contains("exceeds its size limit") == refused
+        }
+    }
+}
+
 test "what a builtin makes counts against the budget" {
     let joined = "values:\n  d: ${nesting_times("d", 4000)}\n  a: {fn::join: [\"$${d}\", [${nesting_times("\"\", ", 200)}\"\"]]}\n"
     assert exported(joined, EvalMode { budget: 512 * 1024 }).contains("exceeds its size limit")

@@ -203,28 +203,44 @@ pub fn go_quoted(text: str) -> str {
 }
 
 // encoding/json escapes HTML characters and the JS line separators in strings.
-priv fn go_json_string(mut out: std.bytes.Bytes, text: str) {
-    let plain = std.json.encode(text)
-    if !plain.contains("<") && !plain.contains(">") && !plain.contains("&")
-        && !plain.contains("\u{2028}") && !plain.contains("\u{2029}") {
-        out.push_str(plain)
+priv fn go_json_string(mut out: std.bytes.Bytes, text: str, most: u64) {
+    if !text.contains("<") && !text.contains(">") && !text.contains("&")
+        && !text.contains("\u{2028}") && !text.contains("\u{2029}") {
+        std.json.push_str(mut out, text)
         return
     }
-    let less = plain.replace("<", "\\u003c")
-    let greater = less.replace(">", "\\u003e")
-    let amp = greater.replace("&", "\\u0026")
-    let line = amp.replace("\u{2028}", "\\u2028")
-    out.push_str(line.replace("\u{2029}", "\\u2029"))
+    let plain = std.json.encode(text)
+    let bytes: [u8] = plain
+    let written = 0u64
+    for i in 0..bytes.len() {
+        let (escaped, width) = match bytes[i] {
+            '<' => ("\\u003c", 1u64),
+            '>' => ("\\u003e", 1u64),
+            '&' => ("\\u0026", 1u64),
+            0xe2 => {
+                if bytes[i + 1] != 0x80 || !(bytes[i + 2] is 0xa8 | 0xa9) { continue }
+                (if bytes[i + 2] == 0xa8 { "\\u2028" } else { "\\u2029" }, 3u64)
+            },
+            _ => continue,
+        }
+        if out.len() > most { return }
+        out.push_bytes(bytes[written..i])
+        out.push_str(escaped)
+        written = i + width
+    }
+    out.push_bytes(bytes[written..bytes.len()])
 }
 
-priv fn write_json(mut out: std.bytes.Bytes, value: std.json.Value) {
+// Stops early once `out` is longer than `most`, as it is then going to be discarded.
+priv fn write_json(mut out: std.bytes.Bytes, value: std.json.Value, most: u64) {
+    if out.len() > most { return }
     match value {
-        .Str(text) => go_json_string(mut out, text),
+        .Str(text) => go_json_string(mut out, text, most),
         .List(items) => {
             out.push_byte(91)
             for i in 0..items.len() {
                 if i != 0 { out.push_byte(44) }
-                write_json(mut out, items[i])
+                write_json(mut out, items[i], most)
             }
             out.push_byte(93)
         },
@@ -235,9 +251,9 @@ priv fn write_json(mut out: std.bytes.Bytes, value: std.json.Value) {
             order.sort_by { (a: u64, b: u64) -> Ordering => std.text.cmp(keys[a], keys[b]) }
             for i in 0..order.len() {
                 if i != 0 { out.push_byte(44) }
-                go_json_string(mut out, keys[order[i]])
+                go_json_string(mut out, keys[order[i]], most)
                 out.push_byte(58)
-                write_json(mut out, values[order[i]])
+                write_json(mut out, values[order[i]], most)
             }
             out.push_byte(125)
         },
@@ -245,11 +261,43 @@ priv fn write_json(mut out: std.bytes.Bytes, value: std.json.Value) {
     }
 }
 
-/// `encoding/json`'s output for an ESC value, used by `fn::toJSON`.
-pub fn canonical_json(value: std.json.Value) -> str {
+/// `encoding/json`'s output for an ESC value.
+pub fn canonical_json(value: std.json.Value) -> str { bounded_json(value, std.u64.MAX) ?? "" }
+
+// Takes from `left` the bytes the strings of `value` take in JSON, or as they are; false when it
+// runs out. No text that holds them is shorter, so this refuses it before any of it is written.
+priv fn strings_fit(value: std.json.Value, as_json: bool, mut left: u64) -> bool {
+    match value {
+        .Str(text) => takes(text, as_json, mut left),
+        .List(items) => {
+            for i in 0..items.len() { if !strings_fit(items[i], as_json, mut left) { return false } }
+            true
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !takes(keys[i], as_json, mut left) || !strings_fit(values[i], as_json, mut left) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn takes(text: str, as_json: bool, mut left: u64) -> bool {
+    let size = if as_json { std.json.str_encoded_len(text) } else { text.len() }
+    if size > left { return false }
+    left -= size
+    true
+}
+
+/// `canonical_json`, used by `fn::toJSON`; none when it is longer than `most`.
+pub fn bounded_json(value: std.json.Value, most: u64) -> Option<str> {
+    let left = most
+    if !strings_fit(value, true, mut left) { return .None }
     let out = std.bytes.Bytes.new()
-    write_json(mut out, value)
-    out.to_str() ?? ""
+    write_json(mut out, value, most)
+    if out.len() > most { return .None }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
 }
 
 test "access parsing reports the upstream errors and recovers" {
@@ -263,4 +311,12 @@ test "access parsing reports the upstream errors and recovers" {
 test "JSON is written with sorted keys" {
     let value = std.json.Value.parse(r#"{"b":[1,"x"],"a":null}"#)?
     assert canonical_json(value) == r#"{"a":null,"b":[1,"x"]}"#
+}
+
+test "JSON escapes what encoding/json does, up to its limit" {
+    let value = std.json.Value.Str("<é\u{2028}&\"\u{2029}\u{2027}>")
+    let text = "\"\\u003cé\\u2028\\u0026\\\"\\u2029\u{2027}\\u003e\""
+    assert canonical_json(value) == text
+    assert bounded_json(value, text.len()) == .Some(text.clone())
+    assert bounded_json(value, text.len() - 1).is_none()
 }

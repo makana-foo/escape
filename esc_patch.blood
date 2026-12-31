@@ -77,7 +77,7 @@ priv fn flow_text(value: std.json.Value) -> str {
 }
 
 // A value in block style, its later lines moved right by `width`.
-priv fn block_text(value: std.json.Value, width: u64) -> str { indented(yaml_document(value, false), width) }
+priv fn block_text(value: std.json.Value, width: u64) -> str { indented(yaml_document(value, false, std.u64.MAX), width) }
 
 priv fn is_block_value(value: std.json.Value) -> bool {
     (value.is_array() || value.is_object()) && value.len() != 0

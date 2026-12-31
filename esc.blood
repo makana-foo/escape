@@ -1652,9 +1652,11 @@ priv fn encode_value(mut r: Run, f: Frame) -> u64 {
             return unknown_result(mut r, out)
         }
         let json = plain_json(r.g, arg, false)
-        let text = if kind == .ToJson { canonical_json(json) } else { encode_yaml(json) }
-        if !charge(mut r, text.len()) { return unknown_result(mut r, out) }
-        r.g.values[out].data = .Str(move text)
+        // Each level escapes the text of the one below again, as in `charged_text`.
+        let most = r.budget / 8
+        let encoded = if kind == .ToJson { bounded_json(json, most) } else { bounded_yaml(json, most) }
+        if !charge(mut r, if encoded is .Some(text) { text.len() } else { std.u64.MAX }) { return unknown_result(mut r, out) }
+        r.g.values[out].data = .Str(encoded ?? "")
     }
     out
 }

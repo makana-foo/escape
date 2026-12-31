@@ -84,8 +84,8 @@ priv fn has_flow_indicator(text: str) -> bool {
 // A string as a single-line YAML scalar.
 priv fn string_scalar(value: str, flow: bool) -> str {
     let out = ""
-    if flow && has_flow_indicator(value) { yaml_double(mut out, value) }
-    else { let _ = yaml_string(mut out, value, 0, true, false) }
+    if flow && has_flow_indicator(value) { yaml_double(mut out, value, std.u64.MAX) }
+    else { let _ = yaml_string(mut out, value, 0, true, false, std.u64.MAX) }
     out
 }
 
