@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "evaluator", "programs", "testing", "wasm"]
+    members: [".", "evaluator", "programs", "testing"]
     toolchain: "0.0.28"
 }

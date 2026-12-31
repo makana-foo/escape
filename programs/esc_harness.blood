@@ -802,7 +802,7 @@ priv fn fuzz(rig: Rig, seed: u64, count: u64, replay: str, exact: bool) -> bool 
 
 // ---- WebAssembly
 
-// What the memory of an instance is commonly limited to, and what the module's stack holds.
+// What evaluator/package.json limits an instance to, and what the module's stack holds.
 priv const WASM_MEMORY: u64 = 128 * MIB
 priv const WASM_STACK: u64 = MIB
 
@@ -811,15 +811,22 @@ struct Wasm { node: str, module: str, size: u64, gzip_size: u64 }
 // What tools/esc-wasm/run.mjs runs.
 @derive(std.Json)
 struct WasmRequest {
-    name: str, source: str, environments: str, context: str, budget: u64, output: u64, samples: u64, millis: u64,
+    name: str, source: str, environments: str, context: str,
+    // The evaluator's own limits when these are zero.
+    budget: u64 = 0, output: u64 = 0,
+    samples: u64, millis: u64,
     // The JavaScript a Go module needs; empty for escape's.
     runtime: str = "",
+    // What escape's native build wrote, which the evaluator has to return.
+    expected: str = "",
 }
 
 @derive(std.Json)
 struct WasmResult {
-    checksum: str, error: str, ns: Vec<f64>, repeats: u64,
-    // The memory of an instance before and after it was used and reused, and the most of its stack in use.
+    // Of what Pulumi ESC's module wrote.
+    checksum: str,
+    error: str, ns: Vec<f64>, repeats: u64,
+    // The memory of an instance before and after one evaluation, and the most of its stack in use.
     at_rest: u64, used: u64, stack: u64,
 }
 
@@ -832,9 +839,11 @@ priv fn gzipped(module: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 priv fn prepare_wasm(temp: str) -> Wasm needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
     let node = std.sys.Env.var("NODE") ?? "${home()?}/.local/share/escape/node-$NODE_VERSION/bin/node"
     if !std.sys.Fs.exists(node)? { fail trouble("$node is missing: run `blood run esc_harness.main -- setup`, or set NODE") }
-    let module = "$temp/escape.wasm"
+    // As `npm run build` in evaluator/ does.
+    let module = "$temp/esc.wasm"
     let _ = tool(std.sys.Env.var("BLOOD") ?? "blood",
-        ["build", "escape_wasm", "--release", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", module.clone()], [], "")?
+        ["build", "escape_evaluator.run", "--release", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", module.clone()], [], "")?
+    let _ = tool(node, ["evaluator/limit-memory.mjs", module.clone(), module.clone(), "${WASM_MEMORY / MIB}"], [], "")?
     let size = std.sys.Fs.read(module)?.len()
     let gzip_size = gzipped(module)?
     Wasm { node, module, size, gzip_size }
@@ -868,7 +877,7 @@ priv fn wasm_limits(wasm: Wasm, requested: Vec<str>) -> bool needs { std.sys.Env
     for name in names {
         let shape = esc_shapes.shape(name) ?? { fail trouble("unknown shape $name") }
         let line = name.clone()
-        for budget in [16u64, 32, 48] {
+        for budget in [16u64, 32, 64] {
             let found = run_wasm(wasm, WasmRequest {
                 name: name.clone(), source: shape.source.clone(), environments: listed(shape.environments), context: CONTEXT,
                 budget: budget * MIB, output: 32 * MIB, samples: 0, millis: 0,
@@ -933,17 +942,18 @@ priv fn measure(rig: Rig, work: Workload, go: bool, samples: u64, millis: u64) -
     timing_of(move times, repeats, bytes)
 }
 
-// The same work in WebAssembly, in escape's module or with `runtime` in Pulumi ESC's, which has to
-// write what the native build of the same evaluator wrote.
+// The same work in WebAssembly, by the evaluator for JavaScript or with `runtime` by Pulumi ESC's
+// module, which has to write what the native build of the same evaluator wrote.
 priv fn measure_wasm(wasm: Wasm, module: str, runtime: str, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
-    let mode = escape.EvalMode {}
+    let go = !runtime.is_empty()
     let found = run_wasm(Wasm { node: wasm.node.clone(), module: module.clone(), size: 0, gzip_size: 0 }, WasmRequest {
         name: work.name.clone(), source: work.source.clone(), environments: work.imports.clone(), context: CONTEXT,
-        budget: mode.budget, output: mode.max_output, samples, millis, runtime: runtime.clone(),
+        samples, millis, runtime: runtime.clone(), expected: if go { "" } else { written.clone() },
     })?
     if !found.error.is_empty() { fail trouble("${work.name} in WebAssembly: ${found.error}") }
-    let native = std.text.fmt_hex_u64(escape_testing.checksum(written.trim_end()), 16)
-    if found.checksum != native { fail trouble("${work.name}: WebAssembly wrote something else than the native build") }
+    if go && found.checksum != std.text.fmt_hex_u64(escape_testing.checksum(written.trim_end()), 16) {
+        fail trouble("${work.name}: WebAssembly wrote something else than the native build")
+    }
     (timing_of(found.ns.clone(), found.repeats, 0), move found)
 }
 

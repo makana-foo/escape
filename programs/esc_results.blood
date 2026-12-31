@@ -12,7 +12,7 @@ pub struct Row {
     pulumi_bytes: u64, escape_bytes: u64,
     pulumi_wasm_ns: f64, pulumi_wasm_min_ns: f64, pulumi_wasm_max_ns: f64, pulumi_wasm_repeats: u64,
     escape_wasm_ns: f64, escape_wasm_min_ns: f64, escape_wasm_max_ns: f64, escape_wasm_repeats: u64,
-    // The memory of a module instance before and after it was used, and the most of escape's stack in use.
+    // The memory of an instance before and after one evaluation, and the most of escape's stack in use.
     pulumi_rest_bytes: u64, pulumi_instance_bytes: u64,
     escape_rest_bytes: u64, escape_instance_bytes: u64, escape_stack_bytes: u64,
 }
@@ -288,7 +288,7 @@ pub fn memory_chart(report: Report) -> str {
 pub fn wasm_time_chart(report: Report) -> str {
     draw(Chart {
         title: "WebAssembly time per operation",
-        subtitle: "Both modules run in Node. Median of ${report.samples} samples per engine and workload.",
+        subtitle: "In Node, with a new instance per evaluation for escape only. Median of ${report.samples} samples.",
         marks: time_marks(report, true), metric: Metric.Time, tick_label: time_tick, unit: 1000.0, revision: report.revision.clone(),
     })
 }
@@ -297,7 +297,7 @@ pub fn wasm_time_chart(report: Report) -> str {
 pub fn wasm_memory_chart(report: Report) -> str {
     draw(Chart {
         title: "WebAssembly instance memory",
-        subtitle: "Linear memory after 11 evaluations per instance. Excludes the Node process.",
+        subtitle: "Linear memory of a new instance after one evaluation. Excludes the rest of the Node process.",
         marks: memory_marks(report, true), metric: Metric.Memory, tick_label: bytes_tick, unit: 1048576.0, revision: report.revision.clone(),
     })
 }
@@ -361,7 +361,8 @@ pub fn page(report: Report) -> str {
         Both engines parse and evaluate each workload with full traces, then write JSON.
         Speedup divides Pulumi ESC's time by escape's; above 1× favors escape.
         Memory and size savings are percentages of Pulumi ESC's measurements.
-        Native memory is peak process memory. WebAssembly memory is linear memory after 11 evaluations, excluding the Node process.
+        WebAssembly measures the [evaluator for JavaScript](../evaluator/README.md) as released: its time includes a new instance for each evaluation, while Pulumi ESC's module reuses one.
+        Native memory is peak process memory. WebAssembly memory is the linear memory of a new instance after one evaluation, excluding the rest of the Node process.
         See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#caveats).
 
         ## Native
