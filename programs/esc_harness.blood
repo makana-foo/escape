@@ -845,6 +845,7 @@ priv fn wasm_limits(wasm: Wasm, requested: Vec<str>) -> bool needs { std.sys.Env
         [
             "chain-20000", "nested-500", "nested-5000", "maps-500", "calls-500", "imports-40", "imports-1000", "copies-300",
             "copies-3000", "doubling-60", "quoted-20", "quoted-500", "joined-20000", "split-1000000", "decoded-500000",
+            "encoded-12", "encoded-60", "dumped-60", "parsed-500", "parsed-1000000", "rotated-500", "inherited-500",
             "literals-20000", "literals-200000", "generated-1000",
         ]
     } else { requested.clone() }

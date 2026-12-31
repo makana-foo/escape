@@ -26,6 +26,12 @@ pub fn shape(name: str) -> Option<Shape> {
         "quoted" => "${within("{k: ", "1", "}", size)}  b: \"x$${a}\"\n",
         "joined" => "values:\n  d: ${repeated("d", size)}\n  a: {fn::join: [\"$${d}\", [${repeated("\"\", ", size)}\"\"]]}\n",
         "split" => "values:\n  a: {fn::split: [\"\", ${repeated("s", size)}]}\n",
+        "encoded" => escaping("fn::toJSON", size),
+        "dumped" => escaping("fn::toYAML", size),
+        "parsed" => "values:\n  a: {fn::fromJSON: \"${repeated("[", size)}1${repeated("]", size)}\"}\n",
+        // Rotators are given the trace of every value, nested or merged over others.
+        "rotated" => "values:\n  a: {fn::rotate::swap: {inputs: {k: ${repeated("[", size)}1${repeated("]", size)}}, state: {a: x, b: y}}}\n",
+        "inherited" => return .Some(inherited(size)),
         "decoded" => "values:\n  a: {fn::fromJSON: \"[${repeated("1,", size)}1]\"}\n",
         "literals" => "values:\n  a: [${repeated("1, ", size)}1]\n",
         _ => return .None,
@@ -65,6 +71,24 @@ priv fn imports(count: u64) -> Shape {
         below.push(("p/e$i", "${next}values: {v$i: 1, shared: {k$i: $i}}\n"))
     }
     Shape { source: "imports: [p/e0]\nvalues: {all: \"$${shared}\"}\n", environments: move below }
+}
+
+// Each environment overrides the value of the next, which a rotator is given.
+priv fn inherited(count: u64) -> Shape {
+    let below = Vec.new<(str, str)>()
+    for i in 0..count {
+        let next = if i + 1 == count { "" } else { "imports: [p/e${i + 1}]\n" }
+        below.push(("p/e$i", "${next}values: {v: $i}\n"))
+    }
+    let source = "imports: [p/e0]\nvalues: {a: {fn::rotate::swap: {inputs: {k: \"$${v}\"}, state: {a: x, b: y}}}}\n"
+    Shape { source: move source, environments: move below }
+}
+
+// Each value is the text of a list that quotes the one before it twice.
+priv fn escaping(call: str, levels: u64) -> str {
+    let out = "values:\n  v0: xxxxxxxx\n"
+    for i in 1..=levels { out.push("  v$i: {$call: [\"$${v${i - 1}}\", \"$${v${i - 1}}\"]}\n") }
+    out
 }
 
 // As many references to a list as it has elements.
