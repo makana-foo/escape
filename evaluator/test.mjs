@@ -774,7 +774,7 @@ test("a host can set its own limits", async () => {
   const module = await WebAssembly.compile(wasm);
   const list = `values: {a: [${"1, ".repeat(2000)}1]}\n`;
   assert.deepEqual((await open(list)).diagnostics, []);
-  for (const limits of [{ budget: 100_000 }, { maxOutput: 100_000 }]) {
+  for (const limits of [{ budget: 2 ** 17 }, { maxOutput: 2 ** 17 }]) {
     const small = createEvaluator(module, limits);
     assert.match(summaries(await small.open(request(list), host())), /exceeds its size limit/);
     assert.deepEqual((await small.open(request("values: {a: 1}\n"), host())).diagnostics, []);

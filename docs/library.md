@@ -32,9 +32,9 @@ Use `apply_patches` to write rotation state into a definition. Use `encrypt_secr
 
 | `EvalMode` field | Default | What it controls |
 | --- | --- | --- |
-| `budget` | 192 MiB | Approximate evaluation memory. The estimate includes roughly 192 bytes per value and 640 bytes per definition node, plus strings and keys. |
+| `budget` | 256 MiB | Approximate evaluation memory. The estimate includes roughly 192 bytes per value, 256 more for one read from JSON, and 640 bytes per definition node, plus strings and keys. |
 | `max_output` | 512 MiB | Output cutoff for the serialized environment. `environment_json` leaves out an oversized environment and reports a diagnostic. |
-| `max_depth` | 1,000,000 | Depth of waiting references, imports, and nested work. These wait on the heap, not on the call stack. |
+| `max_depth` | 1,048,576 | Depth of waiting references, imports, and nested work. These wait on the heap, not on the call stack. |
 | `traces` | `true` | Whether to export value origins. Set to `false` for empty traces, like Pulumi ESC's `TraceModeNone`. |
 | `stop_on_load_errors` | `false` | Set to `true` to skip evaluation when the definition has load errors. |
 

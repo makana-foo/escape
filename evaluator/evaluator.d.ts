@@ -131,9 +131,11 @@ export interface Evaluator {
 /** The definition needed more memory or stack than an evaluation has. */
 export class EvaluatorCrash extends Error {}
 
-/** What one evaluation may take, in bytes. Exceeding either is an error diagnostic. */
+/** What one evaluation may take, in bytes. Exceeding either is an error diagnostic. Both are estimates
+ * of what fits: near them, a definition can run out of its instance's 128 MiB first, which is an
+ * `EvaluatorCrash`. With a `budget` of 32 MiB that is much less likely. */
 export interface Limits {
-  /** Roughly the memory for evaluating, not counting the JSON of the result. 48 MiB by default. */
+  /** Roughly the memory for evaluating, not counting the JSON of the result. 64 MiB by default. */
   budget?: number;
   /** The JSON of the environment. 32 MiB by default. */
   maxOutput?: number;

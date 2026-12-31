@@ -12,7 +12,7 @@ const operations = { check: 0, open: 1, encryptSecrets: 2, decryptSecrets: 3, ro
 const status = { noResult: 1, failed: 2 };
 
 // In bytes. An instance has 128 MiB for these and everything else.
-const defaultLimits = { budget: 48 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
+const defaultLimits = { budget: 64 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
 
 // What providers and rotators are told about where they run, as Pulumi's `EnvExecContext`.
 function executionContext(values) {

@@ -135,6 +135,8 @@ struct Run {
 // about 900, counting what was parsed, its expression, first value and schema.
 priv const VALUE_COST: u64 = 192
 priv const NODE_COST: u64 = 640
+// What a value read from JSON takes on top: its parsed form and a schema of its own.
+priv const DECODED_COST: u64 = 256
 
 // How many levels definitions and values can have. What reads them recurses, and has to fit in half
 // the stack of a WebAssembly build, which is 1 MiB. What is written grows with the square of it.
@@ -464,8 +466,26 @@ pub fn plain_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
     }
 }
 
+// How many values JSON makes.
+priv fn json_values(json: std.json.Value) -> u64 {
+    let count = 1u64
+    match json {
+        .List(items) => for i in 0..items.len() { count += json_values(items[i]) },
+        .Object { values, .. } => for i in 0..values.len() { count += json_values(values[i]) },
+        _ => (),
+    }
+    count
+}
+
 // Turns what a provider or decoder returned into values. `source` says where it
-// is secret or unknown, and `all` makes everything below secret.
+// is secret or unknown, and `all` makes everything secret. What is too large for
+// the budget is refused before any of its values is made.
+priv fn read_values(mut r: Run, json: std.json.Value, def: u64, source: ProviderValue, all: bool) -> u64 {
+    if !charge(mut r, DECODED_COST * json_values(json)) { return unknown_value(mut r, def) }
+    unexport(mut r, json, def, "", source, all)
+}
+
+// `read_values` for the part at `path`.
 priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: ProviderValue, all: bool) -> u64 {
     let secret = all || r.g.exprs[def].secret || (!source.secret_paths.is_empty() && source.secret_paths.contains(path))
     let unknown = !source.unknown_paths.is_empty() && source.unknown_paths.contains(path)
@@ -1434,7 +1454,7 @@ priv fn open(mut r: Run, f: Frame) -> u64 needs { Providers } {
             return unknown_result(mut r, out)
         },
     }
-    unexport(mut r, output.value, x, "", output, output.secret)
+    read_values(mut r, output.value, x, output, output.secret)
 }
 
 priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
@@ -1569,7 +1589,7 @@ priv fn rotate(mut r: Run, f: Frame) -> u64 needs { Providers } {
             return unknown_result(mut r, out)
         },
     }
-    unexport(mut r, output.value, x, "", output, output.secret)
+    read_values(mut r, output.value, x, output, output.secret)
 }
 
 priv fn concat(mut r: Run, f: Frame) -> u64 {
@@ -1707,7 +1727,7 @@ priv fn from_string(mut r: Run, f: Frame) -> u64 {
             },
         }
         let all = r.g.values[out].secret
-        return unexport(mut r, decoded, x, "", nothing_marked(), all)
+        return read_values(mut r, decoded, x, nothing_marked(), all)
     }
     out
 }
@@ -1952,7 +1972,7 @@ priv fn begin_environment(mut r: Run, ctx: u64) {
     r.imports.insert(move imported_as, Imported { evaluating: true, value: .None })
     let context_def = named_def(mut r, "context")
     let context_json = r.contexts[ctx].context_json.clone()
-    let context_value = unexport(mut r, context_json, context_def, "", nothing_marked(), false)
+    let context_value = read_values(mut r, context_json, context_def, nothing_marked(), false)
     r.contexts[ctx].my_context = context_value
 }
 
@@ -2003,13 +2023,13 @@ pub struct EvalMode {
     // be read, which is reported.
     rotate_paths: Vec<str> = [],
     /// Roughly the bytes of memory an evaluation may take, not counting what it is serialized to.
-    budget: u64 = 201326592,
+    budget: u64 = 268435456,
     /// The most bytes `environment_json` may write. Nesting makes that grow with the square of its depth,
     /// so it is not bounded by the budget. What would take more is left out, with a diagnostic.
     max_output: u64 = 536870912,
     /// How deeply references, imports and what they are nested in may be waiting for each other. They
     /// wait on the heap, within the budget, so the default hardly limits them.
-    max_depth: u64 = 1000000,
+    max_depth: u64 = 1048576,
     /// Whether exported values say where they came from, as Pulumi ESC's `TraceModeFull` does.
     traces: bool = true,
     /// Evaluate nothing if the definition has errors, as Pulumi ESC does.
