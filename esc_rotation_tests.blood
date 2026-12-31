@@ -1,0 +1,123 @@
+namespace escape
+
+// What rotators are given, and state that is secret as a whole.
+
+// A rotator whose state counts its rotations and is secret, and whose output says what it was given.
+layer CountingRotator: Providers {
+    fn schema(name: str) -> ProviderSchema fails { ProviderError } { fail ProviderError { message: "unknown provider $name" } }
+
+    fn open(name: str, _inputs: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
+        fail ProviderError { message: "unknown provider $name" }
+    }
+
+    fn decrypt(_environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError } {
+        let out = std.bytes.Bytes.new()
+        for b in ciphertext { out.push_byte(b ^ 128) }
+        move out
+    }
+
+    fn encrypt(_environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError } {
+        let out = std.bytes.Bytes.new()
+        for b in plaintext { out.push_byte(b ^ 128) }
+        move out
+    }
+
+    fn rotator(_name: str) -> RotatorSchema fails { ProviderError } {
+        RotatorSchema { inputs: s_always(), state: s_type("object"), outputs: s_always() }
+    }
+
+    fn rotator_open(_name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
+        ProviderValue.object([
+            ("count", state.member("count")), ("context", ProviderValue { value: context.clone() }),
+            ("traces", ProviderValue { value: std.json.Value.from_u64(inputs.traces.len()) }),
+        ])
+    }
+
+    fn rotate(_name: str, _inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError } {
+        let before = state.member("count").value.as_u64() ?? 0u64
+        let next = std.json.object()
+        next.push("count", std.json.Value.from_u64(before + 1))
+        next.push("context", context)
+        ProviderValue { value: std.json.ObjectBuilder.finish(move next), secret: true }
+    }
+}
+
+priv fn name_in(value: std.json.Value, key: str) -> str {
+    let found = value.get(key) ?? std.json.Value.Null
+    let name = found.get("name") ?? std.json.Value.Null
+    (name.as_str() ?? "").clone()
+}
+
+test "secret state is written, encrypted, read back and rotated again" {
+    let source = "values:\n  a:\n    fn::rotate::counting:\n      inputs: {}\n"
+    let none = no_environments()
+    provide { CountingRotator } {
+        for count in 1..4u64 {
+            let rotated = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true })
+            assert rotated.diags.is_empty() && rotated.load_diags.is_empty() && rotated.patches.len() == 1
+            source = encrypt_secrets(apply_patches(source, rotated.patches)?, "p/root")?
+            assert source.contains("fn::fromJSON") && source.contains("ciphertext") && !source.contains("count\"")
+            let opened = evaluate_with_host(source, "p/root", none, none, EvalMode {})
+            assert opened.diagnostics.is_empty()
+            assert opened.values.get("a")?.get("count")?.as_u64() == .Some(count)
+            assert opened.secrets.contains("a.count")
+            let checked = evaluate_with_host(source, "p/root", none, none, EvalMode { checking: true })
+            assert checked.diagnostics.is_empty() && checked.unknowns.contains("a")
+        }
+    }
+}
+
+test "new secret state stays secret when it is opened right away" {
+    let source = "values: {a: {fn::rotate::counting: {inputs: {}}}}"
+    let none = no_environments()
+    provide { CountingRotator } {
+        assert evaluate_with_host(source, "p/root", none, none, EvalMode { rotate: true }).secrets.contains("a.count")
+    }
+}
+
+test "rotators are given the execution context of the environment they are in" {
+    let call = "values: {a: {fn::rotate::counting: {inputs: {}, state: {count: 1}}}}"
+    let none = no_environments()
+    let given = std.json.Value.parse(r#"{"user":{"name":"me"}}"#)?
+    let imported = std.json.object()
+    imported.push("p/child", std.json.Value.Str(call.clone()))
+    let environments = std.json.ObjectBuilder.finish(move imported)
+    provide { CountingRotator } {
+        let rotated = evaluate_environment(call, "p/root", none, given, EvalMode { rotate: true })
+        let state = rotated.patches[0].state.value.get("context")?
+        assert name_in(state, "user") == "me" && name_in(state, "currentEnvironment") == "p/root"
+        let opened = evaluate_with_host("imports: [p/child]\nvalues: {}", "p/root", environments, given, EvalMode {})
+        let context = opened.values.get("a")?.get("context")?
+        assert name_in(context, "user") == "me"
+        assert name_in(context, "currentEnvironment") == "p/child" && name_in(context, "rootEnvironment") == "p/root"
+    }
+}
+
+test "rotation state that is not an object is refused, also when it is secret" {
+    let none = no_environments()
+    provide { CountingRotator } {
+        for (state, message) in [
+            ("{fn::fromJSON: {fn::secret: \"[1]\"}}", "expected object, got array"),
+            ("{fn::fromJSON: {fn::secret: \"null\"}}", "rotation state must be an object"),
+            ("{fn::fromJSON: \"{}\"}", "rotation state must be an object literal"),
+            ("{fn::secret: x}", "rotation state must be an object literal"), ("7", "rotation state must be an object literal"),
+        ] {
+            let source = "values: {a: {fn::rotate::counting: {inputs: {}, state: $state}}}"
+            let run = evaluate_with_host(source, "p/root", none, none, EvalMode { rotate: true })
+            assert !run.diagnostics.is_empty() && run.diagnostics[0].ends_with(message)
+            if !message.ends_with("literal") { assert run.patches.is_empty() && run.unknowns.contains("a") }
+        }
+    }
+}
+
+test "rotators are given the trace of every input, however deep" {
+    let deep = "${nesting_times("[", 500)}1${nesting_times("]", 500)}"
+    let source = "values: {a: {fn::rotate::counting: {inputs: {k: $deep}, state: {count: 1}}}}"
+    let none = no_environments()
+    provide { CountingRotator } {
+        let opened = evaluate_with_host(source, "p/root", none, none, EvalMode {})
+        assert opened.diagnostics.is_empty()
+        // The inputs, each list and the number.
+        assert opened.values.get("a")?.get("traces")?.as_u64() == .Some(502)
+    }
+}

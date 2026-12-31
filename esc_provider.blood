@@ -35,7 +35,7 @@ priv fn under(key: str, path: str) -> str {
 /// The member `key` with everything known about it; null when it is missing.
 pub fn ProviderValue.member(v: ProviderValue, key: str) -> ProviderValue {
     let at = property_path("", key)
-    let out = ProviderValue { value: v.value.get(key) ?? std.json.Value.Null }
+    let out = ProviderValue { value: v.value.get(key) ?? std.json.Value.Null, secret: v.secret }
     for path in v.secret_paths {
         if within(path, at) is .Some(rest) {
             if rest.is_empty() { out.secret = true } else { out.secret_paths.push(rest.clone()) }
@@ -90,9 +90,9 @@ pub service Providers default NoProviders {
     fn encrypt(environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
     fn rotator(name: str) -> RotatorSchema fails { ProviderError }
     // `state` is null when the definition has none. Returns the outputs.
-    fn rotator_open(name: str, inputs: ProviderValue, state: ProviderValue) -> ProviderValue fails { ProviderError }
+    fn rotator_open(name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
     // Returns the state to persist.
-    fn rotate(name: str, inputs: ProviderValue, state: ProviderValue) -> ProviderValue fails { ProviderError }
+    fn rotate(name: str, inputs: ProviderValue, state: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
 }
 
 /// An environment's definition, under the name the host resolved it to, such as
@@ -142,11 +142,11 @@ pub layer NoProviders: Providers {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 
-    fn rotator_open(name: str, _inputs: ProviderValue, _state: ProviderValue) -> ProviderValue fails { ProviderError } {
+    fn rotator_open(name: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 
-    fn rotate(name: str, _inputs: ProviderValue, _state: ProviderValue) -> ProviderValue fails { ProviderError } {
+    fn rotate(name: str, _inputs: ProviderValue, _state: ProviderValue, _context: std.json.Value) -> ProviderValue fails { ProviderError } {
         fail ProviderError { message: "unknown rotator ${std.json.encode(name)}" }
     }
 }

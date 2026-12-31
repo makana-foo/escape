@@ -520,8 +520,15 @@ priv fn inputs_of(mut r: Reader, ast: Ast, object: u64) -> Option<u64> {
 
 priv fn state_of(mut r: Reader, mut ast: Ast, object: u64) -> u64 {
     let state = field(ast, object, "state") ?? { return ast.add(Node { kind: .Null }) }
-    if ast.nodes[state].kind != .Object { report_at(mut r, ast, state, "rotation state must be an object literal") }
+    if ast.nodes[state].kind != .Object && !is_secret_json(ast, state) { report_at(mut r, ast, state, "rotation state must be an object literal") }
     state
+}
+
+// Whether a node is `fn::fromJSON` of an `fn::secret`, which `apply_patches` writes for a secret object.
+priv fn is_secret_json(ast: Ast, id: u64) -> bool {
+    if ast.nodes[id].kind != .FromJson { return false }
+    let text = ast.operand(id, 0) ?? { return false }
+    ast.nodes[text].kind == .Secret
 }
 
 // The provider in `fn::open::provider`: the name's text after `skip` bytes.
