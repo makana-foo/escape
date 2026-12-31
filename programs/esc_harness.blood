@@ -26,7 +26,7 @@ pub enum Task {
         @cli.Command(help: "Go SDK version, latest, or master (default: checksum-pinned SDK)") sdk: Option<str>,
         @cli.Command(help: "Also require identical diagnostics") exact: bool,
     },
-    /// Compare upstream's evaluator fixtures
+    /// Compare Pulumi ESC's evaluator fixtures
     Conformance {
         @cli.Command(positional: true, help: "Fixture names (default: all)") fixtures: Vec<str>,
         @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
@@ -46,7 +46,7 @@ pub enum Task {
     Emit {
         @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
     },
-    /// Compare secret rewriting with upstream's crypt corpus
+    /// Compare secret rewriting with Pulumi ESC's crypt corpus
     Crypt {
         @cli.Command(help: "Use a prebuilt esc_fixture binary") blood_bin: Option<str>,
     },

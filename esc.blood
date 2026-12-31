@@ -1893,9 +1893,9 @@ pub struct EvalMode {
     /// How deeply references, imports and what they are nested in may be waiting for each other. They
     /// wait on the heap, within the budget, so the default hardly limits them.
     max_depth: u64 = 1000000,
-    /// Whether exported values say where they came from, as upstream's `TraceModeFull` does.
+    /// Whether exported values say where they came from, as Pulumi ESC's `TraceModeFull` does.
     traces: bool = true,
-    /// Evaluate nothing if the definition has errors, as upstream does.
+    /// Evaluate nothing if the definition has errors, as Pulumi ESC does.
     stop_on_load_errors: bool = false,
 }
 

@@ -179,7 +179,7 @@ priv fn index_path(mut ast: Ast, parent: PathId, index: u64) -> PathId {
     PathId { index: ast.paths.len().to_u32() - 1 }
 }
 
-/// The path syntax upstream's `util.JoinKey` builds.
+/// The path syntax Pulumi ESC's `util.JoinKey` builds.
 pub fn join_key(root: str, key: str) -> str {
     if key.is_empty() { return "$root" }
     let plain = true

@@ -32,7 +32,7 @@ Use `apply_patches` to write rotation state into a definition. Use `encrypt_secr
 | `budget` | 192 MiB | Approximate evaluation memory. The estimate includes roughly 192 bytes per value and 640 bytes per definition node, plus strings and keys. |
 | `max_output` | 512 MiB | Output cutoff for the serialized environment. `environment_json` leaves out an oversized environment and reports a diagnostic. |
 | `max_depth` | 1,000,000 | Depth of waiting references, imports, and nested work. These wait on the heap, not on the call stack. |
-| `traces` | `true` | Whether to export value origins. Set to `false` for empty traces, like upstream's `TraceModeNone`. |
+| `traces` | `true` | Whether to export value origins. Set to `false` for empty traces, like Pulumi ESC's `TraceModeNone`. |
 | `stop_on_load_errors` | `false` | Set to `true` to skip evaluation when the definition has load errors. |
 
 Set smaller `budget` and `max_output` values for definitions you do not control, and cap the source length, including imported definitions. The budget is an estimate based on WebAssembly, not a process memory cap. It does not cover parsing the definition before its size is known, decoding `fn::fromJSON` input, or serializing the result. `max_output` is not a cap on the memory used during serialization. JSON with traces can be much larger than the values alone. See the [nesting limits](compatibility.md#limits-and-differences) and [benchmark caveats](../BENCHMARKS.md#caveats).

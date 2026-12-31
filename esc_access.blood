@@ -195,7 +195,7 @@ priv fn go_quote(mut out: std.bytes.Bytes, text: str) {
     out.push_byte(34)
 }
 
-/// `%q`, as upstream's messages quote names.
+/// `%q`, as Pulumi ESC's messages quote names.
 pub fn go_quoted(text: str) -> str {
     let out = std.bytes.Bytes.new()
     go_quote(mut out, text)

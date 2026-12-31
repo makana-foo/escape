@@ -655,7 +655,7 @@ pub fn environment_json(move run: Outcome) -> str {
 }
 
 /// Checks, evaluates and, if asked, rotates an environment, writing what the
-/// upstream tests keep in `expected.json`.
+/// Pulumi ESC's tests keep in `expected.json`.
 pub fn golden_json(source: str, name: str, environments: std.json.Value, context: std.json.Value, show_secrets: bool, rotate: bool, rotate_paths: Vec<str>) -> str needs { Providers } {
     let out = JsonText.new()
     out.begin_object()

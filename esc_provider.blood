@@ -5,7 +5,7 @@ pub struct ProviderSchema {
     outputs: std.json.Value,
 }
 
-/// An `esc.Value` as plain JSON plus what upstream keeps on each node. Paths
+/// An `esc.Value` as plain JSON plus what Pulumi ESC keeps on each node. Paths
 /// are property paths within `value`, such as `a.b[0]`.
 pub struct ProviderValue {
     value: std.json.Value,
@@ -103,7 +103,7 @@ pub struct Definition { name: str, source: str }
 @derive(Show)
 pub struct LoadError { message: str }
 
-/// Where imports come from, after upstream's `EnvironmentLoader`.
+/// Where imports come from, after Pulumi ESC's `EnvironmentLoader`.
 pub service Environments {
     // Asked for every import, also of an environment that is already loaded.
     fn authorize_import(importer: str, name: str, is_root: bool) -> () fails { LoadError }

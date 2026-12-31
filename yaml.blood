@@ -167,7 +167,7 @@ priv fn go_float(value: f64) -> str {
 }
 
 /// The JSON spelling of a plain scalar go-yaml resolves to a number, as
-/// upstream's `syntax.AsNumber` formats it. Infinities and NaN are numbers that JSON cannot spell.
+/// Pulumi ESC's `syntax.AsNumber` formats it. Infinities and NaN are numbers that JSON cannot spell.
 pub fn resolve_number(text: str) -> Option<str> {
     if text.is_empty() || !(is_digit(text.byte(0)) || text.byte(0) is '+' | '-' | '.') { return .None }
     let plain = if text.contains("_") { text.replace("_", "") } else { text.clone() }
