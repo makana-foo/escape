@@ -1,6 +1,6 @@
 namespace escape
 
-// What rotators are given, and state that is secret as a whole.
+// What rotators are given, and state that is secret.
 
 // A rotator whose state counts its rotations and is secret, and whose output says what it was given.
 layer CountingRotator: Providers {
@@ -48,22 +48,16 @@ priv fn name_in(value: std.json.Value, key: str) -> str {
     (name.as_str() ?? "").clone()
 }
 
-test "secret state is written, encrypted, read back and rotated again" {
+test "a state secret as a whole is written as Pulumi ESC writes it, and refused as it refuses it" {
     let source = "values:\n  a:\n    fn::rotate::counting:\n      inputs: {}\n"
     let none = no_environments()
     provide { CountingRotator } {
-        for count in 1..4u64 {
-            let rotated = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true })
-            assert rotated.diags.is_empty() && rotated.load_diags.is_empty() && rotated.patches.len() == 1
-            source = encrypt_secrets(apply_patches(source, rotated.patches)?, "p/root")?
-            assert source.contains("fn::fromJSON") && source.contains("ciphertext") && !source.contains("count\"")
-            let opened = evaluate_with_host(source, "p/root", none, none, EvalMode {})
-            assert opened.diagnostics.is_empty()
-            assert opened.values.get("a")?.get("count")?.as_u64() == .Some(count)
-            assert opened.secrets.contains("a.count")
-            let checked = evaluate_with_host(source, "p/root", none, none, EvalMode { checking: true })
-            assert checked.diagnostics.is_empty() && checked.unknowns.contains("a")
-        }
+        let rotated = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true })
+        assert rotated.diags.is_empty() && rotated.patches.len() == 1
+        let written = apply_patches(source, rotated.patches)?
+        assert written.contains("fn::fromJSON") && written.contains("fn::secret")
+        let opened = evaluate_with_host(written, "p/root", none, none, EvalMode {})
+        assert opened.diagnostics.len() == 1 && opened.diagnostics[0].ends_with("rotation state must be an object literal")
     }
 }
 
@@ -93,19 +87,13 @@ test "rotators are given the execution context of the environment they are in" {
     }
 }
 
-test "rotation state that is not an object is refused, also when it is secret" {
+test "rotation state that is not an object literal is refused" {
     let none = no_environments()
     provide { CountingRotator } {
-        for (state, message) in [
-            ("{fn::fromJSON: {fn::secret: \"[1]\"}}", "expected object, got array"),
-            ("{fn::fromJSON: {fn::secret: \"null\"}}", "rotation state must be an object"),
-            ("{fn::fromJSON: \"{}\"}", "rotation state must be an object literal"),
-            ("{fn::secret: x}", "rotation state must be an object literal"), ("7", "rotation state must be an object literal"),
-        ] {
+        for state in ["{fn::fromJSON: {fn::secret: \"{}\"}}", "{fn::fromJSON: \"{}\"}", "{fn::secret: x}", "7"] {
             let source = "values: {a: {fn::rotate::counting: {inputs: {}, state: $state}}}"
             let run = evaluate_with_host(source, "p/root", none, none, EvalMode { rotate: true })
-            assert !run.diagnostics.is_empty() && run.diagnostics[0].ends_with(message)
-            if !message.ends_with("literal") { assert run.patches.is_empty() && run.unknowns.contains("a") }
+            assert !run.diagnostics.is_empty() && run.diagnostics[0].ends_with("rotation state must be an object literal")
         }
     }
 }

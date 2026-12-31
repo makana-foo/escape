@@ -1456,11 +1456,7 @@ priv fn rotate(mut r: Run, f: Frame) -> u64 needs { Providers } {
     let Frame { ctx, x, out, .. } = f
     let inputs = f.ids[0]
     let state = f.ids[1]
-    if !f.ok || contains_unknowns(r.g, state) { return unknown_result(mut r, out) }
-    // What secret JSON holds is known only now. Taking it for no state would rotate as if for the first time.
-    let operand = r.g.exprs[x].items[2]
-    if node_kind(r.g, operand) == .FromJson && !(r.g.values[state].data is .Object { .. }) {
-        expr_error(mut r, operand, "rotation state must be an object")
+    if !f.ok || observable_unknowns(r.g, inputs, r.contexts[ctx].rotating) || contains_unknowns(r.g, state) || r.validating {
         return unknown_result(mut r, out)
     }
     if observable_unknowns(r.g, inputs, r.contexts[ctx].rotating) || r.validating { return unknown_result(mut r, out) }
