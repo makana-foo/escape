@@ -1,0 +1,144 @@
+/** Calls the evaluator makes while it evaluates. A rejection becomes an error diagnostic at the
+ * expression that needed the call, with the error's message: never put a secret in one. */
+export interface Host extends SecretHost {
+  /** The definition of an imported environment. `name` is the name it is evaluated under, which can
+   * differ from the imported one, for example after resolving a version. */
+  loadEnvironment(name: string): Promise<{ name: string; yaml: string }>;
+  /** Rejects unless `importer` may import `imported`. Called for every import, also of an environment
+   * that is loaded already. */
+  authorizeImport(importer: string, imported: string, importerIsRoot: boolean): Promise<void>;
+  /** The provider of an `fn::open::<name>`, asked for once in each operation. Rejects if there is none. */
+  loadProvider(name: string): Promise<Provider>;
+  /** The rotator of an `fn::rotate::<name>`, asked for once in each operation. Rejects if there is none. */
+  loadRotator(name: string): Promise<Rotator>;
+}
+
+/** The secrets of the environment with the given name: the request's, or one `loadEnvironment` named.
+ * Both return a `Uint8Array`. WebCrypto returns an `ArrayBuffer`, which is refused: wrap it. */
+export interface SecretHost {
+  encrypt(environment: string, plaintext: Uint8Array): Promise<Uint8Array>;
+  decrypt(environment: string, ciphertext: Uint8Array): Promise<Uint8Array>;
+}
+
+export interface Provider {
+  /** ESC schemas, as in Pulumi's `EscSchemaSchema`. */
+  inputs: object | boolean;
+  outputs: object | boolean;
+  /** `inputs` is the JSON text of a map of ESC values, `{"region": {"value": "eu", …}}`. Returns the
+   * JSON text of one ESC value, in which every level is an object with `value` or `"unknown": true`;
+   * mark secrets with `"secret": true`. */
+  open(inputs: string, context: ExecutionContext): Promise<string>;
+}
+
+/** Where a call is evaluated, as in Pulumi's `EnvExecContext`. */
+export interface ExecutionContext {
+  /** The environment being evaluated. */
+  rootEnvironment: string;
+  /** The one whose definition holds the call. */
+  currentEnvironment: string;
+  /** All of the `context` property: the request's, with `rootEnvironment` and `currentEnvironment`. */
+  values: Record<string, unknown>;
+}
+
+/** `path` is where the rotator is in the definition of `currentEnvironment`, as in `Rotation.rotators`. */
+export interface Rotator {
+  /** Input, persisted state and output ESC schemas. The input schema may name `rotateOnly` inputs. */
+  inputs: object | boolean;
+  state: object | boolean;
+  outputs: object | boolean;
+  /** Opens the current state and returns the output as a JSON ESC value. `inputs` is a JSON map of
+   * ESC values; `state` is one JSON ESC value, with a null value when there is no state. */
+  open(inputs: string, state: string, context: ExecutionContext, path: string): Promise<string>;
+  /** Returns a new state as JSON text of an object ESC value without unknowns. If it is secret as a
+   * whole, each member is stored as a secret, with its name in plaintext. `state` is null on the first
+   * rotation. A number that is not secret is stored as a string, as Pulumi ESC does.
+   *
+   * Store the new state for `path` durably before returning it. The evaluation can still fail after
+   * this, and then `Rotation.yaml` never arrives, while the old credential may be gone. */
+  rotate(
+    inputs: string,
+    state: string | null,
+    context: ExecutionContext,
+    path: string,
+  ): Promise<string>;
+}
+
+export interface EvaluationRequest {
+  name: string;
+  yaml: string;
+  /** The `context` property, such as `{pulumi: {user: {login}}}`. The evaluator adds
+   * `currentEnvironment` and `rootEnvironment`. The operation rejects if it nests too deeply to be
+   * read, which is at more than 100 levels. */
+  context: Record<string, unknown>;
+  /** Keeps what each value was merged from. `pulumi env get` shows it; an open session does not need it. */
+  trace: boolean;
+}
+
+/** The ESC API's `EnvironmentDiagnostic`. */
+export interface Diagnostic {
+  severity: "error" | "warning";
+  summary: string;
+  path?: string;
+  range?: { environment: string; begin: Position; end: Position };
+}
+export interface Position {
+  line: number;
+  column: number;
+  /** 0 on the last line of a definition, as in Pulumi ESC. */
+  byte: number;
+}
+
+export interface Evaluation {
+  /** The JSON text of Pulumi's `esc.Environment`, or null when the definition could not be read. Text,
+   * because it can hold numbers that JavaScript would round. */
+  environment: string | null;
+  diagnostics: Diagnostic[];
+}
+export interface Rotation extends Evaluation {
+  /** Requested root rotators in document order, with paths relative to `values`. `error` says why there
+   * is no new state. A rotator whose new state cannot be opened has none, but there is a diagnostic. */
+  rotators: { path: string; name: string; error?: string }[];
+  /** The definition with successful states written back, or null if none could be written.
+   * State secrets are plaintext `fn::secret`; the caller encrypts and stores the definition. */
+  yaml: string | null;
+}
+
+export interface Rewrite {
+  /** Null when there are diagnostics. Only the first YAML document is kept. */
+  yaml: string | null;
+  diagnostics: Diagnostic[];
+}
+
+/** Every operation rejects with a `TypeError` for a request of the wrong types, and with an
+ * `EvaluatorCrash` when it runs out of memory or stack. */
+export interface Evaluator {
+  /** Evaluates without opening providers. Secrets are decrypted only with `showSecrets`. */
+  check(request: EvaluationRequest & { showSecrets: boolean }, host: Host): Promise<Evaluation>;
+  /** Evaluates, decrypts secrets and opens providers. The result is plaintext. */
+  open(request: EvaluationRequest, host: Host): Promise<Evaluation>;
+  /** Rotates the root definition, selecting all rotators when `paths` is absent or empty. A path that
+   * no rotator is at is an error diagnostic. One that cannot be read is too, and nothing is rotated. */
+  rotate(request: EvaluationRequest & { paths?: string[] }, host: Host): Promise<Rotation>;
+  /** Replaces every plaintext `fn::secret` in the definition with ciphertext, or returns diagnostics if
+   * one is not a string and would stay in plaintext. Rejects when the host cannot encrypt, with its
+   * error as the `cause`. */
+  encryptSecrets(name: string, yaml: string, host: SecretHost): Promise<Rewrite>;
+  /** Replaces the ciphertext below `values` with plaintext. Rejects when the host cannot decrypt, with
+   * its error as the `cause`. */
+  decryptSecrets(name: string, yaml: string, host: SecretHost): Promise<Rewrite>;
+}
+
+/** The definition needed more memory or stack than an evaluation has. */
+export class EvaluatorCrash extends Error {}
+
+/** What one evaluation may take, in bytes. Exceeding either is an error diagnostic. */
+export interface Limits {
+  /** Roughly the memory for evaluating, not counting the JSON of the result. 48 MiB by default. */
+  budget?: number;
+  /** The JSON of the environment. 32 MiB by default. */
+  maxOutput?: number;
+}
+
+/** Each operation gets an instance of its own, with at most 128 MiB of memory whatever the limits are.
+ * Bound how many run at the same time. Throws if the host has no `WebAssembly.Suspending`. */
+export function createEvaluator(module: WebAssembly.Module, limits?: Limits): Evaluator;

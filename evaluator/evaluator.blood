@@ -1,0 +1,372 @@
+// Connects escape to JavaScript. evaluator.js is the only caller, and evaluator.d.ts documents the
+// contract.
+namespace escape_evaluator
+
+extern service Js {
+    // Calls the host and suspends the module until it answers. Returns the length of the answer or,
+    // for an error, -1 minus the length of its message.
+    fn call(operation: u32, a: [u8], b: [u8], c: [u8]) -> i32 = "esc_call"
+    // Copies the request, or the answer to the last call.
+    fn take(mut out: [u8]) -> () = "esc_take"
+    fn reply(status: u32, result: [u8], diagnostics: [u8]) -> () = "esc_reply"
+    fn rotation(rotators: [u8], yaml: [u8]) -> () = "esc_rotation"
+}
+
+// The host's functions, as `calls` in evaluator.js numbers them.
+priv const AUTHORIZE_IMPORT: u32 = 0u32
+priv const LOAD_ENVIRONMENT: u32 = 1u32
+priv const LOAD_PROVIDER: u32 = 2u32
+priv const OPEN_PROVIDER: u32 = 3u32
+priv const ENCRYPT: u32 = 4u32
+priv const DECRYPT: u32 = 5u32
+priv const LOAD_ROTATOR: u32 = 6u32
+priv const OPEN_ROTATOR: u32 = 7u32
+priv const ROTATE_STATE: u32 = 8u32
+
+// What `run` can be asked for, as `operations` in evaluator.js numbers it.
+priv const CHECK: u32 = 0u32
+priv const ENCRYPT_SECRETS: u32 = 2u32
+priv const DECRYPT_SECRETS: u32 = 3u32
+priv const ROTATE: u32 = 4u32
+
+// The status of a reply.
+priv const DONE: u32 = 0u32
+priv const NO_RESULT: u32 = 1u32
+priv const FAILED: u32 = 2u32
+
+@derive(Show)
+struct HostError { message: str }
+
+priv fn taken(size: u64) -> std.bytes.Bytes needs { Js } {
+    let out = std.bytes.Bytes.zeroed(size)
+    if size != 0 { Js.take(mut out.slice_mut(0, size)) }
+    out
+}
+
+priv fn ask(operation: u32, a: str, b: [u8], c: str) -> std.bytes.Bytes needs { Js } fails { HostError } {
+    let size = Js.call(operation, std.bytes.of_str(a), b, std.bytes.of_str(c))
+    if size < 0 {
+        let message = taken((-(size + 1)).to_u64())
+        fail HostError { message: std.text.from_utf8_lossy(message.view_of()) }
+    }
+    taken(size.to_u64())
+}
+
+priv fn call_rotator(operation: u32, name: str, path: str, inputs: escape.ProviderValue, state: escape.ProviderValue, context: std.json.Value) -> escape.ProviderValue needs { Js } fails { escape.ProviderError } {
+    // The host's three arguments are taken, so the name shares the first with the path and the context.
+    let target = "[${std.json.encode(name)},${std.json.encode(path)},${context.encode()}]"
+    let encoded = inputs.members_to_esc_json()
+    let current = if operation == ROTATE_STATE && state.value is .Null { "" } else { state.to_esc_json() }
+    let answer = ask(operation, target, std.bytes.of_str(encoded), current) catch {
+        HostError { message } => fail escape.ProviderError { message: message.clone() },
+    }
+    let output = std.text.from_utf8_lossy(answer.view_of())
+    let value = escape.ProviderValue.from_esc_json(output) catch {
+        std.json.Bad { .. } => fail escape.ProviderError { message: "invalid output of rotator ${escape.go_quoted(name)}" },
+    }
+    // Neither could be read back once it is written.
+    if operation == ROTATE_STATE && (!value.value.is_object() || !value.unknown_paths.is_empty()) {
+        fail escape.ProviderError { message: "new rotation state must be an object without unknown values" }
+    }
+    value
+}
+
+// As in Pulumi ESC, a missing state has to match either the schema or null, but not both, so a schema
+// such as true or {} would refuse it. One that may take null is limited to objects, as states are.
+priv fn state_schema(schema: std.json.Value) -> std.json.Value {
+    if schema.get_view("type") is .Some(.Str(kind)) && kind == "object" { return schema.clone() }
+    let accept = std.json.object()
+    accept.push("type", std.json.Value.Str("object"))
+    let branches = Vec.new<std.json.Value>()
+    branches.push(schema.clone())
+    accept.push("anyOf", std.json.Value.List(move branches.items))
+    if schema.get_view("$$defs") is .Some(defs) { accept.push("$$defs", defs.to_owned()) }
+    std.json.ObjectBuilder.finish(move accept)
+}
+
+layer Host: escape.Providers needs { Js } {
+    fn schema(name: str) -> escape.ProviderSchema fails { escape.ProviderError } {
+        let answer = ask(LOAD_PROVIDER, name, [], "") catch {
+            HostError { message } => fail escape.ProviderError { message: message.clone() },
+        }
+        let schemas = std.json.Value.parse_bytes(answer.view_of()) catch {
+            std.json.Bad { .. } => fail escape.ProviderError { message: "invalid schema of provider ${escape.go_quoted(name)}" },
+        }
+        escape.ProviderSchema {
+            inputs: schemas.get("inputs") ?? std.json.Value.Bool(true),
+            outputs: schemas.get("outputs") ?? std.json.Value.Bool(true),
+        }
+    }
+
+    fn open(name: str, inputs: escape.ProviderValue, context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        let encoded = inputs.members_to_esc_json()
+        let answer = ask(OPEN_PROVIDER, name, std.bytes.of_str(encoded), context.encode()) catch {
+            HostError { message } => fail escape.ProviderError { message: message.clone() },
+        }
+        // evaluator.js encodes every answer from a string, so only other callers could send bytes
+        // that are not UTF-8.
+        let output = std.text.from_utf8_lossy(answer.view_of())
+        escape.ProviderValue.from_esc_json(output) catch {
+            std.json.Bad { .. } => fail escape.ProviderError { message: "invalid output of provider ${escape.go_quoted(name)}" },
+        }
+    }
+
+    fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { escape.SecretHostError } {
+        ask(DECRYPT, environment, ciphertext, "") catch {
+            HostError { message } => fail escape.SecretHostError { message: message.clone() },
+        }
+    }
+
+    fn encrypt(environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { escape.SecretHostError } {
+        ask(ENCRYPT, environment, plaintext, "") catch {
+            HostError { message } => fail escape.SecretHostError { message: message.clone() },
+        }
+    }
+
+    fn rotator(name: str) -> escape.RotatorSchema fails { escape.ProviderError } {
+        let answer = ask(LOAD_ROTATOR, name, [], "") catch {
+            HostError { message } => fail escape.ProviderError { message: message.clone() },
+        }
+        let schemas = std.json.Value.parse_bytes(answer.view_of()) catch {
+            std.json.Bad { .. } => fail escape.ProviderError { message: "invalid schema of rotator ${escape.go_quoted(name)}" },
+        }
+        let inputs = schemas.get("inputs") ?? std.json.Value.Bool(false)
+        let state = state_schema(schemas.get("state") ?? std.json.Value.Bool(false))
+        let outputs = schemas.get("outputs") ?? std.json.Value.Bool(false)
+        escape.RotatorSchema { inputs, state, outputs }
+    }
+
+    fn rotator_open(name: str, path: str, inputs: escape.ProviderValue, state: escape.ProviderValue, context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        call_rotator(OPEN_ROTATOR, name, path, inputs, state, context)?
+    }
+
+    fn rotate(name: str, path: str, inputs: escape.ProviderValue, state: escape.ProviderValue, context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        call_rotator(ROTATE_STATE, name, path, inputs, state, context)?
+    }
+}
+
+layer Loader: escape.Environments needs { Js } {
+    fn authorize_import(importer: str, name: str, is_root: bool) -> () fails { escape.LoadError } {
+        let _ = ask(AUTHORIZE_IMPORT, importer, std.bytes.of_str(name), if is_root { "1" } else { "" }) catch {
+            HostError { message } => fail escape.LoadError { message: message.clone() },
+        }
+    }
+
+    fn load_environment(name: str) -> escape.Definition fails { escape.LoadError } {
+        let answer = ask(LOAD_ENVIRONMENT, name, [], "") catch {
+            HostError { message } => fail escape.LoadError { message: message.clone() },
+        }
+        let loaded = std.json.Value.parse_bytes(answer.view_of()) ?? std.json.Value.Null
+        let resolved = (loaded.get("name") ?? std.json.Value.Null).as_str()
+        let yaml = (loaded.get("yaml") ?? std.json.Value.Null).as_str()
+        if resolved is .Some(resolved_name) && yaml is .Some(source) {
+            return escape.Definition { name: resolved_name.clone(), source: source.clone() }
+        }
+        fail escape.LoadError { message: "invalid definition of environment ${escape.go_quoted(name)}" }
+    }
+}
+
+// Diagnostics as the ESC API's `EnvironmentDiagnostic`.
+
+priv fn write_position(mut out: std.json.Writer, key: str, at: escape.Pos) {
+    out.key(key)
+    out.begin_object()
+    out.field_u64("line", at.line)
+    out.field_u64("column", at.column)
+    out.field_u64("byte", at.byte)
+    out.end_object()
+}
+
+priv fn write_diagnostics(mut out: std.json.Writer, files: Vec<str>, diags: Vec<escape.Diag>) {
+    for d in diags {
+        out.begin_object()
+        out.field_str("severity", if d.severity == 1 { "error" } else { "warning" })
+        out.field_str("summary", d.summary)
+        if !d.path.is_empty() { out.field_str("path", d.path) }
+        if d.span is .Some(span) {
+            out.key("range")
+            out.begin_object()
+            out.field_str("environment", files[span.file])
+            write_position(mut out, "begin", span.begin)
+            write_position(mut out, "end", span.end)
+            out.end_object()
+        }
+        out.end_object()
+    }
+}
+
+priv fn has_errors(diags: Vec<escape.Diag>) -> bool {
+    for d in diags { if d.severity == 1 { return true } }
+    false
+}
+
+priv fn reply(status: u32, result: str, diagnostics: std.json.Writer) needs { Js } {
+    Js.reply(status, std.bytes.of_str(result), diagnostics.view_of())
+}
+
+priv fn flag(request: std.json.Value, key: str) -> bool {
+    if request.get_view(key) is .Some(.Bool(value)) { value } else { false }
+}
+
+// evaluator.js always gives the limits.
+priv fn limit(request: std.json.Value, key: str) -> u64 {
+    let limits = request.get("limits") ?? std.json.Value.Null
+    (limits.get(key) ?? std.json.Value.Null).as_u64() ?? 0u64
+}
+
+priv fn requested_paths(request: std.json.Value) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if request.get_view("paths") is .Some(.List(items)) {
+        for i in 0..items.len() { paths.push((items[i].as_str() ?? "").clone()) }
+    }
+    paths
+}
+
+// Reports the requested paths that no rotator is at.
+priv fn write_missing(mut out: std.json.Writer, run: escape.Outcome, paths: Vec<str>) {
+    let found = Set.new<str>()
+    for rotation in run.rotations { found.insert(rotation.path.clone()) }
+    let diags = Vec.new<escape.Diag>()
+    for requested in paths {
+        // One that cannot be read is reported already.
+        let path = escape.rotator_path(requested) ?? continue
+        if !found.contains(path) { diags.push(escape.Diag { summary: "no rotator at ${escape.go_quoted(requested)}" }) }
+    }
+    write_diagnostics(mut out, run.graph.ast.files, diags)
+}
+
+// Writes each new state back on its own, so that one that cannot be written does not lose the others.
+priv fn rotation_reply(yaml: str, run: escape.Outcome, move patches: Vec<escape.Patch>, mut diagnostics: std.json.Writer) needs { Js } {
+    let rewritten = yaml.clone()
+    let changed = false
+    let unwritten = Map.new<str, str>()
+    for patch in move patches {
+        let path = patch.path.clone()
+        let one = Vec.new<escape.Patch>()
+        one.push(move patch)
+        match try { escape.apply_patches(rewritten, one)? } {
+            .Ok(text) => {
+                rewritten = text.clone()
+                changed = true
+            },
+            .Err(_) => {
+                let error = "cannot write rotation state at $path"
+                let diags = Vec.new<escape.Diag>()
+                diags.push(escape.Diag { summary: error.clone(), path: path.clone() })
+                write_diagnostics(mut diagnostics, run.graph.ast.files, diags)
+                unwritten.insert(move path, move error)
+            },
+        }
+    }
+
+    let out = std.json.Writer.new()
+    out.begin_array()
+    for rotation in run.rotations {
+        out.begin_object()
+        out.field_str("path", rotation.path)
+        out.field_str("name", rotation.name)
+        if rotation.error is .Some(error) { out.field_str("error", error) }
+        else if unwritten.get_view(rotation.state_path) is .Some(error) { out.field_str("error", error) }
+        out.end_object()
+    }
+    out.end_array()
+    if changed {
+        Js.rotation(out.view_of(), std.bytes.of_str(rewritten))
+    } else {
+        Js.rotation(out.view_of(), [])
+    }
+}
+
+priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) needs { Js } {
+    let context = request.get("context") ?? std.json.Value.Null
+    let paths = requested_paths(request)
+    let mode = escape.EvalMode {
+        checking: operation == CHECK, show_secrets: flag(request, "showSecrets"), traces: flag(request, "trace"),
+        rotate: operation == ROTATE, rotate_paths: paths.clone(),
+        stop_on_load_errors: true, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
+    }
+    let run = provide { Host, Loader } { escape.evaluate_with_loader(yaml, name, context, mode) }
+    let invalid = has_errors(run.load_diags)
+    let diagnostics = std.json.Writer.new()
+    diagnostics.begin_array()
+    write_diagnostics(mut diagnostics, run.graph.ast.files, run.load_diags)
+    write_diagnostics(mut diagnostics, run.graph.ast.files, run.diags)
+    if operation == ROTATE {
+        if !invalid { write_missing(mut diagnostics, run, paths) }
+        let patches = std.mem.take(mut run.patches)
+        rotation_reply(yaml, run, move patches, mut diagnostics)
+    }
+    let environment = if invalid || run.value.is_none() {
+        "{}"
+    } else if escape.evaluated_environment_json(move run) is .Some(text) {
+        text
+    } else {
+        invalid = true
+        let diags = Vec.new<escape.Diag>()
+        diags.push(escape.Diag { summary: "the environment exceeds its size limit" })
+        write_diagnostics(mut diagnostics, Vec.new<str>(), diags)
+        ""
+    }
+    diagnostics.end_array()
+    reply(if invalid { NO_RESULT } else { DONE }, environment, diagnostics)
+}
+
+priv fn rewrite(name: str, yaml: str, encrypting: bool) needs { Js } {
+    let files = Vec.new<str>()
+    files.push(name.clone())
+    let diagnostics = std.json.Writer.new()
+    diagnostics.begin_array()
+    let outcome = try {
+        if encrypting {
+            let plaintext = escape.unencryptable_secrets(yaml)?
+            if !plaintext.is_empty() { fail escape.RewriteError.Invalid { diags: move plaintext } }
+        }
+        provide { Host } {
+            if encrypting { escape.encrypt_secrets(yaml, name)? } else { escape.decrypt_secrets(yaml, name)? }
+        }
+    }
+    match outcome {
+        .Ok(rewritten) => {
+            diagnostics.end_array()
+            reply(DONE, rewritten, diagnostics)
+        },
+        .Err(e) => match e {
+            .Invalid { diags } => {
+                write_diagnostics(mut diagnostics, files, diags)
+                diagnostics.end_array()
+                reply(NO_RESULT, "", diagnostics)
+            },
+            .Crypter { message } => {
+                diagnostics.end_array()
+                reply(FAILED, message, diagnostics)
+            },
+            .Layout | .Path { .. } => {
+                let diags = Vec.new<escape.Diag>()
+                diags.push(escape.Diag { summary: "cannot rewrite the secrets of this layout" })
+                write_diagnostics(mut diagnostics, files, diags)
+                diagnostics.end_array()
+                reply(NO_RESULT, "", diagnostics)
+            },
+        },
+    }
+}
+
+/// Runs one operation on a JSON request of `size` bytes and replies once.
+@export("esc_run")
+pub fn run(operation: u32, size: u32) needs { Js } {
+    // Read as empty, a request that nests too deeply would succeed with an empty environment.
+    let request = std.json.Value.parse_bytes(taken(size.to_u64()).view_of()) ?? {
+        let diagnostics = std.json.Writer.new()
+        diagnostics.begin_array()
+        diagnostics.end_array()
+        reply(FAILED, "the request cannot be read: its context may nest too deeply", diagnostics)
+        return
+    }
+    let name = (request.get("name") ?? std.json.Value.Null).as_str() ?? ""
+    let yaml = (request.get("yaml") ?? std.json.Value.Null).as_str() ?? ""
+    if operation == ENCRYPT_SECRETS || operation == DECRYPT_SECRETS {
+        rewrite(name, yaml, operation == ENCRYPT_SECRETS)
+    } else {
+        evaluate(name, yaml, request, operation)
+    }
+}

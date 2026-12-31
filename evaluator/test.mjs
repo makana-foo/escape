@@ -1,0 +1,814 @@
+// Tests the bridge, not the language: escape has its own conformance checks against Pulumi's evaluator.
+// Needs `npm run build` first.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { createEvaluator, EvaluatorCrash } from "esc-evaluator";
+
+const wasm = await readFile(new URL(import.meta.resolve("esc-evaluator/esc.wasm")));
+const evaluator = createEvaluator(await WebAssembly.compile(wasm));
+
+// A stand-in cipher that binds a ciphertext to its environment.
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const secrets = {
+  encrypt: async (environment, plaintext) =>
+    encoder.encode(`${environment}|${decoder.decode(plaintext)}`),
+  decrypt: async (environment, ciphertext) => {
+    const text = decoder.decode(ciphertext);
+    if (!text.startsWith(`${environment}|`)) throw new Error("cannot decrypt");
+    return encoder.encode(text.slice(environment.length + 1));
+  },
+};
+const host = (overrides = {}) => ({
+  ...secrets,
+  loadEnvironment: async (name) => {
+    throw new Error(`environment '${name}' not found`);
+  },
+  authorizeImport: async () => {},
+  loadProvider: async (name) => {
+    throw new Error(`provider '${name}' not found`);
+  },
+  loadRotator: async (name) => {
+    throw new Error(`rotator '${name}' not found`);
+  },
+  ...overrides,
+});
+const environments = (definitions) => async (name) => {
+  if (!Object.hasOwn(definitions, name)) throw new Error(`environment '${name}' not found`);
+  return { name, yaml: definitions[name] };
+};
+const request = (yaml, options) => ({
+  name: "p/root",
+  yaml,
+  context: {},
+  trace: false,
+  ...options,
+});
+async function open(yaml, overrides, options) {
+  const { environment, diagnostics } = await evaluator.open(
+    request(yaml, options),
+    host(overrides),
+  );
+  return {
+    properties: environment && JSON.parse(environment).properties,
+    diagnostics,
+    environment,
+  };
+}
+const summaries = ({ diagnostics }) => diagnostics.map(({ summary }) => summary).join("\n");
+
+test("opens imports, context and interpolation", async () => {
+  const result = await open(
+    "imports: [p/base]\nvalues:\n  hi: ${context.pulumi.user.login}@${region} in ${context.currentEnvironment.name}\n",
+    { loadEnvironment: environments({ "p/base": "values: {region: eu}\n" }) },
+    { context: { pulumi: { user: { login: "ada" } } } },
+  );
+  assert.deepEqual(result.diagnostics, []);
+  assert.equal(result.properties.hi.value, "ada@eu in p/root");
+  assert.equal(result.properties.region.value, "eu");
+});
+
+test("keeps numbers that JavaScript cannot represent", async () => {
+  const { environment } = await open("values: {big: 12345678901234567890}\n");
+  assert.match(environment, /"value":12345678901234567890/);
+});
+
+test("a refused import is a diagnostic with a range and is not loaded", async () => {
+  const loaded = [];
+  const result = await open("imports: [p/secret]\nvalues: {a: 1}\n", {
+    authorizeImport: async (importer, imported, importerIsRoot) => {
+      assert.deepEqual([importer, imported, importerIsRoot], ["p/root", "p/secret", true]);
+      throw new Error("not accessible");
+    },
+    loadEnvironment: async (name) => {
+      loaded.push(name);
+      return { name, yaml: "values: {leak: 1}\n" };
+    },
+  });
+  assert.match(summaries(result), /not accessible/);
+  assert.equal(result.diagnostics[0].severity, "error");
+  assert.equal(result.diagnostics[0].range.begin.line, 1);
+  assert.deepEqual(loaded, []);
+  assert.equal(result.properties.leak, undefined);
+});
+
+test("secrets are encrypted in place and belong to their environment", async () => {
+  const plain = "values:\n  # the token\n  token:\n    fn::secret: hunter2\n";
+  const sealed = await evaluator.encryptSecrets("p/base", plain, secrets);
+  assert.deepEqual(sealed.diagnostics, []);
+  assert.doesNotMatch(sealed.yaml, /hunter2/);
+  assert.match(sealed.yaml, /# the token/);
+  assert.equal((await evaluator.decryptSecrets("p/base", sealed.yaml, secrets)).yaml, plain);
+
+  // Through an import, the imported environment's own name decrypts it.
+  const loadEnvironment = environments({ "p/base": sealed.yaml });
+  const opened = await open("imports: [p/base]\n", { loadEnvironment });
+  assert.deepEqual(opened.diagnostics, []);
+  assert.equal(opened.properties.token.value, "hunter2");
+  assert.equal(opened.properties.token.secret, true);
+
+  // Copied elsewhere, it cannot be opened.
+  const copied = await open(sealed.yaml);
+  assert.notDeepEqual(copied.diagnostics, []);
+  assert.doesNotMatch(copied.environment ?? "", /hunter2/);
+  await assert.rejects(evaluator.decryptSecrets("p/root", sealed.yaml, secrets), /cannot decrypt/);
+});
+
+// What Pulumi ESC and escape on its own either drop, refuse or leave as it is.
+test("encryption leaves no plaintext where the evaluator does not look", async () => {
+  const later = "values: {a: 1}\n---\nvalues:\n  b: {fn::secret: hunter2}\n";
+  assert.equal((await evaluator.encryptSecrets("p/base", later, secrets)).yaml, "values: {a: 1}\n");
+  const alias = "values:\n  a: &p hunter2\n  b: {fn::secret: *p}\n";
+  const key = "values:\n  b:\n    ? {fn::secret: hunter2}\n    : 1\n";
+  for (const definition of [alias, key]) {
+    const refused = await evaluator.encryptSecrets("p/base", definition, secrets);
+    assert.equal(refused.yaml, null);
+    assert.notDeepEqual(refused.diagnostics, []);
+  }
+});
+
+test("check neither decrypts secrets nor opens providers unless asked", async () => {
+  const { yaml } = await evaluator.encryptSecrets(
+    "p/root",
+    "values:\n  token: {fn::secret: hunter2}\n  login: {fn::open::demo: {}}\n",
+    secrets,
+  );
+  let decrypted = 0;
+  const checking = host({
+    decrypt: (...args) => {
+      decrypted++;
+      return secrets.decrypt(...args);
+    },
+    loadProvider: async () => ({
+      inputs: true,
+      outputs: { type: "string" },
+      open: () => assert.fail("check opened a provider"),
+    }),
+  });
+  const hidden = await evaluator.check({ ...request(yaml), showSecrets: false }, checking);
+  assert.deepEqual(hidden.diagnostics, []);
+  assert.equal(decrypted, 0);
+  assert.doesNotMatch(hidden.environment, /hunter2/);
+  assert.equal(JSON.parse(hidden.environment).properties.login.unknown, true);
+  const shown = await evaluator.check({ ...request(yaml), showSecrets: true }, checking);
+  assert.match(shown.environment, /hunter2/);
+});
+
+test("providers get typed inputs and their secrets stay secret", async () => {
+  const loadProvider = async (name) => {
+    assert.equal(name, "demo");
+    return {
+      inputs: { type: "object", properties: { region: { type: "string" } }, required: ["region"] },
+      outputs: { type: "object", properties: { key: { type: "string" } } },
+      open: async (inputs, context) => {
+        assert.equal(context.rootEnvironment, "p/root");
+        assert.equal(context.currentEnvironment, "p/root");
+        const { region } = JSON.parse(inputs);
+        return JSON.stringify({ value: { key: { value: `key-${region.value}`, secret: true } } });
+      },
+    };
+  };
+  const opened = await open(
+    "values:\n  login: {fn::open::demo: {region: eu}}\n  copy: ${login.key}\n",
+    { loadProvider },
+  );
+  assert.deepEqual(opened.diagnostics, []);
+  assert.equal(opened.properties.copy.value, "key-eu");
+  assert.equal(opened.properties.copy.secret, true);
+  const invalid = await open("values:\n  login: {fn::open::demo: {region: [1]}}\n", {
+    loadProvider,
+  });
+  assert.match(summaries(invalid), /string/);
+});
+
+const rotator = (overrides) => ({
+  inputs: { type: "object" },
+  state: {
+    type: "object",
+    properties: { token: { type: "string" } },
+    required: ["token"],
+  },
+  outputs: { type: "string" },
+  open: async (_inputs, state) => {
+    const token = JSON.parse(state).value?.token;
+    return JSON.stringify(token ?? { unknown: true });
+  },
+  rotate: async (_inputs, state) => {
+    const previous = state === null ? "first" : `${JSON.parse(state).value.token.value}-next`;
+    return JSON.stringify({ value: { token: { value: previous, secret: true } } });
+  },
+  ...overrides,
+});
+const rotate = (yaml, overrides, options) =>
+  evaluator.rotate(request(yaml, options), host(overrides));
+
+test("opens a rotator with state and leaves a rotator without state unknown", async () => {
+  const loadRotator = async () => rotator({ state: true });
+  const { properties, diagnostics } = await open(
+    "values:\n  ready: {fn::rotate::demo: {inputs: {}, state: {token: ready}}}\n  empty: {fn::rotate::demo: {inputs: {}}}\n",
+    { loadRotator },
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.equal(properties.ready.value, "ready");
+  assert.equal(properties.empty.unknown, true);
+});
+
+test("checks rotators using their schemas without opening or rotating them", async () => {
+  const checked = await evaluator.check(
+    request("values: {key: {fn::rotate::demo: {inputs: {}, state: {token: []}}}}\n", {
+      showSecrets: false,
+    }),
+    host({
+      loadRotator: async () =>
+        rotator({
+          open: async () => assert.fail("check opened a rotator"),
+          rotate: async () => assert.fail("check rotated a value"),
+        }),
+    }),
+  );
+  assert.match(summaries(checked), /string/);
+  assert.equal(JSON.parse(checked.environment).properties.key.unknown, true);
+});
+
+test("creates and replaces rotator state in place and returns encryptable secrets", async () => {
+  const definition = `# the definition
+values:
+  key:
+    fn::rotate::demo:
+      # keep this input comment
+      inputs: {}
+  untouched: 'as written' # keep this too
+`;
+  const loadRotator = async () => rotator();
+  const first = await rotate(definition, { loadRotator });
+  assert.deepEqual(first.diagnostics, []);
+  assert.deepEqual(first.rotators, [{ path: "key", name: "demo" }]);
+  assert.match(first.yaml, /"?fn::secret"?: first/);
+  assert.match(first.yaml, /# the definition\nvalues:/);
+  assert.match(first.yaml, /# keep this input comment\n {6}inputs: \{\}/);
+  assert.match(first.yaml, /untouched: 'as written' # keep this too/);
+  assert.equal(JSON.parse(first.environment).properties.key.value, "first");
+
+  const sealed = await evaluator.encryptSecrets("p/root", first.yaml, secrets);
+  assert.deepEqual(sealed.diagnostics, []);
+  assert.doesNotMatch(sealed.yaml, /first/);
+  const second = await rotate(sealed.yaml, { loadRotator });
+  assert.deepEqual(second.diagnostics, []);
+  assert.deepEqual(second.rotators, first.rotators);
+  assert.match(second.yaml, /fn::secret: first-next/);
+  assert.equal(JSON.parse(second.environment).properties.key.secret, true);
+});
+
+test("opens imported rotators but never rotates them", async () => {
+  const yaml = "imports: [p/credentials]\n";
+  const overrides = {
+    loadEnvironment: environments({
+      "p/credentials":
+        "values: {key: {fn::rotate::demo: {inputs: {}, state: {token: imported}}}}\n",
+    }),
+    loadRotator: async () =>
+      rotator({ rotate: async () => assert.fail("rotated an imported definition") }),
+  };
+  const opened = await open(yaml, overrides);
+  assert.deepEqual(opened.diagnostics, []);
+  assert.equal(opened.properties.key.value, "imported");
+  assert.deepEqual(await rotate(yaml, overrides), {
+    environment: opened.environment,
+    diagnostics: [],
+    rotators: [],
+    yaml: null,
+  });
+});
+
+test("reports rotators in document order without discarding successful states", async () => {
+  const yaml = `values:
+  z: {fn::rotate::works: {inputs: {}}}
+  a: {fn::rotate::broken: {inputs: {}, state: {token: keep-me}}}
+`;
+  const result = await rotate(yaml, {
+    loadRotator: async (name) =>
+      name === "works"
+        ? rotator()
+        : rotator({
+            rotate: async () => {
+              throw new Error("rotation refused");
+            },
+          }),
+  });
+  assert.deepEqual(result.rotators[0], { path: "z", name: "works" });
+  assert.equal(result.rotators[1].path, "a");
+  assert.equal(result.rotators[1].name, "broken");
+  assert.match(result.rotators[1].error, /rotation refused/);
+  assert.match(result.yaml, /"?fn::secret"?: first/);
+  assert.match(
+    result.yaml,
+    /a: \{fn::rotate::broken: \{inputs: \{\}, state: \{token: keep-me\}\}\}/,
+  );
+});
+
+test("rotation paths select exact property paths, including quoted keys and indexes", async () => {
+  const result = await rotate(
+    `values:
+  'has.dot':
+    - {fn::rotate::demo: {inputs: {}, state: {token: left}}}
+    - {fn::rotate::demo: {inputs: {}, state: {token: right}}}
+`,
+    { loadRotator: async () => rotator() },
+    { paths: ['["has.dot"][1]'] },
+  );
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(result.rotators, [{ path: '["has.dot"][1]', name: "demo" }]);
+  assert.match(result.yaml, /state: \{token: left\}/);
+  assert.match(result.yaml, /"?fn::secret"?: right-next/);
+  assert.doesNotMatch(result.yaml, /left-next/);
+});
+
+test("malformed paths do not rotate a valid prefix", async () => {
+  const result = await rotate(
+    "values: {key: {fn::rotate::demo: {inputs: {}, state: {token: current}}}}\n",
+    { loadRotator: async () => rotator() },
+    { paths: ["key}typo"] },
+  );
+  assert.deepEqual(result.rotators, []);
+  assert.equal(result.yaml, null);
+});
+
+test("rejects invalid rotator inputs and state without invoking callbacks", async () => {
+  const result = await rotate(
+    `values:
+  badInput: {fn::rotate::demo: {inputs: {region: []}}}
+  badState: {fn::rotate::demo: {inputs: {region: eu}, state: {token: []}}}
+`,
+    {
+      loadRotator: async () =>
+        rotator({
+          inputs: { type: "object", properties: { region: { type: "string" } } },
+          open: async () => assert.fail("opened invalid inputs or state"),
+          rotate: async () => assert.fail("rotated invalid inputs or state"),
+        }),
+    },
+  );
+  assert.equal(result.yaml, null);
+  assert.match(summaries(result), /string/);
+  for (const [index, path] of ["badInput", "badState"].entries()) {
+    assert.equal(result.rotators[index].path, path);
+    assert.ok(result.rotators[index].error);
+  }
+});
+
+test("opens without evaluating rotate-only inputs and resolves them during rotation", async () => {
+  const yaml = `values:
+  key:
+    fn::rotate::demo:
+      inputs:
+        permission: {fn::open::permission: {}}
+      state: {token: current}
+`;
+  let permissionCalls = 0;
+  const overrides = {
+    loadProvider: async () => ({
+      inputs: true,
+      outputs: true,
+      open: async () => {
+        permissionCalls++;
+        return '{"value": "granted"}';
+      },
+    }),
+    loadRotator: async () =>
+      rotator({
+        inputs: {
+          type: "object",
+          properties: { permission: { type: "string" } },
+          rotateOnly: ["permission"],
+        },
+        rotate: async (inputs) =>
+          JSON.stringify({ value: { token: JSON.parse(inputs).permission } }),
+      }),
+  };
+  const opened = await open(yaml, overrides);
+  assert.deepEqual(opened.diagnostics, []);
+  assert.equal(opened.properties.key.value, "current");
+  assert.equal(permissionCalls, 0);
+  const rotated = await rotate(yaml, overrides);
+  assert.deepEqual(rotated.diagnostics, []);
+  assert.equal(permissionCalls, 1);
+  assert.equal(JSON.parse(rotated.environment).properties.key.value, "granted");
+});
+
+test("rotation without rotators returns normal evaluation and no YAML update", async () => {
+  const yaml = "values: {regular: 42}\n";
+  const { environment } = await open(yaml);
+  assert.deepEqual(await rotate(yaml), {
+    environment,
+    diagnostics: [],
+    rotators: [],
+    yaml: null,
+  });
+});
+
+test("rotators are told which definition holds them", async () => {
+  const calls = [];
+  const context = { user: { id: 7 } };
+  const overrides = {
+    loadEnvironment: environments({
+      "p/base": "values: {imported: {fn::rotate::demo: {inputs: {}, state: {token: a}}}}\n",
+    }),
+    loadRotator: async () =>
+      rotator({
+        open: async (_inputs, _state, context) => {
+          calls.push(["open", context]);
+          return '{"value": "a"}';
+        },
+        rotate: async (_inputs, _state, context) => {
+          calls.push(["rotate", context]);
+          return '{"value": {"token": {"value": "b", "secret": true}}}';
+        },
+      }),
+  };
+  const yaml = "imports: [p/base]\nvalues: {own: {fn::rotate::demo: {inputs: {}}}}\n";
+  assert.deepEqual((await rotate(yaml, overrides, { context })).diagnostics, []);
+  // All of the caller's context, as Pulumi ESC gives it, and not only the names.
+  const within = (currentEnvironment) => ({
+    rootEnvironment: "p/root",
+    currentEnvironment,
+    values: {
+      ...context,
+      rootEnvironment: { name: "p/root" },
+      currentEnvironment: { name: currentEnvironment },
+    },
+  });
+  assert.deepEqual(calls, [
+    ["open", within("p/base")],
+    ["rotate", within("p/root")],
+    ["open", within("p/root")],
+  ]);
+});
+
+test("reads deep rotator output and refuses output that is not an ESC value", async () => {
+  const yaml = "values: {key: {fn::rotate::demo: {inputs: {}, state: {token: a}}}}\n";
+  const levels = 300;
+  const answer = (output) => ({
+    loadRotator: async () => rotator({ outputs: true, open: async () => output }),
+  });
+  const deep = await open(
+    yaml,
+    answer(`${'{"value":{"a":'.repeat(levels)}{"value":1}${"}}".repeat(levels)}`),
+  );
+  assert.deepEqual(deep.diagnostics, []);
+  for (const output of ["nope", "{}", "[]"])
+    assert.match(summaries(await open(yaml, answer(output))), /invalid output of rotator "demo"/);
+  assert.deepEqual((await open(yaml, answer('{"value": null}'))).diagnostics, []);
+});
+
+// An output has two levels of JSON for each of its own.
+test("deeply nested provider values arrive whole", async () => {
+  const inputLevels = 500;
+  const outputLevels = 500;
+  let output = { value: 1 };
+  for (let level = 0; level < outputLevels; level++) output = { value: { a: output } };
+  const depth = (value) => {
+    let found = 0;
+    for (let at = value; at?.value?.a; at = at.value.a) found++;
+    return found;
+  };
+  let received;
+  const nested = `${"{a: ".repeat(inputLevels)}1${"}".repeat(inputLevels)}`;
+  const { environment, diagnostics } = await evaluator.open(
+    { name: "p/r", yaml: `values:\n  o: {fn::open::deep: {d: ${nested}}}\n`, context: {} },
+    {
+      ...host(),
+      loadProvider: async () => ({
+        inputs: true,
+        outputs: true,
+        open: async (inputs) => {
+          received = JSON.parse(inputs);
+          return JSON.stringify(output);
+        },
+      }),
+    },
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.equal(depth(received.d), inputLevels);
+  assert.equal(depth(JSON.parse(environment).properties.o), outputLevels);
+});
+
+test("output that is not an ESC value in JSON is a diagnostic", async () => {
+  const result = await open("values:\n  o: {fn::open::demo: {}}\n", {
+    loadProvider: async () => ({ inputs: true, outputs: true, open: async () => "nope" }),
+  });
+  assert.match(summaries(result), /invalid output of provider "demo"/);
+});
+
+test("invalid YAML is a diagnostic in every operation", async () => {
+  const yaml = "values: [\n";
+  const opened = await open(yaml);
+  assert.equal(opened.environment, null);
+  assert.equal(opened.diagnostics[0].severity, "error");
+  const sealed = await evaluator.encryptSecrets("p/root", yaml, secrets);
+  assert.equal(sealed.yaml, null);
+  assert.notDeepEqual(sealed.diagnostics, []);
+});
+
+test("an empty definition opens to an empty environment", async () => {
+  assert.deepEqual(await open(""), { properties: undefined, diagnostics: [], environment: "{}" });
+});
+
+test("interleaved evaluations keep their own hosts", async () => {
+  const names = Array.from({ length: 50 }, (_, i) => `v${i}`);
+  const results = await Promise.all(
+    names.map((name, i) =>
+      open("imports: [p/base]\n", {
+        loadEnvironment: async () => {
+          await new Promise((done) => setTimeout(done, (i * 7) % 20));
+          return { name: "p/base", yaml: `values: {who: ${name}}\n` };
+        },
+      }),
+    ),
+  );
+  assert.deepEqual(
+    results.map(({ properties }) => properties.who.value),
+    names,
+  );
+});
+
+// Each value holds the previous one twice.
+const doubling = (first, next, count) =>
+  `values:\n  v0: ${first}\n${Array.from({ length: count }, (_, i) => `  v${i + 1}: ${next(`\${v${i}}`)}\n`).join("")}`;
+
+test("nested fn::toJSON past the budget is a diagnostic", async () => {
+  const yaml = doubling("xxxxxxxx", (v) => `{fn::toJSON: ["${v}", "${v}"]}`, 12);
+  assert.match(summaries(await open(yaml)), /exceeds its size limit/);
+});
+for (const [name, yaml] of [
+  ["doubling strings", doubling("xxxxxxxx", (v) => `"${v}${v}"`, 40)],
+  ["doubling arrays", doubling("[x]", (v) => `["${v}", "${v}"]`, 60)],
+  ["deep nesting", `values:\n  a: ${"[".repeat(9_000)}1${"]".repeat(9_000)}\n`],
+])
+  test(`${name}: ends the evaluation, not the process`, { timeout: 60_000 }, async () => {
+    const outcome = await open(yaml).catch((error) => error);
+    if (outcome instanceof Error) assert(outcome instanceof EvaluatorCrash, String(outcome));
+    assert.equal((await open("values: {a: ok}\n")).properties.a.value, "ok");
+  });
+
+test("encryption refuses a secret that it would leave in plaintext", async () => {
+  for (const secret of ["{fn::secret: 12345}", "{fn::secret: [hunter2]}", "{fn::secret: hunter2, x: 1}"]) {
+    const refused = await evaluator.encryptSecrets("p/base", `values:\n  b: ${secret}\n`, secrets);
+    assert.equal(refused.yaml, null);
+    assert.match(summaries(refused), /cannot encrypt/);
+    assert.equal(refused.diagnostics[0].range.begin.line, 2);
+  }
+});
+
+test("only bytes are stored as a ciphertext, and a host's error is the cause", async () => {
+  const yaml = "values: {a: {fn::secret: hunter2}}\n";
+  const plaintext = encoder.encode("hunter2");
+  for (const answer of [plaintext.buffer, "hunter2", undefined, null])
+    await assert.rejects(
+      evaluator.encryptSecrets("p/base", yaml, { ...secrets, encrypt: async () => answer }),
+      /encrypt must return a Uint8Array/,
+    );
+  const offline = new Error("the key service is offline");
+  const refused = evaluator.encryptSecrets("p/base", yaml, {
+    ...secrets,
+    encrypt: () => Promise.reject(offline),
+  });
+  await assert.rejects(refused, (error) => error.cause === offline);
+});
+
+test("a byte order mark survives in a definition and in a secret", async () => {
+  const plain = '\ufeffvalues:\n  a: {fn::secret: "\ufeffhunter2"}\n';
+  let received;
+  const sealed = await evaluator.encryptSecrets("p/root", plain, {
+    ...secrets,
+    encrypt: async (_environment, plaintext) => (received = plaintext),
+  });
+  assert.deepEqual(received, encoder.encode("\ufeffhunter2"));
+  assert.ok(sealed.yaml.startsWith("\ufeffvalues"));
+  const opened = await open(sealed.yaml, { decrypt: async (_environment, ciphertext) => ciphertext });
+  assert.equal(opened.properties.a.value, "\ufeffhunter2");
+});
+
+test("requests of the wrong types reject before the host is called", async () => {
+  const untouched = new Proxy({}, { get: (_, name) => assert.fail(`called ${String(name)}`) });
+  const yaml = "values: {key: {fn::rotate::demo: {inputs: {}}}}\n";
+  for (const paths of ["key", null, {}, [1]])
+    await assert.rejects(evaluator.rotate(request(yaml, { paths }), untouched), TypeError);
+  await assert.rejects(evaluator.open(request(undefined), untouched), TypeError);
+  await assert.rejects(evaluator.encryptSecrets("p/root", undefined, untouched), TypeError);
+});
+
+test("a context that nests too deeply is refused instead of evaluating nothing", async () => {
+  const nested = (levels) => {
+    let context = "end";
+    for (let level = 0; level < levels; level++) context = { a: context };
+    return { context };
+  };
+  const { environment } = await open("values: {a: 1}\n", {}, nested(100));
+  assert.equal(JSON.parse(environment).properties.a.value, 1);
+  await assert.rejects(open("values: {a: 1}\n", {}, nested(400)), /context may nest too deeply/);
+});
+
+test("an import is refused by false as well, and authorized again under another name", async () => {
+  const refused = await open("imports: [p/base]\n", {
+    authorizeImport: async () => false,
+    loadEnvironment: () => assert.fail("loaded a refused import"),
+  });
+  assert.match(summaries(refused), /p\/root may not import p\/base/);
+  const asked = [];
+  const twice = await open("imports: [p/base, p/base@2, p/base]\n", {
+    authorizeImport: async (_importer, imported) => {
+      asked.push(imported);
+      return null;
+    },
+    loadEnvironment: async () => ({ name: "p/base", yaml: "values: {a: 1}\n" }),
+  });
+  assert.deepEqual(twice.diagnostics, []);
+  assert.deepEqual(asked, ["p/base", "p/base@2", "p/base"]);
+});
+
+test("provider output that is no ESC value at any level is refused", async () => {
+  const provide = (output, count = () => {}) => ({
+    loadProvider: async () => {
+      count();
+      return { inputs: true, outputs: true, open: async () => output };
+    },
+  });
+  const yaml = "values:\n  o: {fn::open::demo: {}}\n  p: {fn::open::demo: {}}\n";
+  for (const output of [
+    "{}",
+    "[]",
+    "null",
+    '{"value":{"a":1}}',
+    '{"value":[{}]}',
+    // Taken as false, this would reveal the secret.
+    '{"value":{"a":{"value":"hunter2","secret":"yes"}}}',
+  ]) {
+    const result = await open(yaml, provide(output));
+    assert.match(summaries(result), /invalid output of provider "demo"/);
+    assert.doesNotMatch(result.environment, /hunter2/);
+  }
+  const object = await open(yaml, provide({ value: 1 }));
+  assert.match(summaries(object), /open must return JSON text/);
+
+  let loads = 0;
+  const secret = await open(
+    yaml,
+    provide('{"value":{"a":{"value":"x"}},"secret":true}', () => loads++),
+  );
+  assert.deepEqual(secret.diagnostics, []);
+  assert.equal(secret.properties.o.value.a.secret, true);
+  assert.equal(loads, 1);
+});
+
+test("paths that select nothing are reported, and unreadable ones rotate nothing", async () => {
+  const yaml = "values: {key: {fn::rotate::demo: {inputs: {}, state: {token: current}}}}\n";
+  const overrides = {
+    loadRotator: async () => rotator({ rotate: () => assert.fail("rotated") }),
+  };
+  const missing = await rotate(yaml, overrides, { paths: ["kye"] });
+  assert.match(summaries(missing), /no rotator at "kye"/);
+  assert.deepEqual(missing.rotators, []);
+  const unreadable = await rotate(yaml, overrides, { paths: ["key", "key}typo"] });
+  assert.match(summaries(unreadable), /invalid rotation path "key\}typo"/);
+  assert.equal(unreadable.rotators[0].path, "key");
+  assert.ok(unreadable.rotators[0].error);
+  assert.equal(unreadable.yaml, null);
+});
+
+test("rotators are told their own path, as rotations list it", async () => {
+  const calls = [];
+  const result = await rotate(
+    `imports: [p/base]\nvalues:\n  list:\n    - "has.dot": {fn::rotate::demo: {inputs: {}}}\n`,
+    {
+      loadEnvironment: environments({
+        "p/base": "values: {theirs: {fn::rotate::demo: {inputs: {}, state: {token: a}}}}\n",
+      }),
+      loadRotator: async () => ({
+        ...rotator(),
+        open: async (_inputs, state, { currentEnvironment }, path) => {
+          calls.push(["open", currentEnvironment, path]);
+          return state;
+        },
+        rotate: async (inputs, state, { currentEnvironment }, path) => {
+          calls.push(["rotate", currentEnvironment, path]);
+          return rotator().rotate(inputs, state);
+        },
+        outputs: true,
+      }),
+    },
+  );
+  const path = 'list[0]["has.dot"]';
+  assert.deepEqual(result.rotators, [{ path, name: "demo" }]);
+  assert.deepEqual(calls, [
+    ["open", "p/base", "theirs"],
+    ["rotate", "p/root", path],
+    ["open", "p/root", path],
+  ]);
+});
+
+// A definition's last line has no byte offsets when no line break ends it.
+test("rotators on the last line keep their order and their own errors", async () => {
+  const { rotators, yaml } = await rotate(
+    "values: {z: {fn::rotate::first: {inputs: {}}}, m: {fn::rotate::works: {inputs: {}}}, a: {fn::rotate::last: {inputs: {}}}}",
+    {
+      loadRotator: async (name) =>
+        name === "works"
+          ? rotator()
+          : rotator({ rotate: () => Promise.reject(new Error(`refused by ${name}`)) }),
+    },
+  );
+  assert.deepEqual(rotators, [
+    { path: "z", name: "first", error: "refused by first" },
+    { path: "m", name: "works" },
+    { path: "a", name: "last", error: "refused by last" },
+  ]);
+  assert.match(yaml, /"?fn::secret"?: first/);
+});
+
+test("a state that could not be read back is a failed rotation and loses no other", async () => {
+  const states = {
+    unknown: '{"value":{"token":{"unknown":true}}}',
+    text: '{"value":"x"}',
+    works: '{"value":{"token":{"value":"stored","secret":true}}}',
+  };
+  const names = Object.keys(states);
+  const result = await rotate(
+    `values:\n${names.map((name) => `  ${name}: {fn::rotate::${name}: {inputs: {}}}\n`).join("")}`,
+    { loadRotator: async (name) => rotator({ state: true, rotate: async () => states[name] }) },
+  );
+  for (const { name, error } of result.rotators)
+    if (name === "works") assert.equal(error, undefined);
+    else assert.match(error, /must be an object without unknown values/);
+  assert.match(result.yaml, /"?fn::secret"?: stored/);
+  const reopened = await open(result.yaml.replace(/^ {2}(unknown|text):.*\n/gm, ""), {
+    loadRotator: async () => rotator(),
+  });
+  assert.deepEqual(reopened.diagnostics, []);
+  assert.equal(reopened.properties.works.value, "stored");
+});
+
+test("a state that is secret as a whole is stored with secret members and opens again", async () => {
+  const loadRotator = async () =>
+    rotator({
+      state: { type: "object" },
+      outputs: true,
+      open: async (_inputs, state) => state,
+      rotate: async () =>
+        '{"value":{"token":{"value":"hunter2"},"pair":{"value":{"id":{"value":7}}}},"secret":true}',
+    });
+  const rotated = await rotate("values: {key: {fn::rotate::demo: {inputs: {}}}}\n", { loadRotator });
+  assert.deepEqual(rotated.diagnostics, []);
+  assert.deepEqual(rotated.rotators, [{ path: "key", name: "demo" }]);
+  const sealed = await evaluator.encryptSecrets("p/root", rotated.yaml, secrets);
+  assert.deepEqual(sealed.diagnostics, []);
+  assert.doesNotMatch(sealed.yaml, /hunter2|\b7\b/);
+  const opened = await open(sealed.yaml, { loadRotator });
+  assert.deepEqual(opened.diagnostics, []);
+  const { token, pair } = opened.properties.key.value;
+  assert.deepEqual([token.value, token.secret], ["hunter2", true]);
+  assert.deepEqual([pair.value.id.value, pair.secret], [7, true]);
+});
+
+test("a host can set its own limits", async () => {
+  const module = await WebAssembly.compile(wasm);
+  const list = `values: {a: [${"1, ".repeat(2000)}1]}\n`;
+  assert.deepEqual((await open(list)).diagnostics, []);
+  for (const limits of [{ budget: 100_000 }, { maxOutput: 100_000 }]) {
+    const small = createEvaluator(module, limits);
+    assert.match(summaries(await small.open(request(list), host())), /exceeds its size limit/);
+    assert.deepEqual((await small.open(request("values: {a: 1}\n"), host())).diagnostics, []);
+  }
+  for (const budget of [0, -1, 1.5, "1", null])
+    assert.throws(() => createEvaluator(module, { budget }), TypeError);
+});
+
+test("a rotator's own state schema is exported as Pulumi ESC does", async () => {
+  const { environment } = await open("values: {key: {fn::rotate::demo: {inputs: {}}}}\n", {
+    loadRotator: async () => rotator(),
+  });
+  const { state } = JSON.parse(environment).exprs.key.builtin.argSchema.properties;
+  assert.deepEqual(state, { oneOf: [rotator().state, { type: "null" }] });
+});
+
+test("a crash after a rotation leaves the new state with the host", async () => {
+  const stored = new Map();
+  const crash = rotate("values:\n  a: {fn::rotate::demo: {inputs: {}}}\n  b: {fn::open::huge: {}}\n", {
+    loadRotator: async () =>
+      rotator({
+        rotate: async (inputs, state, _context, path) => {
+          const next = await rotator().rotate(inputs, state);
+          stored.set(path, next);
+          return next;
+        },
+      }),
+    loadProvider: async () => ({
+      inputs: true,
+      outputs: true,
+      open: async () => `{"value":[${'{"value":1},'.repeat(3e6)}{"value":1}]}`,
+    }),
+  });
+  await assert.rejects(crash, EvaluatorCrash);
+  assert.deepEqual([...stored.keys()], ["a"]);
+  assert.equal((await open("values: {a: ok}\n")).properties.a.value, "ok");
+});

@@ -15,6 +15,14 @@ These checks do not need Go or Node. The Blood tests cover the evaluator, YAML r
 blood test -k 'a patch' --fuzz 60s
 ```
 
+To build and test the [evaluator for JavaScript](../evaluator/README.md), you need Node 26, Clang, and `wasm-ld`:
+
+```sh
+cd evaluator
+npm run build
+npm test
+```
+
 ## Compare against Pulumi ESC
 
 ```sh
