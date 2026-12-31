@@ -97,6 +97,8 @@ pub struct JsonText {
     text: std.bytes.Bytes,
     // Whether what comes next follows something in the same array or object.
     comma: bool = false,
+    // The last infinity or NaN written, which makes what is written no JSON that Pulumi ESC can produce.
+    non_finite: Option<str> = .None,
 }
 
 pub fn JsonText.new() -> JsonText { JsonText { text: std.bytes.Bytes.new() } }

@@ -1411,6 +1411,7 @@ priv fn open(mut r: Run, f: Frame) -> u64 needs { Providers } {
     if !f.ok || contains_unknowns(r.g, inputs) || r.validating { return unknown_result(mut r, out) }
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     if !(r.g.values[inputs].data is .Object { .. }) { return unknown_result(mut r, out) }
+    if refuses_non_finite(mut r, x, inputs) { return unknown_result(mut r, out) }
     export_marks(mut r.g, inputs, "")
     let input = provider_value(r.g, inputs)
     let output = try { Providers.open(provider, input, r.contexts[ctx].context_json)? } catch {
@@ -1459,7 +1460,7 @@ priv fn rotate(mut r: Run, f: Frame) -> u64 needs { Providers } {
     if !f.ok || observable_unknowns(r.g, inputs, r.contexts[ctx].rotating) || contains_unknowns(r.g, state) || r.validating {
         return unknown_result(mut r, out)
     }
-    if observable_unknowns(r.g, inputs, r.contexts[ctx].rotating) || r.validating { return unknown_result(mut r, out) }
+    if refuses_non_finite(mut r, x, inputs) || refuses_non_finite(mut r, x, state) { return unknown_result(mut r, out) }
     let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
     let doc_path = node_path(r.g, x)
     let input = traced_value(mut r.g, inputs, "")
@@ -1604,12 +1605,16 @@ priv fn from_string(mut r: Run, f: Frame) -> u64 {
     if kind == .ToBase64 {
         r.g.values[out].data = .Str(encode_base64(text))
     } else if kind == .FromBase64 {
-        // ESC exports the decoded Go string as UTF-8 JSON, replacing invalid bytes.
-        let decoded = try { std.text.from_utf8_lossy(decode_base64(text)?.view_of()) } catch {
+        let bytes = try { decode_base64(text)? } catch {
             std.Malformed { at } => {
                 expr_error(mut r, x, "decoding base64 string: illegal base64 data at input byte $at")
                 return unknown_result(mut r, out)
             },
+        }
+        // Pulumi ESC keeps other bytes, which these strings cannot hold, so they are refused rather than changed.
+        let decoded = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) ?? {
+            expr_error(mut r, x, "decoding base64 string: result is not UTF-8")
+            return unknown_result(mut r, out)
         }
         r.g.values[out].data = .Str(move decoded)
     } else {
@@ -1640,6 +1645,39 @@ priv fn unspeakable(g: Graph, value: u64) -> Option<str> {
         _ => (),
     }
     .None
+}
+
+// Providers are given JSON, so a number it cannot spell would reach them as a string, and could come
+// back as one where Pulumi ESC fails to export it.
+priv fn refuses_non_finite(mut r: Run, x: u64, value: u64) -> bool {
+    let number = unspeakable(r.g, value) ?? { return false }
+    expr_error(mut r, x, "json: invalid number literal ${go_quoted(number)}")
+    true
+}
+
+// Pulumi ESC cannot serialize an environment that holds an infinity or NaN, be it in a value, in what
+// it was merged over or in an expression. Only a definition can write one, so the environment is
+// exported to find out only if one does.
+priv fn refuse_non_finite(mut run: Outcome) {
+    let value = run.value ?? return
+    let written = false
+    for i in 0..run.graph.ast.nodes.len() {
+        if run.graph.ast.nodes[i].kind == .Number && run.graph.ast.text_of(i) is "+Inf" | "-Inf" | "NaN" {
+            written = true
+            break
+        }
+    }
+    if !written { return }
+    let out = JsonText.new()
+    write_environment(mut out, mut run, value)
+    if out.non_finite is .Some(number) {
+        run.diags.push(Diag { summary: "json: invalid number literal ${go_quoted(number)}" })
+    } else if out.len() > run.graph.output {
+        run.diags.push(too_large())
+    } else {
+        return
+    }
+    run.value = .None
 }
 
 priv fn encode_value(mut r: Run, f: Frame) -> u64 {
@@ -1967,7 +2005,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         root = r.contexts[ctx].root
         my_context = r.contexts[ctx].my_context
     }
-    Outcome {
+    let outcome = Outcome {
         graph: Graph {
             ast: std.mem.replace(mut r.g.ast, Ast.new()),
             exprs: std.mem.take(mut r.g.exprs),
@@ -1980,4 +2018,6 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         diags: std.mem.take(mut r.diags), load_diags: move load_diags, patches: std.mem.take(mut r.patches),
         traces: mode.traces,
     }
+    refuse_non_finite(mut outcome)
+    outcome
 }

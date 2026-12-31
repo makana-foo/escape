@@ -396,6 +396,7 @@ pub fn write_schema_node(mut out: JsonText, nodes: Vec<SchemaNode>, id: u64) {
             out.end_object()
         },
         .Const { kind, value } => {
+            if kind == "number" && value is .Str(text) { out.non_finite = .Some(text.clone()) }
             out.begin_object()
             out.field_str("type", kind)
             out.member("const")

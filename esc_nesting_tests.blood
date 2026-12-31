@@ -216,3 +216,36 @@ test "consumed tokens are dropped without losing a key" {
     assert result.diagnostics.is_empty() && result.values.len() == 600
     assert result.values.get("k599")?.encode() == r#"{"a":[599,{"b":"c"}],"d e":"f"}"#
 }
+
+test "a number JSON cannot spell is refused where Pulumi ESC cannot export it" {
+    let none = no_environments()
+    let imports = std.json.Value.parse(r#"{"p/value":"values: {x: .inf}","p/text":"values: {x: {fn::toString: .inf}}","p/member":"values: {x: {k: .nan}}"}"#)?
+    for (source, refused) in [
+        ("values: {a: .inf}", true), ("values: {a: -.Inf}", true), ("values: {a: .nan, b: '$${a}'}", true),
+        ("values: {a: {fn::toString: .inf}}", true), ("values: {a: {fn::toYAML: [.inf]}}", true), ("values: {a: {fn::toJSON: [.inf]}}", true),
+        ("values: {a: {fn::validate: {schema: {enum: [.inf, 1]}, value: 1}}}", true),
+        ("imports: [p/value]\nvalues: {y: 1}", true), ("imports: [p/value]\nvalues: {x: 1}", true),
+        ("imports: [p/member]\nvalues: {x: 1}", true), ("imports: [p/text]\nvalues: {x: 1}", true),
+        ("imports: [{p/value: {merge: false}}]\nvalues: {y: {fn::toString: \"$${imports[\\\"p/value\\\"].x}\"}}", true),
+        ("imports: [p/text]\nvalues: {y: 1}", false), ("imports: [{p/value: {merge: false}}]\nvalues: {y: 1}", false),
+        ("values: {a: \".inf\", b: +Inf, c: {fn::fromJSON: '1e999'}}", false),
+    ] {
+        for traces in [true, false] {
+            let run = provide { NoProviders } { evaluate_with_host(source, "p/root", imports, none, EvalMode { traces }) }
+            assert !run.diagnostics.is_empty() == refused
+            if refused {
+                let named = false
+                for d in run.diagnostics { if d.contains("invalid number literal") { named = true } }
+                assert run.values == none && named
+            }
+        }
+    }
+}
+
+test "base64 that does not decode to text is refused" {
+    for (encoded, message) in [("gIGC", "result is not UTF-8"), ("/w==", "result is not UTF-8"), ("7aCA", "result is not UTF-8"), ("w6k=", "")] {
+        let result = provide { NoProviders } { evaluate_json("values: {a: {fn::fromBase64: \"$encoded\"}}") }
+        if message.is_empty() { assert result.diagnostics.is_empty() && result.values.get("a")?.as_str() == .Some("é") }
+        else { assert result.diagnostics.len() == 1 && result.diagnostics[0].ends_with(message) && result.unknowns.contains("a") }
+    }
+}

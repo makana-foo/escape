@@ -19,8 +19,8 @@ Use the [development guide](development.md) to run the pinned checks, try a newe
 
 The size and depth limits below are escape's own. A definition that exceeds one can still evaluate in Pulumi ESC.
 
-- Strings are UTF-8. `fn::fromBase64` replaces invalid UTF-8 with replacement characters. Pulumi ESC can retain those bytes for `fn::toBase64` and emit them as `!!binary` in `fn::toYAML`. Keep binary data encoded when passing it through escape.
-- escape exports `.inf` and `.nan` as strings. Pulumi ESC fails to export an environment containing these non-finite values.
+- Strings are UTF-8. `fn::fromBase64` reports an error if the decoded bytes are not. Pulumi ESC keeps them for `fn::toBase64` and emits them as `!!binary` in `fn::toYAML`. Keep binary data encoded when passing it through escape.
+- As in Pulumi ESC, an environment with `.inf` or `.nan` in its values or expressions cannot be exported: escape reports an error and returns no values. Rotation patches are still returned. Unlike Pulumi ESC, escape also refuses these numbers in the inputs and state of providers and rotators.
 - Definitions and values can nest 512 levels. The document and `values` are the first two levels, and each environment merged below a value adds one. Deeper nesting is reported. This fixed limit bounds stack use in WebAssembly. It also applies to text passed to `fn::fromJSON`.
 - Text made from a value by interpolation, `fn::toString`, `fn::toJSON`, or `fn::toYAML` can use up to one eighth of the remaining evaluation budget. Quoting at every nested level can make the text much larger than the original value.
 - As in Pulumi ESC, the `state` of `fn::rotate` must be an object literal. A rotator that returns a state secret as a whole makes `apply_patches` write `fn::fromJSON` around an `fn::secret`, as Pulumi ESC does, and neither can read it back. Have rotators mark the members of the state secret instead.

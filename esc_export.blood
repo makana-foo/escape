@@ -36,7 +36,13 @@ priv fn write_range(mut out: JsonText, g: Graph, span: Option<Span>, environment
 }
 
 priv fn write_number(mut out: JsonText, text: str) {
-    if !text.is_empty() && json_number_end(text, 0) == text.len() { out.raw(text) } else { out.str(text) }
+    if !text.is_empty() && json_number_end(text, 0) == text.len() {
+        out.raw(text)
+    } else {
+        // Named by a literal, as `text` is only borrowed.
+        out.non_finite = .Some(match text { "+Inf" => "+Inf", "-Inf" => "-Inf", _ => "NaN" })
+        out.str(text)
+    }
 }
 
 // Values and expressions are left out once there is more than `Graph.output`, as what has been written
