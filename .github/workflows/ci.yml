@@ -22,7 +22,7 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
@@ -44,7 +44,7 @@ jobs:
         sdk: [latest, master]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
