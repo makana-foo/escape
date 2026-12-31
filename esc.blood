@@ -279,20 +279,23 @@ pub fn own_member(g: Graph, value: u64, key: str) -> Option<u64> {
 
 /// An object value's keys, with those of its bases, per JSON merge patch.
 pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
-    let out = Vec.new<str>()
-    if g.values[value].data is .Object { keys, .. } {
-        out.reserve(keys.len())
-        for i in 0..keys.len() { out.push(keys[i].clone()) }
-    } else {
-        return out
-    }
-    if g.values[value].base is .Some(base) {
-        let below = merged_keys(g, base)
-        let added = false
-        for key in move below {
-            if own_member(g, value, key).is_none() { out.push(move key); added = true }
+    let .Object { keys, .. } = g.values[value].data else { return [] }
+    let base = g.values[value].base ?? { return keys.clone() }
+    let below = merged_keys(g, base)
+    if below.is_empty() { return keys.clone() }
+    let out = Vec.with_capacity<str>(std.num.max(keys.len(), below.len()))
+    let i = 0u64
+    for key in move below {
+        while i < keys.len() && std.text.cmp(keys[i], key) is .Less {
+            out.push(keys[i].clone())
+            i += 1
         }
-        if added { out.sort() }
+        if i < keys.len() && keys[i] == key { i += 1 }
+        out.push(move key)
+    }
+    while i < keys.len() {
+        out.push(keys[i].clone())
+        i += 1
     }
     out
 }
@@ -482,13 +485,13 @@ priv fn json_values(json: std.json.Value) -> u64 {
 // the budget is refused before any of its values is made.
 priv fn read_values(mut r: Run, json: std.json.Value, def: u64, source: ProviderValue, all: bool) -> u64 {
     if !charge(mut r, DECODED_COST * json_values(json)) { return unknown_value(mut r, def) }
-    unexport(mut r, json, def, "", source, all)
+    unexport(mut r, json, def, "", source.marks(), all)
 }
 
 // `read_values` for the part at `path`.
-priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: ProviderValue, all: bool) -> u64 {
-    let secret = all || r.g.exprs[def].secret || (!source.secret_paths.is_empty() && source.secret_paths.contains(path))
-    let unknown = !source.unknown_paths.is_empty() && source.unknown_paths.contains(path)
+priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: Marks, all: bool) -> u64 {
+    let secret = all || r.g.exprs[def].secret || source.is_secret(path)
+    let unknown = source.is_unknown(path)
     match json {
         .Null => {
             let schema = if unknown { ALWAYS } else { new_schema(mut r, .Type("null")) }
@@ -1807,9 +1810,9 @@ priv fn encode_value(mut r: Run, f: Frame) -> u64 {
 pub fn export_marks(mut g: Graph, value: u64, environment: str) {
     if g.values[value].exported_as.is_some() { return }
     g.values[value].exported_as = .Some(environment.clone())
-    // Only objects with a base need a merge. Copy one child ID at a time so recursion
-    // can mark the graph without cloning the list or its keys.
-    if g.values[value].base.is_some() && g.values[value].data is .Object { .. } {
+    // Members of a base that nothing overrides take this name, not "<import>". When that is this name,
+    // it makes no difference, so each value below an import only marks its own members.
+    if environment != "<import>" && g.values[value].base.is_some() && g.values[value].data is .Object { .. } {
         for key in merged_keys(g, value) {
             if member(g, value, key) is .Some(child) { export_marks(mut g, child, environment) }
         }

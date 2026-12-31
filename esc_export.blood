@@ -532,46 +532,52 @@ pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue
     out
 }
 
+// Where the first trace of each path is.
+priv fn trace_places(state: ProviderValue) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for i in 0..state.traces.len() {
+        if !out.contains(state.traces[i].0) { out.insert(state.traces[i].0.clone(), i) }
+    }
+    out
+}
+
 // A provider's value as an `esc.Value`.
-priv fn write_state(mut out: JsonText, json: std.json.Value, state: ProviderValue, path: str, secret: bool) {
-    let marked = secret || (!path.is_empty() && state.secret_paths.contains(path))
+priv fn write_provided(mut out: JsonText, v: ProviderValue) {
+    write_state(mut out, v.value, v, v.marks(), trace_places(v), "", v.secret)
+}
+
+// `write_provided` for the part at `path`.
+priv fn write_state(mut out: JsonText, json: std.json.Value, state: ProviderValue, marks: Marks, places: Map<str, u64>, path: str, secret: bool) {
+    let marked = secret || (!path.is_empty() && marks.is_secret(path))
     out.begin_object()
     out.member("value")
     match json {
         .List(items) => {
             out.begin_array()
-            for i in 0..items.len() { write_state(mut out, items[i], state, "$path[$i]", secret) }
+            for i in 0..items.len() { write_state(mut out, items[i], state, marks, places, "$path[$i]", secret) }
             out.end_array()
         },
         .Object { keys, values } => {
             out.begin_object()
             for i in 0..keys.len() {
                 out.key(keys[i])
-                write_state(mut out, values[i], state, property_path(path, keys[i]), secret)
+                write_state(mut out, values[i], state, marks, places, property_path(path, keys[i]), secret)
             }
             out.end_object()
         },
         _ => out.value(json),
     }
     if marked { out.field_bool("secret", true) }
-    if state.unknown_paths.contains(path) { out.field_bool("unknown", true) }
+    if marks.is_unknown(path) { out.field_bool("unknown", true) }
     out.member("trace")
-    let traced = false
-    for (at, trace) in state.traces {
-        if at == path {
-            out.value(trace)
-            traced = true
-            break
-        }
-    }
-    if !traced { write_no_trace(mut out) }
+    if places.lookup(path) is .Some(at) { out.value(state.traces[at].1) } else { write_no_trace(mut out) }
     out.end_object()
 }
 
 /// The value as an `esc.Value`, which marks each node instead of listing paths.
 pub fn ProviderValue.to_esc_json(v: ProviderValue) -> str {
     let out = JsonText.new()
-    write_state(mut out, v.value, v, "", v.secret)
+    write_provided(mut out, v)
     JsonText.finish(move out)
 }
 
@@ -580,9 +586,11 @@ pub fn ProviderValue.members_to_esc_json(v: ProviderValue) -> str {
     let out = JsonText.new()
     out.begin_object()
     if v.value is .Object { keys, values } {
+        let marks = v.marks()
+        let places = trace_places(v)
         for i in 0..keys.len() {
             out.key(keys[i])
-            write_state(mut out, values[i], v, property_path("", keys[i]), v.secret)
+            write_state(mut out, values[i], v, marks, places, property_path("", keys[i]), v.secret)
         }
     }
     out.end_object()
@@ -698,7 +706,7 @@ pub fn golden_json(source: str, name: str, environments: std.json.Value, context
                 out.begin_object()
                 out.field_str("DocPath", patch.path)
                 out.member("Replacement")
-                write_state(mut out, patch.state.value, patch.state, "", patch.state.secret)
+                write_provided(mut out, patch.state)
                 out.end_object()
             }
             out.end_array()

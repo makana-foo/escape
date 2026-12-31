@@ -17,6 +17,24 @@ pub struct ProviderValue {
     traces: Vec<(str, std.json.Value)> = [],
 }
 
+// The paths of a `ProviderValue`, to look up each of its nodes.
+pub struct Marks { secrets: Set<str>, unknowns: Set<str> }
+
+priv fn path_set(paths: Vec<str>) -> Set<str> {
+    let out = Set.new<str>()
+    for path in paths { let _ = out.insert(path.clone()) }
+    out
+}
+
+pub fn ProviderValue.marks(v: ProviderValue) -> Marks {
+    Marks { secrets: path_set(v.secret_paths), unknowns: path_set(v.unknown_paths) }
+}
+
+// Most values have no marks, and then no path is hashed.
+pub fn Marks.is_secret(m: Marks, path: str) -> bool { m.secrets.len() != 0 && m.secrets.contains(path) }
+
+pub fn Marks.is_unknown(m: Marks, path: str) -> bool { m.unknowns.len() != 0 && m.unknowns.contains(path) }
+
 priv fn within(path: str, key: str) -> Option<str> {
     if path == key { return .Some("") }
     if !path.starts_with(key) || path.len() <= key.len() { return .None }
