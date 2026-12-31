@@ -101,5 +101,13 @@
  "values:\n  a: [\n  ]\n  b: {\n  }\n",
  "values:\n  - &a {x: 1}\n  - <<: *a\n",
  "values:\n  a: {<<: {x: 1}}\n",
- "values:\n  key with spaces: ${[\"key with spaces\"]}\n"
+ "values:\n  key with spaces: ${[\"key with spaces\"]}\n",
+ "values: {a: .inf}",
+ "values: {a: .nan, b: '${a}'}",
+ "values: {a: {fn::toString: -.inf}}",
+ "values: {a: {fn::toYAML: [.inf]}}",
+ "values: {a: {fn::toJSON: [.inf]}}",
+ "values: {a: {fn::validate: {schema: {enum: [.inf, 1]}, value: 1}}}",
+ "values: {a: \".inf\", b: +Inf, c: {fn::fromJSON: \"1e999\"}}",
+ "values: {a: {fn::rotate::swap: {inputs: {next: z}, state: {fn::fromJSON: {fn::secret: \"{}\"}}}}}"
 ]

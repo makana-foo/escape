@@ -586,7 +586,15 @@ priv fn conformance(rig: Rig, requested: Vec<str>, mode: Mode, exact: bool, limi
 
 // ---- Definitions
 
-// How one definition compares; `None` when upstream itself crashes on it.
+// Whether escape refused only what it documents it does and Pulumi ESC does not: bytes that are not
+// text, and an infinity or NaN given to a provider or rotator by an environment that can be exported.
+priv fn refused_more(output: str) -> bool {
+    output.contains("result is not UTF-8")
+        || output.contains("\"Summary\":\"json: invalid number literal") && output.contains("\"eval\":{")
+}
+
+// How one definition compares; `None` when upstream itself crashes on it, or escape refuses it as it
+// may.
 priv fn document_differences(rig: Rig, source: str, exact: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let settings: Vec<(str, str)> = [setting("ESC_GOLDEN", "1")]
     let reference = run_go(rig, "syntax", rig.empty, 1, source, settings)?
@@ -595,10 +603,17 @@ priv fn document_differences(rig: Rig, source: str, exact: bool) -> Option<Vec<s
         _ => ?,
     }
     if !succeeded(reference) {
+        // Go cannot serialize the environment, so escape has to have refused it.
+        if reference.stderr.contains("invalid number literal") {
+            let refused = succeeded(result) && result.stdout.contains("invalid number literal")
+                && !(result.stdout.contains("\"eval\":{") && result.stdout.contains("\"check\":{"))
+            return .Some(if refused { [] } else { one("Blood exports what Go cannot") })
+        }
         if result.status is .Code { code: 0 } | .Code { code: 1 } { return .None }
         return .Some(["Blood ended with ${result.status} where Go fails"])
     }
     if !succeeded(result) { return .Some(["Blood ended with ${result.status}: ${clipped(result.stderr.trim(), 200)}"]) }
+    if refused_more(result.stdout) { return .None }
     .Some(try { compared(golden(reference.stdout, exact)?, golden(result.stdout, exact)?) } catch {
         Trouble { message } => one(message),
     })
@@ -616,7 +631,7 @@ priv fn syntax(rig: Rig, exact: bool, limit: u64) -> bool needs { std.sys.Fs, st
         let found = document_differences(rig, cases[i], exact)? ?? { crashes += 1; continue }
         verdict(mut tally, "case $i ${std.json.encode(cases[i])}", found, limit, true)?
     }
-    if crashes != 0 { say("$crashes upstream crashes")? }
+    if crashes != 0 { say("$crashes not compared")? }
     summary(tally)?
 }
 

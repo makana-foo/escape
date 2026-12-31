@@ -194,7 +194,9 @@ priv fn provider_name(mut t: std.Tape) -> str {
 priv fn rotator_name(mut t: std.Tape) -> str { match t.pick(6) { 1 => "echo", 2 => "missing", _ => "swap" } }
 
 priv fn rotator_state(mut t: std.Tape, mut w: Writer) {
-    w.out.push(match t.pick(5) {
+    w.out.push(match t.pick(7) {
+        5 => "{fn::fromJSON: {fn::secret: '{\"a\":\"x\"}'}}",
+        6 => "{a: .inf, b: y}",
         1 => "null",
         2 => "{a: x, b: {fn::secret: y}}",
         3 => "{current: x, previous: y}",
@@ -205,8 +207,8 @@ priv fn rotator_state(mut t: std.Tape, mut w: Writer) {
 
 priv fn rotator_inputs(mut t: std.Tape, mut w: Writer) { w.out.push(if t.bool() { "{next: z}" } else { "{}" }) }
 
-// All of them text: values here are UTF-8, so other bytes are known to differ from upstream.
-priv const BASE64: [str; 7] = ["aGVsbG8=", "aGVsbG8", "YQ==", "YR==", "Y Q=", "w6k=", ""]
+// The last two are not UTF-8, which escape refuses.
+priv const BASE64: [str; 9] = ["aGVsbG8=", "aGVsbG8", "YQ==", "YR==", "Y Q=", "w6k=", "", "gIGC", "/w=="]
 
 priv const JSON: [str; 10] = ["{\"k\":[1,null]}", "[]", "7", "\"s\"", "{", "", "1 2", "{\"a\":1,\"a\":2}", "1.0", "nul"]
 
@@ -244,7 +246,7 @@ priv fn builtin(mut t: std.Tape, mut w: Writer, width: u64, flow: bool, depth: u
     match which {
         0 | 1 | 2 | 3 | 16 => expression(mut t, mut w, f.inner, f.inline, depth + 1),
         4 => text(mut t, mut w, f.inner, f.inline, depth),
-        5 => string(mut t, mut w, BASE64[t.pick(7)], f.inner, f.inline),
+        5 => string(mut t, mut w, BASE64[t.pick(9)], f.inner, f.inline),
         6 => string(mut t, mut w, JSON[t.pick(10)], f.inner, f.inline),
         7 => if t.bool() {
             string(mut t, mut w, TEXTS[t.pick(37)], f.inner, f.inline)
