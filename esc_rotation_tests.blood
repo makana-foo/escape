@@ -50,17 +50,33 @@ priv fn name_in(value: std.json.Value, key: str) -> str {
     (name.as_str() ?? "").clone()
 }
 
-test "a state secret as a whole is written as Pulumi ESC writes it, and refused as it refuses it" {
-    let source = "values:\n  a:\n    fn::rotate::counting:\n      inputs: {}\n"
+test "a state secret as a whole can be read back, and rotated again" {
     let none = no_environments()
     provide { CountingRotator } {
-        let rotated = evaluate_environment(source, "p/root", none, none, EvalMode { rotate: true })
-        assert rotated.diags.is_empty() && rotated.patches.len() == 1
-        let written = apply_patches(source, rotated.patches)?
-        assert written.contains("fn::fromJSON") && written.contains("fn::secret")
-        let opened = evaluate_with_host(written, "p/root", none, none, EvalMode {})
-        assert opened.diagnostics.len() == 1 && opened.diagnostics[0].ends_with("rotation state must be an object literal")
+        for source in ["values:\n  a:\n    fn::rotate::counting:\n      inputs: {}\n", "values: {a: {fn::rotate: {provider: counting, inputs: {}}}}\n"] {
+            let written = source.clone()
+            for count in 1..3 {
+                let rotated = evaluate_environment(written, "p/root", none, none, EvalMode { rotate: true })
+                assert rotated.diags.is_empty() && rotated.patches.len() == 1
+                written = apply_patches(written, rotated.patches)?
+                assert unencryptable_secrets(written)?.is_empty()
+                let opened = evaluate_with_host(written, "p/root", none, none, EvalMode {})
+                assert opened.diagnostics.is_empty()
+                assert opened.values.get("a")?.get("count")?.as_u64() == .Some(count) && opened.secrets.contains("a.count")
+            }
+        }
     }
+}
+
+test "every member of a secret state is written as a secret, and other secrets as Pulumi ESC writes them" {
+    let value = std.json.Value.parse(r#"{"s":"x","n":1,"o":{"p":"y"},"z":null}"#)?
+    let state = ProviderValue { value: value.clone(), secret: true, secret_paths: ["s", "o.p"] }
+    let source = "values: {a: {fn::rotate::r: {inputs: {}, state: {}}}, state: 1}\n"
+    let out = document_value(apply_patches(source, [Patch { path: "values.a[\"fn::rotate::r\"].state", state: state.clone() }])?)?
+    let members = out.get("values")?.get("a")?.get("fn::rotate::r")?.get("state")?
+    assert canonical_json(members) == canonical_json(std.json.Value.parse(r#"{"s":{"fn::secret":"x"},"n":{"fn::fromJSON":{"fn::secret":"1"}},"o":{"fn::fromJSON":{"fn::secret":"{\"p\":\"y\"}"}},"z":{"fn::fromJSON":{"fn::secret":"null"}}}"#)?)
+    let other = document_value(apply_patches(source, [Patch { path: "values.state", state: state.clone() }])?)?
+    assert other.get("values")?.get("state")?.get_view("fn::fromJSON") is .Some(_)
 }
 
 test "new secret state stays secret when it is opened right away" {

@@ -53,6 +53,28 @@ priv fn wrapped(json: std.json.Value, state: ProviderValue, path: str) -> std.js
     }
 }
 
+// Whether a path in a definition is the state of an `fn::rotate`.
+priv fn is_rotation_state(path: Vec<Accessor>) -> bool {
+    if path.len() < 2 { return false }
+    let .Key(last) = path[path.len() - 1] else { return false }
+    let .Key(call) = path[path.len() - 2] else { return false }
+    last == "state" && (call == "fn::rotate" || call.starts_with("fn::rotate::"))
+}
+
+// What a patch writes. The state of a rotator has to be an object literal, so one that is secret as a
+// whole is written with each member secret. Pulumi ESC wraps all of it, and cannot read that back.
+priv fn written(state: ProviderValue, path: Vec<Accessor>) -> std.json.Value {
+    if state.secret && is_rotation_state(path) && state.value is .Object { keys, .. } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let member = state.member(keys[i])
+            out.push(keys[i], wrapped(member.value, member, ""))
+        }
+        return std.json.ObjectBuilder.finish(move out)
+    }
+    wrapped(state.value, state, "")
+}
+
 // A value in flow style, with the scalar types and key order of the block
 // form: upstream marshals numbers as strings.
 priv fn flow_text(value: std.json.Value) -> str {
@@ -237,7 +259,7 @@ pub fn apply_patches(source: str, patches: Vec<Patch>) -> str fails { RewriteErr
         if !parsed_path.errors.is_empty() { fail RewriteError.Path { path: patch.path.clone(), message: "invalid path" } }
         // Read again each time: an earlier patch may have moved this one.
         let tree = parsed(out)?
-        let value = wrapped(patch.state.value, patch.state, "")
+        let value = written(patch.state, parsed_path.accessors)
         match set_path(out, tree, parsed_path.accessors, value) {
             .Ok(edit) => { out = spliced(out, edit) },
             .Err(why) => fail RewriteError.Path { path: patch.path.clone(), message: why.clone() },
