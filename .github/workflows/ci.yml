@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      pinned-only:
+        type: boolean
+        default: false
   workflow_dispatch:
   schedule:
     - cron: '23 5 * * 1'
@@ -37,7 +41,7 @@ jobs:
 
   rolling:
     name: SDK comparison (${{ matrix.sdk }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: ${{ !inputs.pinned-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     strategy:
       fail-fast: false
       matrix:

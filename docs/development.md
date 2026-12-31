@@ -48,7 +48,15 @@ Pass the reported token to `blood run esc_harness.main -- fuzz --replay TOKEN` t
 
 ## Publish a release
 
-The [release workflow](../.github/workflows/release.yml) builds and tests the archives on pull requests, pushes to `main`, and manual runs. To publish, set the package version in [`package.blood`](../package.blood), then push the matching `v` tag, such as `v0.1.0` for version `0.1.0`. Only a matching tag push that passes pinned CI and all archive tests publishes these GitHub release assets:
+The [release workflow](../.github/workflows/release.yml) builds and tests the archives on pull requests, pushes to `main`, and manual runs. To publish, set the package version in [`package.blood`](../package.blood), then push the matching `v` tag, such as `v0.1.0` for version `0.1.0`. You can also run the workflow manually on an existing matching tag:
+
+```sh
+gh workflow run release.yml --ref v0.1.0
+```
+
+Both routes require the tag to match the package version and pinned CI to pass. The rolling SDK comparisons are not a release gate. The workflow publishes the archives that passed their smoke tests, even if another platform failed. A failed platform still fails the workflow, and if no archive passes, the workflow does not create a release.
+
+Run the workflow again on the same tag to fill in missing archives. Existing release archives are left unchanged, and `SHA256SUMS` is regenerated for all archives on the release, including those from previous runs. A complete release contains:
 
 | Archive | File it contains |
 | --- | --- |
@@ -59,4 +67,4 @@ The [release workflow](../.github/workflows/release.yml) builds and tests the ar
 
 The WASI archive is for stdin-only evaluation of a self-contained definition with default options. Use a native archive for `ESC_` controls, including import configuration. See the [CLI guide](cli.md#run-the-wasi-release) for a Wasmtime example.
 
-The release also includes `SHA256SUMS` for the four archives. With the archives and sums in the same directory, check them with `sha256sum -c SHA256SUMS`.
+With the release archives and `SHA256SUMS` in the same directory, check them with `sha256sum -c SHA256SUMS`.
