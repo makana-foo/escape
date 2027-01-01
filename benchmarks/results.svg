@@ -21,97 +21,97 @@
 <text x='720.0' y='135.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='middle'>100 ms</text>
 <text x='32.0' y='182.0' font-size='11' font-weight='700' fill='#8b949e' text-anchor='start'>Pulumi ESC fixtures</text>
 <text x='32.0' y='213.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>literals</text>
-<line x1='256.7' y1='208.0' x2='386.0' y2='208.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='256.7' cy='208.0' r='5' fill='#7ee787'/>
+<line x1='251.3' y1='208.0' x2='386.0' y2='208.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='251.3' cy='208.0' r='5' fill='#7ee787'/>
 <circle cx='386.0' cy='208.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='240.7' y='212.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>19.7 µs</text>
+<text x='235.3' y='212.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>17.8 µs</text>
 <text x='402.0' y='212.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>213 µs</text>
-<text x='928.0' y='213.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>10.8×</text>
+<text x='928.0' y='213.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>11.9×</text>
 <text x='32.0' y='245.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>interp</text>
-<line x1='298.5' y1='240.0' x2='423.2' y2='240.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='298.5' cy='240.0' r='5' fill='#7ee787'/>
-<circle cx='423.2' cy='240.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='282.5' y='244.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>42.5 µs</text>
-<text x='439.2' y='244.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>423 µs</text>
-<text x='928.0' y='245.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.9×</text>
+<line x1='297.3' y1='240.0' x2='423.0' y2='240.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='297.3' cy='240.0' r='5' fill='#7ee787'/>
+<circle cx='423.0' cy='240.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='281.3' y='244.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>41.5 µs</text>
+<text x='439.0' y='244.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>420 µs</text>
+<text x='928.0' y='245.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>10.1×</text>
 <text x='32.0' y='277.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>builtin-concat</text>
-<line x1='338.3' y1='272.0' x2='459.8' y2='272.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='338.3' cy='272.0' r='5' fill='#7ee787'/>
-<circle cx='459.8' cy='272.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='322.3' y='276.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>88.5 µs</text>
-<text x='475.8' y='276.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>828 µs</text>
-<text x='928.0' y='277.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.4×</text>
+<line x1='335.1' y1='272.0' x2='460.3' y2='272.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='335.1' cy='272.0' r='5' fill='#7ee787'/>
+<circle cx='460.3' cy='272.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='319.1' y='276.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>83.3 µs</text>
+<text x='476.3' y='276.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>837 µs</text>
+<text x='928.0' y='277.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>10.0×</text>
 <text x='32.0' y='309.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>builtin-toYAML</text>
-<line x1='262.0' y1='304.0' x2='388.1' y2='304.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='262.0' cy='304.0' r='5' fill='#7ee787'/>
-<circle cx='388.1' cy='304.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='246.0' y='308.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>21.7 µs</text>
-<text x='404.1' y='308.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>221 µs</text>
-<text x='928.0' y='309.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>10.2×</text>
+<line x1='255.6' y1='304.0' x2='389.4' y2='304.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='255.6' cy='304.0' r='5' fill='#7ee787'/>
+<circle cx='389.4' cy='304.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='239.6' y='308.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>19.3 µs</text>
+<text x='405.4' y='308.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>227 µs</text>
+<text x='928.0' y='309.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>11.8×</text>
 <text x='32.0' y='341.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>secret-objects</text>
-<line x1='281.4' y1='336.0' x2='402.1' y2='336.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='281.4' cy='336.0' r='5' fill='#7ee787'/>
-<circle cx='402.1' cy='336.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='265.4' y='340.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>31.0 µs</text>
-<text x='418.1' y='340.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>286 µs</text>
-<text x='928.0' y='341.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.2×</text>
+<line x1='275.2' y1='336.0' x2='397.5' y2='336.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='275.2' cy='336.0' r='5' fill='#7ee787'/>
+<circle cx='397.5' cy='336.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='259.2' y='340.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>27.7 µs</text>
+<text x='413.5' y='340.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>263 µs</text>
+<text x='928.0' y='341.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.5×</text>
 <text x='32.0' y='373.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>open</text>
-<line x1='301.0' y1='368.0' x2='426.6' y2='368.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='301.0' cy='368.0' r='5' fill='#7ee787'/>
-<circle cx='426.6' cy='368.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='285.0' y='372.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>44.4 µs</text>
-<text x='442.6' y='372.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>450 µs</text>
-<text x='928.0' y='373.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>10.1×</text>
+<line x1='289.8' y1='368.0' x2='424.6' y2='368.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='289.8' cy='368.0' r='5' fill='#7ee787'/>
+<circle cx='424.6' cy='368.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='273.8' y='372.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>36.2 µs</text>
+<text x='440.6' y='372.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>433 µs</text>
+<text x='928.0' y='373.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>12.0×</text>
 <text x='32.0' y='405.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>import-merge</text>
-<line x1='284.8' y1='400.0' x2='398.1' y2='400.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='284.8' cy='400.0' r='5' fill='#7ee787'/>
-<circle cx='398.1' cy='400.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='268.8' y='404.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>33.0 µs</text>
-<text x='414.1' y='404.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>266 µs</text>
-<text x='928.0' y='405.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>8.1×</text>
+<line x1='281.2' y1='400.0' x2='397.4' y2='400.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='281.2' cy='400.0' r='5' fill='#7ee787'/>
+<circle cx='397.4' cy='400.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='265.2' y='404.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>30.8 µs</text>
+<text x='413.4' y='404.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>262 µs</text>
+<text x='928.0' y='405.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>8.5×</text>
 <text x='32.0' y='437.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>omnibus</text>
-<line x1='343.7' y1='432.0' x2='456.7' y2='432.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='343.7' cy='432.0' r='5' fill='#7ee787'/>
-<circle cx='456.7' cy='432.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='327.7' y='436.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>97.7 µs</text>
-<text x='472.7' y='436.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>783 µs</text>
-<text x='928.0' y='437.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>8.0×</text>
+<line x1='336.4' y1='432.0' x2='456.4' y2='432.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='336.4' cy='432.0' r='5' fill='#7ee787'/>
+<circle cx='456.4' cy='432.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='320.4' y='436.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>85.3 µs</text>
+<text x='472.4' y='436.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>778 µs</text>
+<text x='928.0' y='437.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.1×</text>
 <text x='32.0' y='482.0' font-size='11' font-weight='700' fill='#8b949e' text-anchor='start'>Generated workloads</text>
 <text x='32.0' y='513.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>generated-200</text>
-<line x1='547.9' y1='508.0' x2='664.5' y2='508.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='547.9' cy='508.0' r='5' fill='#7ee787'/>
-<circle cx='664.5' cy='508.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='531.9' y='512.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>4.20 ms</text>
-<text x='680.5' y='512.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>36.0 ms</text>
-<text x='928.0' y='513.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>8.6×</text>
+<line x1='539.1' y1='508.0' x2='662.2' y2='508.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='539.1' cy='508.0' r='5' fill='#7ee787'/>
+<circle cx='662.2' cy='508.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='523.1' y='512.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>3.57 ms</text>
+<text x='678.2' y='512.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>34.5 ms</text>
+<text x='928.0' y='513.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.6×</text>
 <text x='32.0' y='545.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>chain-1000</text>
-<line x1='509.1' y1='540.0' x2='627.1' y2='540.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='509.1' cy='540.0' r='5' fill='#7ee787'/>
-<circle cx='627.1' cy='540.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='493.1' y='544.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>2.05 ms</text>
-<text x='643.1' y='544.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>18.1 ms</text>
-<text x='928.0' y='545.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>8.8×</text>
+<line x1='500.9' y1='540.0' x2='625.4' y2='540.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='500.9' cy='540.0' r='5' fill='#7ee787'/>
+<circle cx='625.4' cy='540.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='484.9' y='544.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>1.77 ms</text>
+<text x='641.4' y='544.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>17.5 ms</text>
+<text x='928.0' y='545.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>9.9×</text>
 <text x='32.0' y='577.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>nested-100</text>
-<line x1='415.5' y1='572.0' x2='699.7' y2='572.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='415.5' cy='572.0' r='5' fill='#7ee787'/>
-<circle cx='699.7' cy='572.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='399.5' y='576.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>366 µs</text>
-<text x='715.7' y='576.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>68.8 ms</text>
-<text x='928.0' y='577.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>188×</text>
+<line x1='408.1' y1='572.0' x2='697.5' y2='572.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='408.1' cy='572.0' r='5' fill='#7ee787'/>
+<circle cx='697.5' cy='572.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='392.1' y='576.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>320 µs</text>
+<text x='713.5' y='576.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>66.0 ms</text>
+<text x='928.0' y='577.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>207×</text>
 <text x='32.0' y='609.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>imports-20</text>
-<line x1='451.4' y1='604.0' x2='542.6' y2='604.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='451.4' cy='604.0' r='5' fill='#7ee787'/>
+<line x1='405.9' y1='604.0' x2='542.6' y2='604.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='405.9' cy='604.0' r='5' fill='#7ee787'/>
 <circle cx='542.6' cy='604.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='435.4' y='608.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>710 µs</text>
+<text x='389.9' y='608.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>307 µs</text>
 <text x='558.6' y='608.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>3.81 ms</text>
-<text x='928.0' y='609.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>5.4×</text>
+<text x='928.0' y='609.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>12.4×</text>
 <text x='32.0' y='641.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>copies-100</text>
-<line x1='544.1' y1='636.0' x2='690.2' y2='636.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='544.1' cy='636.0' r='5' fill='#7ee787'/>
-<circle cx='690.2' cy='636.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='528.1' y='640.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>3.91 ms</text>
-<text x='706.2' y='640.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>57.7 ms</text>
-<text x='928.0' y='641.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>14.8×</text>
+<line x1='528.8' y1='636.0' x2='688.9' y2='636.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='528.8' cy='636.0' r='5' fill='#7ee787'/>
+<circle cx='688.9' cy='636.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='512.8' y='640.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>2.95 ms</text>
+<text x='704.9' y='640.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>56.4 ms</text>
+<text x='928.0' y='641.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>19.1×</text>
 <line x1='32' y1='674.0' x2='928' y2='674.0' stroke='#21262d'/>
-<text x='32.0' y='696.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Logarithmic scale. Revision 2b5b67c5f0f4.</text>
+<text x='32.0' y='696.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Logarithmic scale. Revision 2b3cff653c9a.</text>
 </svg>

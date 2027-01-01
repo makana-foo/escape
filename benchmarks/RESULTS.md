@@ -4,13 +4,13 @@
 
 | Median across 13 workloads | Native | WebAssembly |
 |---|---:|---:|
-| Speedup | **9.4×** | **4.1×** |
-| Memory saved | **87.9%** | **92.4%** |
+| Speedup | **10.1×** | **17.3×** |
+| Memory saved | **88.8%** | **92.4%** |
 
 Both engines parse and evaluate each workload with full traces, then write JSON.
 Speedup divides Pulumi ESC's time by escape's; above 1× favors escape.
 Memory and size savings are percentages of Pulumi ESC's measurements.
-WebAssembly measures the [evaluator for JavaScript](../evaluator/README.md) as released: its time includes a new instance for each evaluation, while Pulumi ESC's module reuses one.
+WebAssembly measures the [evaluator for JavaScript](../evaluator/README.md) as released: its time includes the request and result as JSON and calls to a JavaScript host, while Pulumi ESC's module has its fixtures compiled in. Both use an instance again.
 Native memory is peak process memory. WebAssembly memory is the linear memory of a new instance after one evaluation, excluding the rest of the Node process.
 See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#caveats).
 
@@ -22,19 +22,19 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Workload | escape | Pulumi ESC | Speedup |
 |---|---:|---:|---:|
-| `literals` | **19.7 µs** | 213 µs | **10.8×** |
-| `interp` | **42.5 µs** | 423 µs | **9.9×** |
-| `builtin-concat` | **88.5 µs** | 828 µs | **9.4×** |
-| `builtin-toYAML` | **21.7 µs** | 221 µs | **10.2×** |
-| `secret-objects` | **31.0 µs** | 286 µs | **9.2×** |
-| `open` | **44.4 µs** | 450 µs | **10.1×** |
-| `import-merge` | **33.0 µs** | 266 µs | **8.1×** |
-| `omnibus` | **97.7 µs** | 783 µs | **8.0×** |
-| `generated-200` | **4.20 ms** | 36.0 ms | **8.6×** |
-| `chain-1000` | **2.05 ms** | 18.1 ms | **8.8×** |
-| `nested-100` | **366 µs** | 68.8 ms | **188×** |
-| `imports-20` | **710 µs** | 3.81 ms | **5.4×** |
-| `copies-100` | **3.91 ms** | 57.7 ms | **14.8×** |
+| `literals` | **17.8 µs** | 213 µs | **11.9×** |
+| `interp` | **41.5 µs** | 420 µs | **10.1×** |
+| `builtin-concat` | **83.3 µs** | 837 µs | **10.0×** |
+| `builtin-toYAML` | **19.3 µs** | 227 µs | **11.8×** |
+| `secret-objects` | **27.7 µs** | 263 µs | **9.5×** |
+| `open` | **36.2 µs** | 433 µs | **12.0×** |
+| `import-merge` | **30.8 µs** | 262 µs | **8.5×** |
+| `omnibus` | **85.3 µs** | 778 µs | **9.1×** |
+| `generated-200` | **3.57 ms** | 34.5 ms | **9.6×** |
+| `chain-1000` | **1.77 ms** | 17.5 ms | **9.9×** |
+| `nested-100` | **320 µs** | 66.0 ms | **207×** |
+| `imports-20` | **307 µs** | 3.81 ms | **12.4×** |
+| `copies-100` | **2.95 ms** | 56.4 ms | **19.1×** |
 
 ### Peak process memory
 
@@ -42,19 +42,19 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Workload | escape | Pulumi ESC | Memory saved |
 |---|---:|---:|---:|
-| `literals` | **3.0 MiB** | 25.3 MiB | **88.1%** |
-| `interp` | **3.0 MiB** | 25.1 MiB | **88.1%** |
-| `builtin-concat` | **3.1 MiB** | 25.7 MiB | **87.9%** |
-| `builtin-toYAML` | **3.0 MiB** | 25.4 MiB | **88.1%** |
-| `secret-objects` | **3.1 MiB** | 25.1 MiB | **87.6%** |
-| `open` | **3.1 MiB** | 24.9 MiB | **87.6%** |
-| `import-merge` | **3.1 MiB** | 25.6 MiB | **88.0%** |
-| `omnibus` | **3.1 MiB** | 26.1 MiB | **88.1%** |
-| `generated-200` | **7.2 MiB** | 41.6 MiB | **82.8%** |
-| `chain-1000` | **5.6 MiB** | 33.4 MiB | **83.2%** |
-| `nested-100` | **3.4 MiB** | 30.7 MiB | **88.9%** |
-| `imports-20` | **4.0 MiB** | 26.8 MiB | **85.0%** |
-| `copies-100` | **9.5 MiB** | 56.7 MiB | **83.3%** |
+| `literals` | **2.8 MiB** | 25.7 MiB | **89.1%** |
+| `interp` | **2.8 MiB** | 25.3 MiB | **88.8%** |
+| `builtin-concat` | **2.8 MiB** | 25.5 MiB | **88.9%** |
+| `builtin-toYAML` | **2.8 MiB** | 25.3 MiB | **89.1%** |
+| `secret-objects` | **2.8 MiB** | 25.3 MiB | **89.0%** |
+| `open` | **2.9 MiB** | 25.7 MiB | **88.7%** |
+| `import-merge` | **2.9 MiB** | 25.8 MiB | **88.9%** |
+| `omnibus` | **2.9 MiB** | 25.4 MiB | **88.5%** |
+| `generated-200` | **6.7 MiB** | 48.2 MiB | **86.1%** |
+| `chain-1000` | **5.9 MiB** | 32.7 MiB | **81.9%** |
+| `nested-100` | **3.2 MiB** | 29.0 MiB | **89.1%** |
+| `imports-20` | **3.2 MiB** | 27.2 MiB | **88.1%** |
+| `copies-100` | **7.8 MiB** | 60.5 MiB | **87.1%** |
 
 ## WebAssembly
 
@@ -64,19 +64,19 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Workload | escape | Pulumi ESC | Speedup |
 |---|---:|---:|---:|
-| `literals` | **338 µs** | 790 µs | **2.3×** |
-| `interp` | **419 µs** | 1.55 ms | **3.7×** |
-| `builtin-concat` | **579 µs** | 2.96 ms | **5.1×** |
-| `builtin-toYAML` | **342 µs** | 850 µs | **2.5×** |
-| `secret-objects` | **434 µs** | 1.05 ms | **2.4×** |
-| `open` | **485 µs** | 1.59 ms | **3.3×** |
-| `import-merge` | **444 µs** | 1.01 ms | **2.3×** |
-| `omnibus` | **760 µs** | 3.10 ms | **4.1×** |
-| `generated-200` | **10.0 ms** | 137 ms | **13.7×** |
-| `chain-1000` | **5.49 ms** | 60.5 ms | **11.0×** |
-| `nested-100` | **1.60 ms** | 303 ms | **189×** |
-| `imports-20` | **2.03 ms** | 13.1 ms | **6.4×** |
-| `copies-100` | **11.4 ms** | 217 ms | **19.1×** |
+| `literals` | **45.3 µs** | 825 µs | **18.2×** |
+| `interp` | **80.4 µs** | 1.54 ms | **19.1×** |
+| `builtin-concat` | **163 µs** | 2.79 ms | **17.1×** |
+| `builtin-toYAML` | **48.9 µs** | 847 µs | **17.3×** |
+| `secret-objects` | **64.4 µs** | 994 µs | **15.4×** |
+| `open` | **128 µs** | 1.59 ms | **12.4×** |
+| `import-merge` | **97.8 µs** | 946 µs | **9.7×** |
+| `omnibus` | **275 µs** | 2.88 ms | **10.5×** |
+| `generated-200` | **5.76 ms** | 128 ms | **22.3×** |
+| `chain-1000` | **2.70 ms** | 57.3 ms | **21.2×** |
+| `nested-100` | **643 µs** | 285 ms | **443×** |
+| `imports-20` | **755 µs** | 12.8 ms | **17.0×** |
+| `copies-100` | **4.54 ms** | 223 ms | **49.1×** |
 
 ### Instance memory
 
@@ -88,15 +88,15 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 | `interp` | **1.3 MiB** | 17.0 MiB | **92.6%** |
 | `builtin-concat` | **1.3 MiB** | 17.0 MiB | **92.6%** |
 | `builtin-toYAML` | **1.2 MiB** | 16.5 MiB | **92.8%** |
-| `secret-objects` | **1.2 MiB** | 16.5 MiB | **92.8%** |
+| `secret-objects` | **1.3 MiB** | 16.5 MiB | **92.4%** |
 | `open` | **1.3 MiB** | 17.0 MiB | **92.6%** |
 | `import-merge` | **1.3 MiB** | 16.5 MiB | **92.4%** |
 | `omnibus` | **1.3 MiB** | 17.0 MiB | **92.3%** |
-| `generated-200` | **6.3 MiB** | 34.3 MiB | **81.6%** |
-| `chain-1000` | **4.3 MiB** | 27.0 MiB | **84.0%** |
-| `nested-100` | **2.0 MiB** | 23.0 MiB | **91.3%** |
-| `imports-20` | **1.8 MiB** | 19.0 MiB | **90.5%** |
-| `copies-100` | **7.6 MiB** | 32.0 MiB | **76.2%** |
+| `generated-200` | **3.8 MiB** | 34.5 MiB | **88.9%** |
+| `chain-1000` | **3.3 MiB** | 27.5 MiB | **88.2%** |
+| `nested-100` | **1.4 MiB** | 23.5 MiB | **93.9%** |
+| `imports-20` | **1.6 MiB** | 19.0 MiB | **91.4%** |
+| `copies-100` | **3.9 MiB** | 32.5 MiB | **88.1%** |
 
 ### Module size
 
@@ -104,7 +104,7 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Format | escape | Pulumi ESC | Size saved |
 |---|---:|---:|---:|
-| Uncompressed | **1.4 MiB** | 29.2 MiB | **95.1%** |
+| Uncompressed | **1.5 MiB** | 29.3 MiB | **95.0%** |
 | gzip -9 | **0.6 MiB** | 6.3 MiB | **91.1%** |
 
 <details>
@@ -112,19 +112,19 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Workload | escape, native | escape, WebAssembly | Pulumi ESC, native | Pulumi ESC, WebAssembly |
 |---|---:|---:|---:|---:|
-| `literals` | **19.5 µs** – **20.3 µs** | **330 µs** – **363 µs** | 209 µs – 231 µs | 778 µs – 836 µs |
-| `interp` | **41.3 µs** – **46.3 µs** | **407 µs** – **437 µs** | 414 µs – 444 µs | 1.51 ms – 1.60 ms |
-| `builtin-concat` | **85.2 µs** – **92.6 µs** | **547 µs** – **599 µs** | 800 µs – 835 µs | 2.93 ms – 3.00 ms |
-| `builtin-toYAML` | **21.1 µs** – **22.8 µs** | **336 µs** – **348 µs** | 218 µs – 223 µs | 830 µs – 888 µs |
-| `secret-objects` | **30.0 µs** – **32.0 µs** | **400 µs** – **451 µs** | 262 µs – 289 µs | 1.00 ms – 1.12 ms |
-| `open` | **41.2 µs** – **47.4 µs** | **461 µs** – **504 µs** | 429 µs – 461 µs | 1.57 ms – 1.64 ms |
-| `import-merge` | **31.6 µs** – **34.4 µs** | **438 µs** – **445 µs** | 259 µs – 287 µs | 960 µs – 1.07 ms |
-| `omnibus` | **94.0 µs** – **99.0 µs** | **725 µs** – **789 µs** | 778 µs – 812 µs | 3.07 ms – 3.52 ms |
-| `generated-200` | **4.08 ms** – **4.46 ms** | **9.50 ms** – **10.7 ms** | 34.9 ms – 37.5 ms | 128 ms – 147 ms |
-| `chain-1000` | **1.98 ms** – **2.10 ms** | **5.35 ms** – **5.75 ms** | 17.5 ms – 18.8 ms | 58.2 ms – 63.5 ms |
-| `nested-100` | **361 µs** – **379 µs** | **1.47 ms** – **1.71 ms** | 67.1 ms – 74.0 ms | 287 ms – 313 ms |
-| `imports-20` | **692 µs** – **735 µs** | **2.00 ms** – **2.11 ms** | 3.67 ms – 3.97 ms | 12.4 ms – 13.5 ms |
-| `copies-100` | **3.78 ms** – **4.05 ms** | **11.0 ms** – **11.8 ms** | 54.9 ms – 59.3 ms | 215 ms – 222 ms |
+| `literals` | **17.5 µs** – **19.7 µs** | **43.2 µs** – **48.2 µs** | 209 µs – 219 µs | 787 µs – 896 µs |
+| `interp` | **37.9 µs** – **51.7 µs** | **77.9 µs** – **80.9 µs** | 412 µs – 427 µs | 1.47 ms – 1.58 ms |
+| `builtin-concat` | **80.7 µs** – **89.2 µs** | **154 µs** – **164 µs** | 825 µs – 1.00 ms | 2.76 ms – 2.91 ms |
+| `builtin-toYAML` | **19.0 µs** – **20.5 µs** | **47.9 µs** – **50.6 µs** | 219 µs – 230 µs | 817 µs – 881 µs |
+| `secret-objects` | **26.4 µs** – **28.6 µs** | **62.1 µs** – **66.7 µs** | 258 µs – 267 µs | 972 µs – 1.05 ms |
+| `open` | **35.8 µs** – **36.8 µs** | **125 µs** – **131 µs** | 422 µs – 441 µs | 1.55 ms – 1.69 ms |
+| `import-merge` | **29.4 µs** – **31.4 µs** | **95.0 µs** – **101 µs** | 262 µs – 269 µs | 931 µs – 1.08 ms |
+| `omnibus` | **84.0 µs** – **91.9 µs** | **261 µs** – **278 µs** | 763 µs – 786 µs | 2.72 ms – 3.03 ms |
+| `generated-200` | **3.52 ms** – **3.86 ms** | **5.69 ms** – **5.95 ms** | 33.6 ms – 34.9 ms | 127 ms – 136 ms |
+| `chain-1000` | **1.72 ms** – **1.96 ms** | **2.64 ms** – **2.75 ms** | 17.4 ms – 18.0 ms | 55.3 ms – 60.1 ms |
+| `nested-100` | **313 µs** – **328 µs** | **610 µs** – **659 µs** | 65.1 ms – 66.3 ms | 283 ms – 303 ms |
+| `imports-20` | **303 µs** – **327 µs** | **737 µs** – **785 µs** | 3.74 ms – 3.86 ms | 12.6 ms – 13.2 ms |
+| `copies-100` | **2.68 ms** – **3.20 ms** | **4.47 ms** – **4.66 ms** | 53.7 ms – 60.1 ms | 216 ms – 230 ms |
 
 </details>
 
@@ -132,13 +132,13 @@ See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#cave
 
 | Setting | Value |
 |---|---|
-| Revision | `2b5b67c5f0f4` |
+| Revision | `2b3cff653c9a` |
 | CPU | AMD Ryzen 9 3900X 12-Core Processor, 24 threads |
 | OS | Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 |
-| escape | built with `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)` |
+| escape | built with `blood 0.0.29 (#60aab0c7, store vintage #0a10e4f8)` |
 | Pulumi ESC | `github.com/pulumi/pulumi/sdk/v3@v3.283.0 (7642fa4892ea3fea59d47b1d54c40b87c85d41e2)`, built with `go version go1.26.12 linux/amd64` |
 | WASM host | Node `v26.15.1` |
-| escape's peak WASM stack use | 66 KiB of 1 MiB |
+| escape's peak WASM stack use | 77 KiB of 1 MiB |
 | Time samples | 7 per engine, workload, and target |
 
 Data: [results.json](results.json). Regenerate this page with `blood run esc_harness.main -- chart`.

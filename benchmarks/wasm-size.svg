@@ -18,19 +18,19 @@
 <line x1='720.0' y1='143' x2='720.0' y2='222.0' stroke='#30363d' stroke-dasharray='2 5'/>
 <text x='720.0' y='135.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='middle'>100 MiB</text>
 <text x='32.0' y='169.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>Uncompressed</text>
-<line x1='412.0' y1='164.0' x2='631.0' y2='164.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='412.0' cy='164.0' r='5' fill='#7ee787'/>
-<circle cx='631.0' cy='164.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='396.0' y='168.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>1.4 MiB</text>
-<text x='647.0' y='168.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>29.2 MiB</text>
-<text x='928.0' y='169.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>95.1%</text>
+<line x1='413.8' y1='164.0' x2='631.1' y2='164.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='413.8' cy='164.0' r='5' fill='#7ee787'/>
+<circle cx='631.1' cy='164.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='397.8' y='168.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>1.5 MiB</text>
+<text x='647.1' y='168.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>29.3 MiB</text>
+<text x='928.0' y='169.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>95.0%</text>
 <text x='32.0' y='201.0' font-size='14' font-weight='500' fill='#f0f6fc' text-anchor='start'>gzip -9</text>
-<line x1='344.3' y1='196.0' x2='519.6' y2='196.0' stroke='#8b949e' stroke-width='2'/>
-<circle cx='344.3' cy='196.0' r='5' fill='#7ee787'/>
-<circle cx='519.6' cy='196.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
-<text x='328.3' y='200.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>0.6 MiB</text>
-<text x='535.6' y='200.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>6.3 MiB</text>
+<line x1='345.0' y1='196.0' x2='519.7' y2='196.0' stroke='#8b949e' stroke-width='2'/>
+<circle cx='345.0' cy='196.0' r='5' fill='#7ee787'/>
+<circle cx='519.7' cy='196.0' r='7' fill='none' stroke='#38bdf8' stroke-width='2'/>
+<text x='329.0' y='200.0' font-size='12' font-weight='700' fill='#7ee787' text-anchor='end'>0.6 MiB</text>
+<text x='535.7' y='200.0' font-size='12' font-weight='500' fill='#38bdf8' text-anchor='start'>6.3 MiB</text>
 <text x='928.0' y='201.0' font-size='16' font-weight='700' fill='#7ee787' text-anchor='end'>91.1%</text>
 <line x1='32' y1='234.0' x2='928' y2='234.0' stroke='#21262d'/>
-<text x='32.0' y='256.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Logarithmic scale. Revision 2b5b67c5f0f4.</text>
+<text x='32.0' y='256.0' font-size='12' font-weight='400' fill='#8b949e' text-anchor='start'>Logarithmic scale. Revision 2b3cff653c9a.</text>
 </svg>

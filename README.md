@@ -4,14 +4,14 @@ escape evaluates [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment defi
 
 ## Performance
 
-escape is fast and light. The median of 13 workloads is about 9 times as fast as Pulumi ESC natively, and about 4 times as fast in WebAssembly.
+escape is fast and light. The median of 13 workloads is about 10 times as fast as Pulumi ESC natively, and about 17 times as fast in WebAssembly.
 
 | Target | Speedup | Memory saved |
 |---|---:|---:|
-| Native | **9.4×** | **88%** |
-| WebAssembly | **4.1×** | **92%** |
+| Native | **10.1×** | **89%** |
+| WebAssembly | **17.3×** | **92%** |
 
-WebAssembly is the released [evaluator for JavaScript](evaluator/README.md), including the new instance it makes for each operation. The speedup ranges from 2.3× for the smallest definitions to more than 10× for large ones.
+WebAssembly is the released [evaluator for JavaScript](evaluator/README.md), including the calls to its host. The speedup ranges from 9.7× for a small definition with an import to more than 20× for large ones.
 
 ![Native time per operation](benchmarks/results.svg)
 
