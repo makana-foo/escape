@@ -15,8 +15,28 @@ blood run esc_harness.main -- bench --write  # save measurements and redraw the 
 To measure only selected workloads, run `blood run esc_harness.main -- bench omnibus generated-200`.
 To regenerate the results page and charts from saved data without measuring, run `blood run esc_harness.main -- chart`.
 
-To measure stages of escape's evaluation separately, run `blood bench`. Use `blood bench --hw` for instruction counts,
-which vary less than elapsed time. See [the stage benchmarks](programs/esc_bench.blood).
+## Look for what is slow in escape
+
+These measure escape alone and need no Go. `blood bench` measures the stages of an evaluation in a native build, and `npm run bench` the [evaluator for JavaScript](evaluator/README.md) as a host uses it, after `npm run build`:
+
+```sh
+blood bench --hw --samples 41                # from the repository root; `-k import` selects
+cd evaluator
+npm run bench                                # every case, about 8 minutes
+npm run bench -- --rounds 5 tiny generated   # cases with these in their names
+```
+
+- **Read allocations and instructions first.** `blood bench --hw` counts them, and they hardly vary. `blood bench --save NAME` and `--compare NAME` tell whether a change made something slower.
+- **Growth** is in both. An evaluation has to read its input and write its output, so its time should grow as they do. `npm run bench` prints by how much more it grows, for definitions that differ only in size.
+- **Waits** in `npm run bench` have a host that takes 5 ms to answer, and ask for things that do not depend on each other. One answer's time is the best there is.
+
+`npm run bench` uses [`node:bench`](https://nodejs.org/api/bench.html), with what the version in Node 26.15 leaves to its user ([steady.mjs](evaluator/bench/steady.mjs)):
+
+- **Warmup** lasts until five windows of 0.2 s in a row are within 5% of each other. `node:bench` warms up ten times by default, and V8 takes thousands of small evaluations to optimize the module.
+- **Garbage** of the warmup is collected before the first sample. What the samples make is collected while they are measured, as it is part of what an evaluation costs. The `gc` option does nothing in this version.
+- **Each evaluation** is recorded in a histogram, so that the slowest are visible. The median column is of samples that take about 20 ms each.
+- **Every result** is compared with the first, so that no work can be left out.
+- **Processes** differ by about 7% even when they run the same code, so each case has a new one in each round, and the table shows their range. A process that does not settle in 30 s, or changes by more than 10% while it is measured, is measured again. If that does not help, the case is marked with `*` and the command fails.
 
 ## What each comparison measures
 
@@ -36,8 +56,8 @@ The raw data also records escape's WASM stack use: the deepest write into patter
 
 A time sample is elapsed wall time divided by the number of operations. For native builds, each sample runs in a separate
 process. The repetition count is set separately for each engine so that a sample takes about a second and startup is a small
-part of it. Node times the WASM modules after giving V8 about one sample's worth of warm-up. The host checks that outputs
-agree between calls and that doubling the repetition count roughly doubles elapsed time.
+part of it. Node times the WASM modules in one process each, [once they are steady](#look-for-what-is-slow-in-escape), and
+compares every output with the first.
 
 For each workload, the driver compares the native outputs as parsed JSON and checks that each WASM module returns what its
 own native build wrote. A mismatch aborts the run.

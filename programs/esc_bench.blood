@@ -1,7 +1,10 @@
 namespace esc_bench
 
-// `blood bench`: the stages of an evaluation. `bench_load` includes parsing,
-// `bench_evaluate` includes loading, and `bench_environment` includes all of it.
+// `blood bench`: the stages of an evaluation, and how evaluations grow.
+//
+// `bench_load` includes parsing, `bench_evaluate` includes loading, and `bench_environment` includes all
+// of it. Those that end in a number are at two sizes, four times apart: an evaluation that is as fast as
+// it can be takes as many times longer as it reads and writes more.
 
 // References, interpolation, builtins, flow collections and block scalars.
 priv fn document(keys: u64) -> str {
@@ -53,18 +56,48 @@ pub fn bench_evaluate(mut b: std.perf.Bencher) -> u64 {
     values
 }
 
-// Evaluation and the export of the whole environment, as BENCHMARKS.md times it.
-pub fn bench_environment(mut b: std.perf.Bencher) -> u64 {
-    let source = document(200)
+// A provider that says what it takes, as real ones do, and returns it.
+priv layer Strict(move inputs: std.json.Value): escape.Providers {
+    fn schema(_name: str) -> escape.ProviderSchema fails { escape.ProviderError } {
+        escape.ProviderSchema { inputs: inputs.clone(), outputs: std.json.Value.Bool(true) }
+    }
+    fn open(_name: str, given: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        given.clone()
+    }
+    fn decrypt(_environment: str, _ciphertext: [u8]) -> std.bytes.Bytes fails { escape.SecretHostError } {
+        fail escape.SecretHostError { message: "no secrets" }
+    }
+    fn encrypt(_environment: str, _plaintext: [u8]) -> std.bytes.Bytes fails { escape.SecretHostError } {
+        fail escape.SecretHostError { message: "no secrets" }
+    }
+    fn rotator(_name: str) -> escape.RotatorSchema fails { escape.ProviderError } {
+        fail escape.ProviderError { message: "no rotators" }
+    }
+    fn rotator_open(_name: str, _path: str, _inputs: escape.ProviderValue, _state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        fail escape.ProviderError { message: "no rotators" }
+    }
+    fn rotate(_name: str, _path: str, _inputs: escape.ProviderValue, _state: escape.ProviderValue, _context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
+        fail escape.ProviderError { message: "no rotators" }
+    }
+}
+
+// Evaluates and exports the whole environment, as BENCHMARKS.md times it.
+priv fn environments(mut b: std.perf.Bencher, source: str, imports: std.json.Value, inputs: std.json.Value) -> u64 {
     let none = no_members()
     let bytes = 0u64
-    provide { escape.NoProviders } {
+    provide { Strict(inputs.clone()) } {
         while b.step() {
-            let run = escape.evaluate_environment(source, "bench", none, none, escape.EvalMode {})
+            let run = escape.evaluate_environment(source, "bench", imports, none, escape.EvalMode {})
+            // An evaluation that failed would be a fast one.
+            if !run.diags.is_empty() || !run.load_diags.is_empty() { return 0 }
             bytes = bytes.wrapping_add(escape.environment_json(move run).len())
         }
     }
     bytes
+}
+
+pub fn bench_environment(mut b: std.perf.Bencher) -> u64 {
+    environments(mut b, document(200), no_members(), no_members())
 }
 
 // Two imports that define the same keys, merged below a third definition of them.
@@ -72,15 +105,51 @@ pub fn bench_import_merge(mut b: std.perf.Bencher) -> u64 {
     let below = std.json.object()
     below.push("first", std.json.Value.Str(document(50)))
     below.push("second", std.json.Value.Str(document(50)))
-    let environments = std.json.ObjectBuilder.finish(move below)
-    let source = "imports: [first, second]\n${document(50)}"
-    let none = no_members()
-    let bytes = 0u64
-    provide { escape.NoProviders } {
-        while b.step() {
-            let run = escape.evaluate_environment(source, "bench", environments, none, escape.EvalMode {})
-            bytes = bytes.wrapping_add(escape.environment_json(move run).len())
-        }
-    }
-    bytes
+    environments(mut b, "imports: [first, second]\n${document(50)}", std.json.ObjectBuilder.finish(move below), no_members())
 }
+
+// Environments that each import the next, and have a key of their own.
+priv fn import_chain(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let below = std.json.object()
+    for i in 0..count {
+        let next = if i + 1 == count { "" } else { "imports: [e${i + 1}]\n" }
+        below.push("e$i", std.json.Value.Str("${next}values: {v$i: 1}\n"))
+    }
+    environments(mut b, "imports: [e0]\nvalues: {x: 1}\n", std.json.ObjectBuilder.finish(move below), no_members())
+}
+
+pub fn bench_import_chain_40(mut b: std.perf.Bencher) -> u64 { import_chain(mut b, 40) }
+
+pub fn bench_import_chain_160(mut b: std.perf.Bencher) -> u64 { import_chain(mut b, 160) }
+
+// One environment that imports all the others.
+priv fn import_list(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let below = std.json.object()
+    let names = ""
+    for i in 0..count {
+        below.push("e$i", std.json.Value.Str("values: {v$i: 1}\n"))
+        names.push("e$i, ")
+    }
+    environments(mut b, "imports: [$names]\nvalues: {x: 1}\n", std.json.ObjectBuilder.finish(move below), no_members())
+}
+
+pub fn bench_import_list_80(mut b: std.perf.Bencher) -> u64 { import_list(mut b, 80) }
+
+pub fn bench_import_list_320(mut b: std.perf.Bencher) -> u64 { import_list(mut b, 320) }
+
+// The inputs of a provider with a schema.
+priv fn inputs(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let source = "values:\n  a:\n    fn::open::strict:\n"
+    let names = Vec.new<str>()
+    let schemas = Vec.new<std.json.Value>()
+    for i in 0..count {
+        source.push("      k${10000 + i}: v\n")
+        names.push("k${10000 + i}")
+        schemas.push(escape.s_type("string"))
+    }
+    environments(mut b, source, no_members(), escape.s_record(names, schemas, .None))
+}
+
+pub fn bench_inputs_250(mut b: std.perf.Bencher) -> u64 { inputs(mut b, 250) }
+
+pub fn bench_inputs_1000(mut b: std.perf.Bencher) -> u64 { inputs(mut b, 1000) }

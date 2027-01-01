@@ -832,6 +832,8 @@ struct WasmResult {
     // Of what Pulumi ESC's module wrote.
     checksum: str,
     error: str, ns: Vec<f64>, repeats: u64,
+    // Nanoseconds that one in 100 evaluations takes longer than.
+    p99: f64,
     // The memory of an instance before and after one evaluation, and the most of its stack in use.
     at_rest: u64, used: u64, stack: u64,
 }
@@ -856,7 +858,8 @@ priv fn prepare_wasm(temp: str) -> Wasm needs { std.sys.Fs, std.sys.Env, std.sys
 }
 
 priv fn run_wasm(wasm: Wasm, request: WasmRequest) -> WasmResult needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
-    let out = run(wasm.node, ["tools/esc-wasm/run.mjs", wasm.module.clone()], std.json.encode(request), [], 300, "")?
+    let options: Vec<str> = ["--no-warnings", "--experimental-bench", "--expose-gc", "tools/esc-wasm/run.mjs", wasm.module.clone()]
+    let out = run(wasm.node, options, std.json.encode(request), [], 300, "")?
     if !succeeded(out) { fail trouble("${request.name}: ${out.stderr.trim()}") }
     std.json.decode<WasmResult>(out.stdout) catch {
         _ => fail trouble("${request.name}: unexpected output ${clipped(out.stdout, 200)}"),
@@ -1087,7 +1090,7 @@ priv fn bench(rig: Rig, wasm: Wasm, requested: Vec<str>, samples: u64, millis: u
             escape_rest_bytes: instance.at_rest, escape_instance_bytes: instance.used, escape_stack_bytes: instance.stack,
         }
         say("$name, native: escape ${esc_results.duration(row.escape_ns)}, ${esc_results.mebibytes(row.escape_bytes)}; Pulumi ESC ${esc_results.duration(row.pulumi_ns)}, ${esc_results.mebibytes(row.pulumi_bytes)}")?
-        say("$name, WASM: escape ${esc_results.duration(row.escape_wasm_ns)}, ${esc_results.mebibytes(row.escape_instance_bytes)}; Pulumi ESC ${esc_results.duration(row.pulumi_wasm_ns)}, ${esc_results.mebibytes(row.pulumi_instance_bytes)}")?
+        say("$name, WASM: escape ${esc_results.duration(row.escape_wasm_ns)} (p99 ${esc_results.duration(instance.p99)}), ${esc_results.mebibytes(row.escape_instance_bytes)}; Pulumi ESC ${esc_results.duration(row.pulumi_wasm_ns)} (p99 ${esc_results.duration(theirs.p99)}), ${esc_results.mebibytes(row.pulumi_instance_bytes)}")?
         rows.push(move row)
     }
     if write { publish(rig, wasm, move rows, samples)? }

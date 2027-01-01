@@ -2,9 +2,10 @@
 // evaluator for JavaScript in evaluator/, run as its hosts run it, or Pulumi ESC's, which
 // tools/esc-reference/wasm_main.go is. Used by programs/esc_harness.blood, which gives the request on
 // standard input.
+import { createRunner } from "node:bench";
 import { readFileSync } from "node:fs";
-import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
+import { measured, summarize } from "../../evaluator/bench/steady.mjs";
 import { createEvaluator } from "../../evaluator/evaluator.js";
 
 const STACK = 1 << 20;
@@ -48,7 +49,7 @@ const host = {
   decrypt: flip,
 };
 
-// `evaluate` evaluates so many times and returns the last output, `memory` is all the memory the
+// `evaluate` evaluates once and returns what `text` makes a string of, `measured` is all the memory the
 // instance has that evaluated last.
 const engine = request.runtime ? await pulumi() : escape();
 
@@ -63,11 +64,12 @@ async function pulumi() {
   const memory = () => exports.mem.buffer.byteLength;
   const atRest = memory();
   return {
-    evaluate: async (repeats) => {
-      const found = escRun(request.name, request.source, request.environments, repeats);
+    evaluate: async () => {
+      const found = escRun(request.name, request.source, request.environments, 1);
       if (found.startsWith("error: ")) throw new Error(found);
       return found;
     },
+    text: (output) => output,
     measured: () => ({ at_rest: atRest, used: memory(), stack: 0 }),
   };
 }
@@ -85,11 +87,9 @@ function escape() {
   let exports;
   let atRest;
   return {
-    evaluate: async (repeats) => {
-      let last;
-      for (let i = 0; i < repeats; i++) last = await evaluator.open(evaluation, host);
-      return last;
-    },
+    evaluate: () => evaluator.open(evaluation, host),
+    text: ({ environment, diagnostics }) =>
+      diagnostics.length ? environment + JSON.stringify(diagnostics) : environment,
     // Keeps the instance of an evaluation, until what this returns is called. The stack is the first
     // MiB of its memory, growing down, so the lowest byte that changed says how much was used.
     observe: () => {
@@ -138,7 +138,7 @@ async function measure() {
   let checksum = "";
   let error = "";
   try {
-    const output = await engine.evaluate(1);
+    const output = await engine.evaluate();
     if (request.runtime) checksum = output;
     else if (request.expected) check(output);
   } catch (trap) {
@@ -149,34 +149,25 @@ async function measure() {
   return { checksum, error, ...engine.measured() };
 }
 
-// Nanoseconds for each evaluation, in samples of about `millis` once the engine has optimized it.
+// Nanoseconds for each evaluation, in samples of about `millis` once the engine has optimized it, and
+// the slowest of 100.
 async function time() {
-  const first = await engine.evaluate(1);
-  const timed = async (repeats) => {
-    const start = performance.now();
-    const found = await engine.evaluate(repeats);
-    const elapsed = performance.now() - start;
-    if (!isDeepStrictEqual(found, first)) throw new Error("a repetition returned something else");
-    return elapsed;
-  };
-  let repeats = 1;
-  for (let spent = 0, calls = 0; spent < request.millis || calls < 5; calls++) {
-    const elapsed = await timed(repeats);
-    spent += elapsed;
-    repeats = Math.max(1, Math.round((repeats * request.millis) / Math.max(elapsed, 0.01)));
+  const runner = createRunner();
+  const options = { samples: request.samples, batch: request.millis * 1e6 };
+  measured(runner, request.name || "evaluation", options, async () => async () => engine.text(await engine.evaluate()));
+  let found;
+  for await (const { type, data } of runner.run()) {
+    if (type !== "bench:complete") continue;
+    if (data.error) throw data.error;
+    found = { ...summarize(data.samples), repeats: data.samples[0].operations };
   }
-  const ns = [];
-  for (let i = 0; i < request.samples; i++) ns.push(((await timed(repeats)) * 1e6) / repeats);
-  // Work that was skipped or cached would not take twice as long when done twice.
-  const median = [...ns].sort((a, b) => a - b)[ns.length >> 1];
-  const growth = ((await timed(repeats * 2)) * 1e6) / (median * repeats);
-  if (growth < 1.5 || growth > 2.7) throw new Error(`twice the repetitions took ${growth.toFixed(2)} times as long`);
-  return { ns, repeats };
+  if (found.unsteady) throw new Error(`the time of an evaluation ${found.unsteady}`);
+  return { ns: found.each, repeats: found.repeats, p99: found.histogram.percentile(99) };
 }
 
 // Measured first, as Go's instance is used again.
 const taken = await measure();
-const times = request.samples > 0 ? await time() : { ns: [], repeats: 0 };
+const times = request.samples > 0 ? await time() : { ns: [], repeats: 0, p99: 0 };
 console.log(JSON.stringify({ ...times, ...taken }));
 // A Go instance stays alive.
 process.exit();

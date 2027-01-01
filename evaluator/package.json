@@ -22,7 +22,8 @@
   ],
   "scripts": {
     "build": "cd .. && blood build escape_evaluator.run --release --target wasm32-unknown-unknown --emit cdylib -o evaluator/esc.wasm && node evaluator/limit-memory.mjs evaluator/esc.wasm evaluator/esc.wasm 128",
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs",
+    "bench": "node --no-warnings --experimental-bench --expose-gc bench/main.mjs"
   },
   "private": true
 }
