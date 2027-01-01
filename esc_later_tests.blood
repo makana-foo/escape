@@ -1,0 +1,214 @@
+namespace escape
+
+// What was asked for and not answered.
+struct Asked {
+    order: u64,
+    open: Vec<u64> = [],
+    inputs: Map<u64, ProviderValue>,
+    ciphertexts: Map<u64, std.bytes.Bytes>,
+    count: u64 = 0,
+    // The most that was asked for at once.
+    most: u64 = 0,
+    restarts: u64 = 0,
+}
+
+priv fn nothing_asked(order: u64) -> std.sync.Mutex<Asked> {
+    std.sync.Mutex.new(Asked { order, inputs: Map.new<u64, ProviderValue>(), ciphertexts: Map.new<u64, std.bytes.Bytes>() })
+}
+
+priv fn ask(mut asked: Asked) -> u64 {
+    asked.count += 1
+    asked.open.push(asked.count)
+    asked.most = std.num.max(asked.most, asked.open.len())
+    asked.count
+}
+
+// Answers what was asked for in an order that depends on `order`.
+layer Shuffled(asked: std.sync.Mutex<Asked>): Deferred needs { Providers, Environments } {
+    fn import(_importer: str, _name: str, _is_root: bool) -> u64 { asked.with { mut a => ask(mut a) } }
+    fn schema(_name: str) -> u64 { asked.with { mut a => ask(mut a) } }
+    fn open(_name: str, inputs: ProviderValue, _context: std.json.Value) -> u64 {
+        asked.with { mut a =>
+            let ticket = ask(mut a)
+            a.inputs.insert(ticket, inputs.clone())
+            ticket
+        }
+    }
+    fn decrypt(_environment: str, ciphertext: [u8]) -> u64 {
+        asked.with { mut a =>
+            let ticket = ask(mut a)
+            let kept = std.bytes.Bytes.with_capacity(ciphertext.len())
+            for b in ciphertext { kept.push_byte(b) }
+            a.ciphertexts.insert(ticket, move kept)
+            ticket
+        }
+    }
+    fn settled() -> u64 {
+        asked.with { mut a =>
+            let at = a.order % a.open.len()
+            a.order = a.order / 3 + a.count
+            a.open.remove(at) ?? 0u64
+        }
+    }
+    fn authorized(_ticket: u64) -> () fails { LoadError } { () }
+    fn definition(_ticket: u64, name: str) -> Definition fails { LoadError } { Environments.load_environment(name)? }
+    fn schema_of(_ticket: u64, name: str) -> ProviderSchema fails { ProviderError } { Providers.schema(name)? }
+    fn opened(ticket: u64, name: str) -> ProviderValue fails { ProviderError } {
+        let inputs = asked.with { mut a => a.inputs.remove(ticket) } ?? { fail ProviderError { message: "never asked" } }
+        Providers.open(name, inputs, std.json.Value.Null)?
+    }
+    fn decrypted(ticket: u64) -> std.bytes.Bytes fails { SecretHostError } {
+        let ciphertext = asked.with { mut a => a.ciphertexts.remove(ticket) } ?? { fail SecretHostError { message: "never asked" } }
+        Providers.decrypt("", ciphertext.view_of())?
+    }
+    fn restart() -> () { asked.with { mut a => { a.restarts += 1 } } }
+}
+
+// What a definition evaluates to when what it waits for is answered in some order, and how often it began again.
+priv fn overlapped(source: str, imports: Vec<(str, str)>, mode: EvalMode, order: u64) -> (str, u64, u64) {
+    let asked = nothing_asked(order)
+    let text = answered_by(asked, source, imports, mode)
+    let end = std.sync.Mutex.into_inner(move asked)
+    (text, end.most, end.restarts)
+}
+
+priv fn answered_by(asked: std.sync.Mutex<Asked>, source: str, imports: Vec<(str, str)>, mode: EvalMode) -> str {
+    let none = no_environments()
+    provide { escape_testing.FixtureProviders, EnvironmentMap(definitions(imports)), Shuffled(asked) } {
+        environment_json(evaluate_overlapping(source, "drawn", none, mode))
+    }
+}
+
+priv fn definitions(imports: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    for (name, definition) in imports { out.push(name, std.json.Value.Str(definition.clone())) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn in_order(source: str, imports: Vec<(str, str)>, mode: EvalMode) -> str {
+    let none = no_environments()
+    provide { escape_testing.FixtureProviders } {
+        environment_json(evaluate_environment(source, "drawn", definitions(imports), none, mode))
+    }
+}
+
+// The first keys of an environment are its own. Others have the rest too, and override them.
+priv const OWN_KEYS: u64 = 4
+
+priv fn waiting_key(environment: u64, rank: u64) -> str {
+    if rank < OWN_KEYS { "own$environment$rank" } else { "k$rank" }
+}
+
+// A value of the key `rank`, which only refers to keys before it, so that nothing is cyclic. Only an
+// environment's own keys are referred to as a whole: values that override each other could be in each other.
+priv fn waiting_value(mut t: std.Tape, environment: u64, rank: u64, depth: u64) -> str {
+    let none = "context.rootEnvironment.name"
+    let own = if rank == 0 { none } else { waiting_key(environment, t.pick(std.num.min(rank, OWN_KEYS))) }
+    let below = if rank == 0 { none } else { waiting_key(environment, t.pick(rank)) }
+    match t.pick(if depth == 3 { 7 } else { 12 }) {
+        0 => "${t.pick(9)}",
+        1 | 2 => {
+            let sealed = std.bytes.Bytes.new()
+            for _ in 0..32u64 { sealed.push_byte(225u8 + t.pick(20).to_u8()) }
+            "{fn::secret: {ciphertext: ${encode_ciphertext(sealed.view_of())}}}"
+        },
+        3 => "{fn::open::bench: {}}",
+        4 | 5 => "\"$${$own}\"",
+        6 => "\"<$${$below}>\"",
+        7 => "[${waiting_value(mut t, environment, rank, depth + 1)}, ${waiting_value(mut t, environment, rank, depth + 1)}]",
+        8 => "{fn::open::test: {x: ${waiting_value(mut t, environment, rank, depth + 1)}, y: ${waiting_value(mut t, environment, rank, depth + 1)}}}",
+        9 => "{fn::toJSON: ${waiting_value(mut t, environment, rank, depth + 1)}}",
+        _ => {
+            let out = "{"
+            for key in ["a", "b", "c"] { if t.bool() { out.push("$key: ${waiting_value(mut t, environment, rank, depth + 1)}, ") } }
+            out.push("z: 1}")
+            out
+        },
+    }
+}
+
+// Definitions without errors that wait for much, the first of which is the root's.
+priv fn waiting_definitions(mut t: std.Tape) -> Vec<(str, str)> {
+    let names: [str; 4] = ["root", "p/a", "p/b", "p/c"]
+    let out = Vec.new<(str, str)>()
+    for i in 0..names.len() {
+        let text = "imports: ["
+        for name in names[i + 1..names.len()] { if t.bool() { text.push("$name, ") } }
+        text.push("]\nvalues:\n")
+        // In an order other than that of what they refer to.
+        let lines = Vec.new<str>()
+        for rank in 0..8u64 { lines.push("  ${waiting_key(i, rank)}: ${waiting_value(mut t, i, rank, 0)}\n") }
+        while !lines.is_empty() { text.push(lines.remove(t.pick(lines.len())) ?? "") }
+        out.push((names[i].clone(), move text))
+    }
+    out
+}
+
+test "evaluating does not depend on the order of answers" (seed: u64, mut t: std.Tape) {
+    let source = ""
+    let imports = Vec.new<(str, str)>()
+    if t.pick(4) == 0 { source = any_document(mut t) } else {
+        imports = waiting_definitions(mut t)
+        source = imports[0].1.clone()
+    }
+    let order = t.pick(1000000)
+    for checking in [false, true] {
+        let mode = EvalMode { checking, show_secrets: t.bool(), traces: t.bool() }
+        let (found, _, _) = overlapped(source, imports, mode, order)
+        let expected = in_order(source, imports, mode)
+        if found != expected { t.show("definition", source); for (name, text) in imports { t.show(name, text) } }
+        assert found == expected
+    }
+}
+
+// A definition of one key for each text, with the secrets `s` and `t`.
+priv fn with_secrets(values: str) -> str {
+    let sealed = std.bytes.Bytes.new()
+    for _ in 0..32u64 { sealed.push_byte(225u8) }
+    let secret = "{fn::secret: {ciphertext: ${encode_ciphertext(sealed.view_of())}}}"
+    "values:\n  s: $secret\n  t: $secret\n$values"
+}
+
+test "only what depends on an answer waits for it" {
+    for (values, at_once) in [
+        // Both secrets and both schemas; then both providers.
+        ("  a: {fn::open::test: {x: 1}}\n  b: [{fn::open::test: {x: 2}}, 1]\n", 4u64),
+        // The second provider needs what the first returns.
+        ("  a: {fn::open::test: {x: 1}}\n  b: {fn::open::test: {x: \"$${a.x}\"}}\n", 4),
+        // A reference to something that is waited for asks for nothing again.
+        ("  a: \"$${s} $${t}\"\n  b: {fn::toJSON: {x: \"$${s}\"}}\n", 2),
+    ] {
+        let source = with_secrets(values)
+        for order in 0..8u64 {
+            let (found, most, restarts) = overlapped(source, [], EvalMode {}, order)
+            assert found == in_order(source, [], EvalMode {})
+            assert most == at_once && restarts == 0
+        }
+    }
+}
+
+test "imports are evaluated at the same time and override each other in their order" {
+    let imports: [(str, str); 3] = [
+        ("p/a", with_secrets("  k: {fn::open::test: {from: a, a: 1}}\n")),
+        ("p/b", "imports: [p/c]\n${with_secrets("  k: {fn::open::test: {from: b, b: 1}}\n")}"),
+        ("p/c", "values: {k: {fn::open::test: {from: c, c: 1}}}"),
+    ]
+    let source = "imports: [p/a, p/b, p/c]\nvalues: {last: \"$${k.from} $${environments.p.a.k.from}\"}\n"
+    for order in 0..32u64 {
+        let (found, most, restarts) = overlapped(source, imports.to_vec(), EvalMode {}, order)
+        assert found == in_order(source, imports.to_vec(), EvalMode {})
+        assert most >= 3 && restarts == 0
+    }
+}
+
+test "diagnostics are in the order of an evaluation without overlap" {
+    let failing = with_secrets("  a: \"$${s} $${z}\"\n  b: {fn::open::error: {why: first}}\n  c: \"$${z}\"\n  z: {fn::open::error: {why: last}}\n")
+    let cyclic = with_secrets("  a: \"$${s} $${b}\"\n  b: \"$${t} $${a}\"\n")
+    for source in [failing, cyclic] {
+        for order in 0..8u64 {
+            let (found, _, restarts) = overlapped(source, [], EvalMode {}, order)
+            assert found == in_order(source, [], EvalMode {})
+            assert restarts == 1
+        }
+    }
+}

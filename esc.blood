@@ -106,6 +106,7 @@ struct Context {
 }
 
 struct Imported {
+    ctx: u64,
     evaluating: bool,
     value: Option<u64>,
 }
@@ -145,6 +146,7 @@ struct Run {
     exhausted: bool = false,
     depth: u64,
     max_depth: u64,
+    later: Later,
 }
 
 // Memory as measured in a WebAssembly build. A value costs about 200 bytes; a node of a definition
@@ -901,10 +903,21 @@ priv fn member_accept(accept: std.json.Value, places: Map<str, u64>, rotate_only
 // imports can be as long as the budget allows. `start` begins an expression, `resume` takes a frame
 // up to the next thing it has to wait for, and `run` drives them.
 
+// What a frame evaluates.
+enum Role {
+    // The expression `x`.
+    Expression,
+    // The imports and then the values of the environment `ctx`.
+    Environment,
+    // An import of the environment `ctx`, by the name `text`, which the node `at` has.
+    Import,
+    // Nothing. It waits for `x`, which is evaluated elsewhere.
+    Reference,
+}
+
 struct Frame {
     ctx: u64,
-    // The imports and then the values of the environment `ctx`, instead of the expression `x`.
-    environment: bool = false,
+    role: Role = .Expression,
     x: u64 = 0,
     kind: NodeKind = .Null,
     // What a collection or a reference is checked against, or what the operand waited for is.
@@ -913,7 +926,7 @@ struct Frame {
     ok: bool = true,
     // The value being made.
     out: u64 = 0,
-    // The part or import waited for.
+    // The part waited for. In an environment, 1 once its imports are merged.
     at: u64 = 0,
     // The accessor a reference goes on from once what it waits for is evaluated.
     accessor: u64 = 0,
@@ -922,6 +935,11 @@ struct Frame {
     // The elements, operands or imports so far; `ABSENT_IMPORT` for one that failed.
     ids: Vec<u64> = [],
     text: str = "",
+    // How many of `ids` are `MISSING`, and whether all members have been begun.
+    missing: u64 = 0,
+    visited: bool = false,
+    // The call it waited for.
+    ticket: Option<u64> = .None,
 }
 
 priv const ABSENT_IMPORT: u64 = std.u64.MAX
@@ -930,33 +948,22 @@ enum Step {
     Done(u64),
     // Something to evaluate first.
     Wait(Frame),
-}
-
-// Evaluates an environment.
-priv fn run(mut r: Run, ctx: u64) -> u64 needs { Providers, Environments } {
-    let waiting = Vec.new<Frame>()
-    let frame = Frame { ctx, environment: true }
-    let found: Option<u64> = .None
-    loop {
-        r.depth = waiting.len() + 1
-        match resume(mut r, mut frame, found) {
-            .Wait(next) => {
-                waiting.push(std.mem.replace(mut frame, move next))
-                found = .None
-            },
-            .Done(value) => {
-                if frame.environment { finish_environment(mut r, frame.ctx, value) }
-                else { let _ = finish(mut r, frame.x, value, frame.rotate_only) }
-                frame = waiting.pop() ?? { return value }
-                found = .Some(value)
-            },
-        }
-    }
+    // Something that the host or another branch of the evaluation has to finish.
+    Later(Awaited),
 }
 
 // Takes a frame on, with the value it waited for if it did.
-priv fn resume(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Providers, Environments } {
-    if f.environment { return environment(mut r, mut f, found) }
+priv fn resume(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Providers, Environments, Deferred } {
+    match f.role {
+        .Expression => (),
+        .Environment => { return environment(mut r, mut f, found) },
+        .Import => {
+            if found is .Some(value) { return .Done(value) }
+            if import(mut r, mut f) is .Some(step) { return step }
+            return environment(mut r, mut f, .None)
+        },
+        .Reference => { return if found is .Some(value) { .Done(value) } else { .Later(.Value(f.x)) } },
+    }
     match f.kind {
         .Interpolate => interpolate(mut r, mut f, found),
         .Symbol => {
@@ -973,6 +980,7 @@ priv fn start(mut r: Run, ctx: u64, x: u64, accept: std.json.Value, rotate_only:
     match r.g.exprs[x].state {
         .Done => { return .Done(r.g.exprs[x].value ?? unknown_value(mut r, x)) },
         .Evaluating => {
+            if r.later.enabled && !is_part_of(r.later, x) { return .Wait(Frame { ctx, role: .Reference, x }) }
             expr_error(mut r, x, "cyclic reference to ${r.g.exprs[x].path}")
             return .Done(unknown_value(mut r, x))
         },
@@ -1057,7 +1065,7 @@ priv fn accepted_member(f: Frame, key: str) -> (std.json.Value, bool) {
 priv fn members(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
     if found is .Some(child) { f.ids.push(child) }
     let object = f.kind == .Object
-    if object && found.is_none() && !is_always(f.accept) { f.places = .Some(Box.new(property_places(f.accept))) }
+    if object && found.is_none() && f.ids.is_empty() && !is_always(f.accept) { f.places = .Some(Box.new(property_places(f.accept))) }
     while f.ids.len() < r.g.exprs[f.x].items.len() {
         let i = f.ids.len()
         let child = r.g.exprs[f.x].items[i]
@@ -1066,7 +1074,12 @@ priv fn members(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
         match start(mut r, f.ctx, child, accept, only) {
             .Done(value) => f.ids.push(value),
             .Wait(next) => { return .Wait(move next) },
+            .Later(awaited) => { return .Later(awaited) },
         }
+    }
+    if f.missing != 0 {
+        f.visited = true
+        return .Later(.Members)
     }
     let ids = std.mem.take(mut f.ids)
     let schemas = Vec.with_capacity<u64>(ids.len())
@@ -1081,9 +1094,18 @@ priv fn members(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
 }
 
 // Evaluates the operands of a builtin in order, checking each, and then applies it.
-priv fn operands(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Providers, Environments } {
+priv fn operands(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Providers, Environments, Deferred } {
     let value = found
-    if value.is_none() && !prepare(mut r, mut f) { return .Done(f.out) }
+    if f.ticket is .Some(ticket) {
+        f.ticket = .None
+        if f.kind == .Secret { return .Done(decrypted(mut r, f, try { Deferred.decrypted(ticket)? })) }
+        let provider = operand_text(r.g, f.x, 0) ?? ""
+        if !f.ids.is_empty() { return .Done(opened(mut r, f, try { Deferred.opened(ticket, provider)? })) }
+        take_schema(mut r, mut f, try { Deferred.schema_of(ticket, provider)? })
+    } else if value.is_none() {
+        if !prepare(mut r, mut f) { return .Done(f.out) }
+        if f.ticket is .Some(ticket) { return .Later(.Answer(ticket)) }
+    }
     loop {
         if value is .Some(operand) {
             if !validate(r.g, operand, f.accept, mut r.diags) { f.ok = false }
@@ -1097,18 +1119,22 @@ priv fn operands(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { P
             .Rotate => 2,
             _ => 1,
         }
-        if i == wanted { return .Done(apply(mut r, f)) }
+        if i == wanted {
+            if f.kind == .Open { return open(mut r, mut f) }
+            return .Done(apply(mut r, f))
+        }
         let operand = r.g.exprs[f.x].items[if f.kind is .Open | .Rotate { i + 1 } else { i }]
         f.accept = operand_accept(mut r, f, i)
         match start(mut r, f.ctx, operand, f.accept, false) {
             .Done(done) => { value = .Some(done) },
             .Wait(next) => { return .Wait(move next) },
+            .Later(awaited) => { return .Later(awaited) },
         }
     }
 }
 
 // Makes a builtin's value before its operands are known; false when that is all there is to it.
-priv fn prepare(mut r: Run, mut f: Frame) -> bool needs { Providers } {
+priv fn prepare(mut r: Run, mut f: Frame) -> bool needs { Providers, Deferred } {
     match f.kind {
         .Open => prepare_open(mut r, mut f),
         .Rotate => prepare_rotate(mut r, mut f),
@@ -1137,7 +1163,6 @@ priv fn operand_accept(mut r: Run, f: Frame, i: u64) -> std.json.Value {
 priv fn apply(mut r: Run, f: Frame) -> u64 needs { Providers } {
     match f.kind {
         .Secret => f.ids[0],
-        .Open => open(mut r, f),
         .Rotate => rotate(mut r, f),
         .Concat => concat(mut r, f),
         .Join => join(mut r, f),
@@ -1170,7 +1195,7 @@ priv fn unknown_result(mut r: Run, value: u64) -> u64 {
     value
 }
 
-priv fn interpolate(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Environments } {
+priv fn interpolate(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
     let value = found
     if value.is_none() { f.out = result(mut r, f.x) }
     let node = r.g.exprs[f.x].node ?? { return .Done(unknown_result(mut r, f.out)) }
@@ -1184,6 +1209,7 @@ priv fn interpolate(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs 
         let reached = match follow(mut r, mut f, at, s_always(), value) {
             .Done(done) => done,
             .Wait(next) => { return .Wait(move next) },
+            .Later(awaited) => { return .Later(awaited) },
         }
         value = .None
         // Repeated interpolation can double a string at every step.
@@ -1198,7 +1224,7 @@ priv fn interpolate(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs 
 }
 
 // Resolves one property access of an expression to a private copy of the value.
-priv fn follow(mut r: Run, mut f: Frame, part: u64, accept: std.json.Value, found: Option<u64>) -> Step needs { Environments } {
+priv fn follow(mut r: Run, mut f: Frame, part: u64, accept: std.json.Value, found: Option<u64>) -> Step {
     let node = r.g.exprs[f.x].node ?? { return .Done(unknown_value(mut r, f.x)) }
     // Copied because following it can import, which adds to the syntax tree.
     let accessors = r.g.ast.part(node, part).access.clone()
@@ -1217,6 +1243,10 @@ priv fn follow(mut r: Run, mut f: Frame, part: u64, accept: std.json.Value, foun
             .Wait(next) => {
                 f.accessor = walk.at
                 return .Wait(move next)
+            },
+            .Later(awaited) => {
+                f.accessor = walk.at
+                return .Later(awaited)
             },
         }
     }
@@ -1319,7 +1349,7 @@ priv fn is_object_value(g: Graph, value: u64) -> bool {
 
 // Walks the definition while it is literal structure, so that siblings are not
 // evaluated, and the value once it is not.
-priv fn expr_access(mut r: Run, mut walk: Walk, accept: std.json.Value) -> Step needs { Environments } {
+priv fn expr_access(mut r: Run, mut walk: Walk, accept: std.json.Value) -> Step {
     if walk.accessors[0] is .Key(first) {
         if first == "imports" {
             let imports = r.contexts[walk.ctx].my_imports
@@ -1376,29 +1406,27 @@ priv fn expr_access(mut r: Run, mut walk: Walk, accept: std.json.Value) -> Step 
     match start(mut r, walk.ctx, receiver, if at < walk.accessors.len() { accept } else { whole }, false) {
         .Done(found) => .Done(walk_value(mut r, walk, found, at)),
         .Wait(next) => .Wait(move next),
+        .Later(awaited) => .Later(awaited),
     }
 }
 
 // `${environments.project.name…}` imports `project/name` where it is used.
-priv fn environment_access(mut r: Run, walk: Walk) -> Step needs { Environments } {
+priv fn environment_access(mut r: Run, walk: Walk) -> Step {
     if walk.accessors.len() < 3 { return .Done(invalid(mut r, walk, 0)) }
     let project = object_key(mut r, walk, 1)
     let environment = object_key(mut r, walk, 2)
     let owner = project ?? { return .Done(invalid(mut r, walk, 0)) }
     let name = environment ?? { return .Done(invalid(mut r, walk, 0)) }
-    let imported = match start_import(mut r, walk.ctx, .Some(walk.node), "$owner/$name") {
-        .Some(.Done(value)) => value,
-        .Some(.Wait(next)) => { return .Wait(move next) },
-        .None => {
-            let def = missing_expr(mut r, "", .None)
-            new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
-        },
-    }
-    .Done(environment_value(mut r, walk, imported))
+    .Wait(import_frame(walk.ctx, walk.node, "$owner/$name"))
 }
 
 // Goes on from an environment that `environment_access` imported.
-priv fn environment_value(mut r: Run, walk: Walk, imported: u64) -> u64 {
+priv fn environment_value(mut r: Run, walk: Walk, found: u64) -> u64 {
+    let imported = found
+    if imported == ABSENT_IMPORT {
+        let def = missing_expr(mut r, "", .None)
+        imported = new_value(mut r, Value { def, schema: ALWAYS, unknown: true })
+    }
     let owner = if walk.accessors[1] is .Key(key) { key.clone() } else { "" }
     let name = if walk.accessors[2] is .Key(key) { key.clone() } else { "" }
     let inner = wrap(mut r, walk.x, name, imported)
@@ -1482,26 +1510,40 @@ priv fn walk_unknown(mut r: Run, walk: Walk, move schema: std.json.Value, from: 
 }
 
 // A plaintext is an operand like any other; a ciphertext is decrypted here.
-priv fn prepare_secret(mut r: Run, mut f: Frame) -> bool needs { Providers } {
-    let node = r.g.exprs[f.x].node ?? 0u64
+priv fn prepare_secret(mut r: Run, mut f: Frame) -> bool needs { Providers, Deferred } {
+    let x = f.x
+    let node = r.g.exprs[x].node ?? 0u64
     if r.g.ast.operand(node, 0).is_some() { return true }
-    f.out = decrypted(mut r, f.ctx, f.x, node)
-    false
-}
-
-priv fn decrypted(mut r: Run, ctx: u64, x: u64, node: u64) -> u64 needs { Providers } {
-    let out = result(mut r, x)
-    r.g.values[out].secret = true
-    let cipher_node = r.g.ast.operand(node, 1) ?? { return unknown_result(mut r, out) }
+    f.out = result(mut r, x)
+    r.g.values[f.out].secret = true
+    let cipher_node = r.g.ast.operand(node, 1) ?? {
+        let _ = unknown_result(mut r, f.out)
+        return false
+    }
     let payload = try { decode_ciphertext(r.g.ast.text_of(cipher_node))? } catch {
         e => {
             expr_error(mut r, x, "invalid ciphertext: ${e.detail()}")
-            return unknown_result(mut r, out)
+            let _ = unknown_result(mut r, f.out)
+            return false
         },
     }
-    if r.validating && !r.show_secrets { return unknown_result(mut r, out) }
-    let plaintext = try { Providers.decrypt(r.contexts[ctx].name, payload.view_of())? } catch {
-        SecretHostError { message } => {
+    if r.validating && !r.show_secrets {
+        let _ = unknown_result(mut r, f.out)
+        return false
+    }
+    if r.later.enabled {
+        f.ticket = .Some(Deferred.decrypt(r.contexts[f.ctx].name, payload.view_of()))
+        return true
+    }
+    let _ = decrypted(mut r, f, try { Providers.decrypt(r.contexts[f.ctx].name, payload.view_of())? })
+    false
+}
+
+priv fn decrypted(mut r: Run, f: Frame, move answer: Result<std.bytes.Bytes, SecretHostError>) -> u64 {
+    let Frame { x, out, .. } = f
+    let plaintext = match move answer {
+        .Ok(bytes) => bytes,
+        .Err(SecretHostError { message }) => {
             expr_error(mut r, x, "decrypting: $message")
             return unknown_result(mut r, out)
         },
@@ -1520,19 +1562,28 @@ priv fn operand_text(g: Graph, x: u64, at: u64) -> Option<str> {
     .Some(g.ast.text_of(id).to_owned())
 }
 
-priv fn prepare_open(mut r: Run, mut f: Frame) -> bool needs { Providers } {
+priv fn prepare_open(mut r: Run, mut f: Frame) -> bool needs { Providers, Deferred } {
     let x = f.x
     f.out = new_value(mut r, Value { def: x, schema: ALWAYS })
     let provider = operand_text(r.g, x, 0) ?? {
         let _ = unknown_result(mut r, f.out)
         return false
     }
-    let loading = try { Providers.schema(provider)? }
-    match loading {
-        .Ok(schema) => {
-            add_provider(mut r, x, ProviderInputs { inputs: schema.inputs.clone(), state: s_always() })
-            let outputs = new_schema(mut r, .Json(schema.outputs.clone()))
-            r.g.exprs[x].schema = outputs
+    if r.later.enabled {
+        f.ticket = .Some(Deferred.schema(provider))
+        return true
+    }
+    take_schema(mut r, mut f, try { Providers.schema(provider)? })
+    true
+}
+
+priv fn take_schema(mut r: Run, mut f: Frame, move answer: Result<ProviderSchema, ProviderError>) {
+    let x = f.x
+    match move answer {
+        .Ok(ProviderSchema { inputs, outputs }) => {
+            add_provider(mut r, x, ProviderInputs { inputs: move inputs, state: s_always() })
+            let schema = new_schema(mut r, .Json(move outputs))
+            r.g.exprs[x].schema = schema
         },
         .Err(e) => {
             expr_error(mut r, x, e.message.clone())
@@ -1540,20 +1591,30 @@ priv fn prepare_open(mut r: Run, mut f: Frame) -> bool needs { Providers } {
         },
     }
     r.g.values[f.out].schema = r.g.exprs[x].schema
-    true
 }
 
-priv fn open(mut r: Run, f: Frame) -> u64 needs { Providers } {
+priv fn open(mut r: Run, mut f: Frame) -> Step needs { Providers, Deferred } {
     let Frame { ctx, x, out, .. } = f
     let inputs = f.ids[0]
-    if !f.ok || contains_unknowns(r.g, inputs) || r.validating { return unknown_result(mut r, out) }
-    let provider = operand_text(r.g, x, 0) ?? { return unknown_result(mut r, out) }
-    if !(r.g.values[inputs].data is .Object { .. }) { return unknown_result(mut r, out) }
-    if refuses_non_finite(mut r, x, inputs) { return unknown_result(mut r, out) }
+    if !f.ok || contains_unknowns(r.g, inputs) || r.validating { return .Done(unknown_result(mut r, out)) }
+    let provider = operand_text(r.g, x, 0) ?? { return .Done(unknown_result(mut r, out)) }
+    if !(r.g.values[inputs].data is .Object { .. }) { return .Done(unknown_result(mut r, out)) }
+    if refuses_non_finite(mut r, x, inputs) { return .Done(unknown_result(mut r, out)) }
     mark_exported(mut r, inputs, "")
     let input = provider_value(r.g, inputs)
-    let output = try { Providers.open(provider, input, r.contexts[ctx].context_json)? } catch {
-        ProviderError { message } => {
+    if r.later.enabled {
+        let ticket = Deferred.open(provider, input, r.contexts[ctx].context_json)
+        f.ticket = .Some(ticket)
+        return .Later(.Answer(ticket))
+    }
+    .Done(opened(mut r, f, try { Providers.open(provider, input, r.contexts[ctx].context_json)? }))
+}
+
+priv fn opened(mut r: Run, f: Frame, move answer: Result<ProviderValue, ProviderError>) -> u64 {
+    let Frame { x, out, .. } = f
+    let output = match move answer {
+        .Ok(value) => value,
+        .Err(ProviderError { message }) => {
             expr_error(mut r, x, message.clone())
             return unknown_result(mut r, out)
         },
@@ -1952,47 +2013,63 @@ priv fn export_marks(mut g: Graph, from: u64, value: u64, environment: u32) {
     g.values[value].exporting = false
 }
 
-// Loads an imported environment, to be evaluated once; none if it cannot be.
-priv fn start_import(mut r: Run, ctx: u64, at: Option<u64>, name: str) -> Option<Step> needs { Environments } {
-    try { Environments.authorize_import(r.contexts[ctx].name, name, r.contexts[ctx].is_root)? } catch {
-        LoadError { message } => {
-            node_error(mut r, at, message.clone())
-            return .None
-        },
+priv fn import_frame(ctx: u64, at: u64, name: str) -> Frame {
+    Frame { ctx, role: .Import, at, text: name.clone() }
+}
+
+// Loads the import that a frame is for, which is then the frame of its environment; if it is not, returns
+// what to do instead.
+priv fn import(mut r: Run, mut f: Frame) -> Option<Step> needs { Environments, Deferred } {
+    let asked = f.ticket
+    f.ticket = .None
+    if r.later.enabled && asked.is_none() {
+        let ticket = Deferred.import(r.contexts[f.ctx].name, f.text, r.contexts[f.ctx].is_root)
+        f.ticket = .Some(ticket)
+        return .Some(.Later(.Answer(ticket)))
     }
-    if r.imports.get_view(name) is .Some(existing) {
+    let allowed = try {
+        if asked is .Some(ticket) { Deferred.authorized(ticket)? }
+        else { Environments.authorize_import(r.contexts[f.ctx].name, f.text, r.contexts[f.ctx].is_root)? }
+    }
+    if allowed is .Err(LoadError { message }) { return not_imported(mut r, f, message) }
+    if r.imports.get_view(f.text) is .Some(existing) {
         if existing.evaluating {
-            node_error(mut r, at, "cyclic import of $name")
-            return .None
+            let environment = ENVIRONMENT + existing.ctx
+            if r.later.enabled && !is_part_of(r.later, environment) { return .Some(.Later(.Value(environment))) }
+            return not_imported(mut r, f, "cyclic import of ${f.text}")
         }
-        return .Some(.Done(existing.value ?? { return .None }))
+        return .Some(.Done(existing.value ?? ABSENT_IMPORT))
     }
-    if r.depth >= r.max_depth {
-        node_error(mut r, at, "evaluation depth exceeded")
-        return .None
+    if r.depth > r.max_depth { return not_imported(mut r, f, "evaluation depth exceeded") }
+    let loading = try {
+        if asked is .Some(ticket) { Deferred.definition(ticket, f.text)? } else { Environments.load_environment(f.text)? }
     }
-    let found = try { Environments.load_environment(name)? } catch {
-        LoadError { message } => {
-            node_error(mut r, at, message.clone())
-            return .None
-        },
+    let found = match loading {
+        .Ok(definition) => definition,
+        .Err(LoadError { message }) => { return not_imported(mut r, f, message) },
     }
     let before = r.diags.len()
     let nodes = r.g.ast.nodes.len()
-    let decl = load(found.source, found.name, mut r.g.ast, mut r.diags) ?? { return .None }
+    let decl = load(found.source, found.name, mut r.g.ast, mut r.diags) ?? { return .Some(.Done(ABSENT_IMPORT)) }
     for i in before..r.diags.len() {
-        if r.diags[i].severity == 1 { return .None }
+        if r.diags[i].severity == 1 { return .Some(.Done(ABSENT_IMPORT)) }
     }
     let added = r.g.ast.nodes.len() - nodes
-    if !charge(mut r, NODE_COST * added) { return .None }
-    let parent_root = r.contexts[ctx].exec_root.clone()
-    let child = new_context(mut r, move decl, found.name, name, parent_root, false, false)
-    .Some(.Wait(Frame { ctx: child, environment: true }))
+    if !charge(mut r, NODE_COST * added) { return .Some(.Done(ABSENT_IMPORT)) }
+    let parent_root = r.contexts[f.ctx].exec_root.clone()
+    let child = new_context(mut r, move decl, found.name, f.text, parent_root, false, false)
+    f = Frame { ctx: child, role: .Environment }
+    .None
+}
+
+priv fn not_imported(mut r: Run, f: Frame, message: str) -> Option<Step> {
+    node_error(mut r, .Some(f.at), message.clone())
+    .Some(.Done(ABSENT_IMPORT))
 }
 
 priv fn finish_environment(mut r: Run, ctx: u64, value: u64) {
     if r.contexts[ctx].is_root { return }
-    r.imports.insert(r.contexts[ctx].imported_as.clone(), Imported { evaluating: false, value: .Some(value) })
+    r.imports.insert(r.contexts[ctx].imported_as.clone(), Imported { ctx, evaluating: false, value: .Some(value) })
 }
 
 priv fn named(name: str) -> std.json.Value {
@@ -2035,38 +2112,33 @@ priv fn named_def(mut r: Run, name: str) -> u64 {
 }
 
 // Evaluates an environment's imports in order and then its values.
-priv fn environment(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs { Environments } {
+priv fn environment(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
     let count = r.contexts[f.ctx].imports.len()
     if found is .Some(value) {
-        if f.at == count { return .Done(value) }
-        take_import(mut r, mut f, value)
-        f.at += 1
-    } else {
+        if f.at == 1 { return .Done(value) }
+        f.ids.push(value)
+    } else if f.ids.is_empty() {
         begin_environment(mut r, f.ctx)
     }
-    while f.at < count {
-        let entry = r.contexts[f.ctx].imports[f.at]
-        let name = r.g.ast.text_of(entry.name).to_owned()
-        match start_import(mut r, f.ctx, .Some(entry.name), name) {
-            .Some(.Done(value)) => take_import(mut r, mut f, value),
-            .Some(.Wait(next)) => { return .Wait(move next) },
-            .None => f.ids.push(ABSENT_IMPORT),
+    if f.ids.len() < count {
+        let at = r.contexts[f.ctx].imports[f.ids.len()].name
+        let name = r.g.ast.text_of(at).to_owned()
+        return .Wait(import_frame(f.ctx, at, name))
+    }
+    if f.missing != 0 {
+        f.visited = true
+        return .Later(.Members)
+    }
+    f.at = 1
+    for i in 0..count {
+        if f.ids[i] != ABSENT_IMPORT && r.contexts[f.ctx].imports[i].merge {
+            r.contexts[f.ctx].base = .Some(merge_import(mut r, f.ids[i], r.contexts[f.ctx].base))
         }
-        f.at += 1
     }
     finish_imports(mut r, f)
     own_overridden(mut r, f.ctx)
     let root = declare_root(mut r, f.ctx)
     start(mut r, f.ctx, root, s_always(), false)
-}
-
-// Adds the value of the import at `f.at`, merging it over the ones before.
-priv fn take_import(mut r: Run, mut f: Frame, value: u64) {
-    let entry = r.contexts[f.ctx].imports[f.at]
-    f.ids.push(value)
-    if entry.merge {
-        r.contexts[f.ctx].base = .Some(merge_import(mut r, value, r.contexts[f.ctx].base))
-    }
 }
 
 // Makes the value of `${imports}`.
@@ -2102,7 +2174,7 @@ priv fn reserved_key(key: str) -> bool {
 
 priv fn begin_environment(mut r: Run, ctx: u64) {
     let imported_as = r.contexts[ctx].imported_as.clone()
-    r.imports.insert(move imported_as, Imported { evaluating: true, value: .None })
+    r.imports.insert(move imported_as, Imported { ctx, evaluating: true, value: .None })
     let context_def = named_def(mut r, "context")
     let context_json = r.contexts[ctx].context_json.clone()
     let context_value = read_values(mut r, context_json, context_def, nothing_marked(), false)
@@ -2193,6 +2265,32 @@ pub fn evaluate_environment(source: str, name: str, environments: std.json.Value
 
 /// `evaluate_environment` with imports from the host's `Environments`.
 pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers, Environments } {
+    provide { InOrder } { completed(attempt(source, name, context, mode, false), name, mode) }
+}
+
+/// `evaluate_with_loader`, making calls that do not depend on each other at the same time. Rotating makes
+/// one call after the other.
+pub fn evaluate_overlapping(source: str, name: str, context: std.json.Value, mode: EvalMode) -> Outcome needs { Providers, Environments, Deferred } {
+    // Without a name, `context.rootEnvironment` of an environment is that of the import it was first loaded for.
+    let overlapping = !mode.rotate && !name.is_empty() && name != "<yaml>"
+    {
+        let first = attempt(source, name, context, mode, overlapping)
+        if !first.r.later.stuck && (first.r.later.branches.len() <= 1 || first.r.diags.is_empty()) { return completed(move first, name, mode) }
+    }
+    // Nothing is left of the first one by now.
+    Deferred.restart()
+    completed(attempt(source, name, context, mode, false), name, mode)
+}
+
+// An evaluation before anything is exported. `value` is none if it was not begun, and `ctx` its context.
+struct Attempt {
+    r: Run,
+    value: Option<u64>,
+    ctx: u64,
+    load_diags: Vec<Diag>,
+}
+
+priv fn attempt(source: str, name: str, context: std.json.Value, mode: EvalMode, overlapping: bool) -> Attempt needs { Providers, Environments, Deferred } {
     let schemas = Vec.new<SchemaNode>()
     schemas.push(.Json(s_always()))
     let g = Graph { ast: Ast.new(), exprs: Vec.new<Expr>(), values: Vec.new<Value>(), schemas: move schemas, output: mode.max_output }
@@ -2201,7 +2299,7 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
         context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
         patches: Vec.new<Patch>(), rotated: Map.new<str, Option<str>>(),
-        budget: mode.budget, depth: 0, max_depth: mode.max_depth,
+        budget: mode.budget, depth: 0, max_depth: mode.max_depth, later: new_later(overlapping),
     }
     let rotating = mode.rotate
     if mode.rotate {
@@ -2234,6 +2332,11 @@ pub fn evaluate_with_loader(source: str, name: str, context: std.json.Value, mod
             value = .Some(run(mut r, ctx))
         }
     }
+    Attempt { r: move r, value, ctx, load_diags: move load_diags }
+}
+
+priv fn completed(move attempt: Attempt, name: str, mode: EvalMode) -> Outcome {
+    let Attempt { r, value, ctx, load_diags } = move attempt
     let root = 0u64
     let my_context = 0u64
     if value.is_some() {

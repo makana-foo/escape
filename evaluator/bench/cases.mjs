@@ -15,6 +15,9 @@ const strict = (size) => {
   return { type: "object", properties, required: names };
 };
 
+// A secret that `flip` decrypts.
+const sealed = "ZXNjeAAAAAHhrfPl4/Ll9K324ez15a3v5q3h7q3p7fDv8vSOnJpm";
+
 const shapes = {
   tiny: () => ({ yaml: "values: {a: ok}\n" }),
   // An import, a provider and a secret, as most definitions have.
@@ -43,6 +46,14 @@ const shapes = {
     yaml: `imports: [${lines(size, (i) => `p/e${i}, `)}]\nvalues: {x: 1}\n`,
     imports: environments(size, (i) => `values: {v${i}: 1}\n`),
   }),
+  // The same, where each logs in to a provider and has a secret.
+  logins: (size) => ({
+    yaml: `imports: [${lines(size, (i) => `p/e${i}, `)}]\nvalues: {x: 1}\n`,
+    imports: environments(
+      size,
+      (i) => `values:\n  login${i}: {fn::open::any: {role: reader}}\n  key${i}: {fn::secret: {ciphertext: ${sealed}}}\n`,
+    ),
+  }),
   // The inputs of a provider with a schema.
   inputs: (size) => ({
     yaml: `values:\n  a:\n    fn::open::strict:\n${lines(size, (i) => `      ${key(i)}: v\n`)}`,
@@ -67,6 +78,8 @@ export const cases = Object.fromEntries(
     warm("copies", 100),
     { group: "waits", shape: "secrets", size: 10, wait: 5 },
     { group: "waits", shape: "import-list", size: 10, wait: 5 },
+    { group: "waits", shape: "logins", size: 10, wait: 5 },
+    { group: "waits", shape: "import-chain", size: 5, wait: 5 },
     ...growth("generated", 50, 100, 400),
     ...growth("copies", 30, 60, 120),
     ...growth("import-chain", 40, 80, 160),

@@ -1,0 +1,257 @@
+namespace escape
+
+// Evaluating while the host works. An expression that waits for a provider or a secret is set aside with
+// what waits for it, up to the object or list around them, which goes on with its other members, or up to
+// the environment that imports theirs, which goes on with its other imports. Only when nothing is left to do does the evaluation wait, for whichever answer comes first. So calls that do not
+// depend on each other overlap, and each is made only once the evaluation gets to it.
+//
+// What an environment evaluates to does not depend on the order of the answers, but the order of its
+// diagnostics can, and so can what a cycle is reported at. An evaluation that set something aside and has
+// diagnostics is therefore done again in order. By then the host has answered most of its calls.
+
+/// Makes calls of `Providers` and `Environments` without waiting for them. A ticket stands for an answer.
+pub service Deferred {
+    /// Asks whether an environment may be imported and, if it may and is not loaded already, loads it.
+    fn import(importer: str, name: str, is_root: bool) -> u64
+    fn schema(name: str) -> u64
+    fn open(name: str, inputs: ProviderValue, context: std.json.Value) -> u64
+    fn decrypt(environment: str, ciphertext: [u8]) -> u64
+    /// Waits for the next answer and returns its ticket, each only once.
+    fn settled() -> u64
+    /// First whether the import is allowed. Its definition is asked for next, if that is not known already.
+    fn authorized(ticket: u64) -> () fails { LoadError }
+    fn definition(ticket: u64, name: str) -> Definition fails { LoadError }
+    fn schema_of(ticket: u64, name: str) -> ProviderSchema fails { ProviderError }
+    fn opened(ticket: u64, name: str) -> ProviderValue fails { ProviderError }
+    fn decrypted(ticket: u64) -> std.bytes.Bytes fails { SecretHostError }
+    /// The evaluation begins again. It makes the same calls in order, whose answers should be used again.
+    fn restart() -> ()
+}
+
+// For evaluations that wait for each call, which use none of it.
+priv layer InOrder: Deferred {
+    fn import(_importer: str, _name: str, _is_root: bool) -> u64 { 0 }
+    fn schema(_name: str) -> u64 { 0 }
+    fn open(_name: str, _inputs: ProviderValue, _context: std.json.Value) -> u64 { 0 }
+    fn decrypt(_environment: str, _ciphertext: [u8]) -> u64 { 0 }
+    fn settled() -> u64 { 0 }
+    fn authorized(_ticket: u64) -> () fails { LoadError } { fail LoadError { message: "no answer" } }
+    fn definition(_ticket: u64, _name: str) -> Definition fails { LoadError } { fail LoadError { message: "no answer" } }
+    fn schema_of(_ticket: u64, _name: str) -> ProviderSchema fails { ProviderError } { fail ProviderError { message: "no answer" } }
+    fn opened(_ticket: u64, _name: str) -> ProviderValue fails { ProviderError } { fail ProviderError { message: "no answer" } }
+    fn decrypted(_ticket: u64) -> std.bytes.Bytes fails { SecretHostError } { fail SecretHostError { message: "no answer" } }
+    fn restart() -> () { () }
+}
+
+// What frames that are set aside wait for.
+@derive(Copy)
+enum Awaited {
+    Answer(u64),
+    // What others, which are set aside, are evaluating.
+    Value(u64),
+    // The members or imports of its last frame that are set aside on their own.
+    Members,
+}
+
+// Frames that wait for each other, the last one for something else.
+struct Branch {
+    frames: Vec<Frame> = [],
+    // What the last frame waited for.
+    found: Option<u64> = .None,
+    // What goes on without it, and the place of its value there.
+    parent: Option<u64> = .None,
+    place: u64 = 0,
+    // How many frames wait for the first one.
+    depth: u64 = 0,
+}
+
+// What is set aside.
+struct Later {
+    // Whether to set anything aside. Rotating does not, as each step of it has an effect.
+    enabled: bool = false,
+    // Whether this has come to where only an evaluation in order can tell what depends on what.
+    stuck: bool = false,
+    // The frames that wait for the one being taken on, which evaluates `running`, and the branch they are.
+    waiting: Vec<Frame> = [],
+    running: u64 = 0,
+    current: u64 = 0,
+    branches: Vec<Branch> = [],
+    // Branches that can go on.
+    ready: std.VecDeque<u64>,
+    answers: Map<u64, u64>,
+    values: Map<u64, Vec<u64>>,
+    // The branch with the frame that went on without some of its members or imports, by what it evaluates.
+    holders: Map<u64, u64>,
+}
+
+priv fn new_later(enabled: bool) -> Later {
+    Later { enabled, ready: std.VecDeque.new<u64>(), answers: Map.new<u64, u64>(), values: Map.new<u64, Vec<u64>>(), holders: Map.new<u64, u64>() }
+}
+
+// The place of a value that is not there yet.
+priv const MISSING: u64 = std.u64.MAX - 1
+
+// What a frame evaluates, which is an expression, a context from here on, or nothing by itself.
+priv const ENVIRONMENT: u64 = 1u64 << 62
+priv const NOTHING: u64 = std.u64.MAX
+
+priv fn subject(f: Frame) -> u64 {
+    match f.role {
+        .Expression => f.x,
+        .Environment => ENVIRONMENT + f.ctx,
+        .Import | .Reference => NOTHING,
+    }
+}
+
+// Whether a frame can go on without the one that waits above it.
+priv fn can_split(f: Frame) -> bool {
+    match f.role {
+        .Expression => f.kind is .Array | .Object,
+        .Environment => f.at == 0,
+        .Import | .Reference => false,
+    }
+}
+
+// Evaluates an environment.
+priv fn run(mut r: Run, ctx: u64) -> u64 needs { Providers, Environments, Deferred } {
+    r.later.branches.push(Branch {})
+    let frame = Frame { ctx, role: .Environment }
+    let found: Option<u64> = .None
+    loop {
+        r.depth = r.later.branches[r.later.current].depth + r.later.waiting.len() + 1
+        r.later.running = subject(frame)
+        match resume(mut r, mut frame, found) {
+            .Wait(next) => {
+                r.later.waiting.push(std.mem.replace(mut frame, move next))
+                found = .None
+            },
+            .Done(value) => {
+                match frame.role {
+                    .Expression => { let _ = finish(mut r, frame.x, value, frame.rotate_only) },
+                    .Environment => finish_environment(mut r, frame.ctx, value),
+                    .Import | .Reference => (),
+                }
+                if r.later.values.len() != 0 { value_made(mut r.later, subject(frame), value) }
+                found = .Some(value)
+                frame = r.later.waiting.pop() ?? {
+                    let parent = r.later.branches[r.later.current].parent ?? { return value }
+                    member_made(mut r.later, parent, r.later.branches[r.later.current].place, value)
+                    found = next_branch(mut r)
+                    r.later.waiting.pop() ?? { return value }
+                }
+            },
+            .Later(awaited) => {
+                r.later.waiting.push(move frame)
+                if set_aside(mut r, awaited) { found = .None } else { found = next_branch(mut r) }
+                frame = r.later.waiting.pop() ?? { return 0 }
+            },
+        }
+        if r.later.stuck { return 0 }
+    }
+}
+
+// Sets aside the frames that cannot go on. If one among them can, it stays with those that wait for it, and
+// this is true.
+priv fn set_aside(mut r: Run, awaited: Awaited) -> bool {
+    let last = r.later.waiting.len() - 1
+    let parent = last
+    let splits = false
+    while parent > 0 && !splits {
+        parent -= 1
+        splits = can_split(r.later.waiting[parent])
+    }
+    let branch = r.later.current
+    if splits {
+        branch = r.later.branches.len()
+        let place = r.later.waiting[parent].ids.len()
+        let depth = r.later.branches[r.later.current].depth + parent + 1
+        r.later.waiting[parent].ids.push(MISSING)
+        r.later.waiting[parent].missing += 1
+        r.later.branches.push(Branch { parent: .Some(subject(r.later.waiting[parent])), place, depth })
+        let frames = Vec.with_capacity<Frame>(last - parent)
+        while r.later.waiting.len() > parent + 1 { frames.push(r.later.waiting.pop() ?? Frame { ctx: 0 }) }
+        while frames.len() != 0 { r.later.branches[branch].frames.push(frames.pop() ?? Frame { ctx: 0 }) }
+    } else {
+        r.later.branches[branch].frames = std.mem.take(mut r.later.waiting)
+    }
+    for i in 0..r.later.branches[branch].frames.len() {
+        if r.later.branches[branch].frames[i].missing != 0 { r.later.holders.insert(subject(r.later.branches[branch].frames[i]), branch) }
+    }
+    match awaited {
+        .Answer(ticket) => { r.later.answers.insert(ticket, branch) },
+        .Value(x) => {
+            let others = r.later.values.remove(x) ?? []
+            others.push(branch)
+            r.later.values.insert(x, move others)
+        },
+        .Members => (),
+    }
+    splits
+}
+
+// Goes on with a branch that can, waiting for an answer if there is none. Returns what it waited for.
+priv fn next_branch(mut r: Run) -> Option<u64> needs { Deferred } {
+    let branch = r.later.ready.pop_front() ?? {
+        if r.later.answers.len() == 0 {
+            // All that is left waits for each other.
+            r.later.stuck = true
+            return .None
+        }
+        let ticket = Deferred.settled()
+        r.later.answers.remove(ticket) ?? {
+            r.later.stuck = true
+            return .None
+        }
+    }
+    r.later.current = branch
+    r.later.waiting = std.mem.take(mut r.later.branches[branch].frames)
+    let found = r.later.branches[branch].found
+    r.later.branches[branch].found = .None
+    found
+}
+
+// Gives a frame the member or import that was set aside from it.
+priv fn member_made(mut later: Later, parent: u64, place: u64, value: u64) {
+    let branch = later.holders.lookup(parent) ?? {
+        later.stuck = true
+        return
+    }
+    let at = later.branches[branch].frames.len()
+    while at > 0 {
+        at -= 1
+        if subject(later.branches[branch].frames[at]) == parent { break }
+    }
+    later.branches[branch].frames[at].ids[place] = value
+    later.branches[branch].frames[at].missing -= 1
+    if later.branches[branch].frames[at].missing != 0 { return }
+    let _ = later.holders.remove(parent)
+    // Otherwise it waits for a member that is not set aside on its own, or has others to go on with.
+    if at + 1 == later.branches[branch].frames.len() && later.branches[branch].frames[at].visited { later.ready.push_back(branch) }
+}
+
+priv fn value_made(mut later: Later, x: u64, value: u64) {
+    let branches = later.values.remove(x) ?? return
+    for branch in branches {
+        later.branches[branch].found = .Some(value)
+        later.ready.push_back(branch)
+    }
+}
+
+// Whether what is being evaluated is part of evaluating `x`, and so cannot wait for it.
+priv fn is_part_of(later: Later, x: u64) -> bool {
+    if later.running == x || holds(later.waiting, x, later.waiting.len()) { return true }
+    let parent = later.branches[later.current].parent
+    while parent is .Some(holder) {
+        if holder == x { return true }
+        let branch = later.holders.lookup(holder) ?? { return false }
+        let count = later.branches[branch].frames.len()
+        if holds(later.branches[branch].frames, x, count) { return true }
+        parent = later.branches[branch].parent
+    }
+    false
+}
+
+priv fn holds(frames: Vec<Frame>, x: u64, count: u64) -> bool {
+    for i in 0..count { if subject(frames[i]) == x { return true } }
+    false
+}

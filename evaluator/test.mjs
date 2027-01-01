@@ -936,3 +936,156 @@ test("a crash after a rotation leaves the new state with the host", async () => 
   assert.deepEqual([...stored.keys()], ["a"]);
   assert.equal((await open("values: {a: ok}\n")).properties.a.value, "ok");
 });
+
+// A host that answers only once nothing more is asked of it, and so counts the rounds that it takes.
+function rounds(overrides) {
+  const asked = [];
+  let waiting = [];
+  const answerLater = (name, answer) => (...given) =>
+    new Promise((resolve, reject) => {
+      asked.push([name, ...given]);
+      waiting.push(() => answer(...given).then(resolve, reject));
+      if (waiting.length === 1) setTimeout(next, 2);
+    });
+  let count = 0;
+  let most = 0;
+  function next() {
+    const answered = waiting;
+    waiting = [];
+    count += 1;
+    most = Math.max(most, answered.length);
+    for (const answer of answered) answer();
+  }
+  const counted = Object.entries(host(overrides)).map(([name, answer]) => [
+    name,
+    answerLater(name, answer),
+  ]);
+  return { host: Object.fromEntries(counted), asked, count: () => count, most: () => most };
+}
+const provider = { inputs: true, outputs: true, open: async (inputs) => `{"value": ${inputs}}` };
+const sealedFor = (environment, text) =>
+  evaluator.encryptSecrets(environment, text, secrets).then(({ yaml }) => yaml);
+
+test("calls that do not depend on each other overlap", async () => {
+  const list = Array.from({ length: 10 }, (_, i) => `  s${i}: {fn::secret: v${i}}\n`).join("");
+  const sealing = rounds();
+  const sealed = await evaluator.encryptSecrets("p/root", `values:\n${list}`, sealing.host);
+  assert.deepEqual([sealing.count(), sealing.most()], [1, 10]);
+  const opening = rounds();
+  const opened = await evaluator.open(request(sealed.yaml), opening.host);
+  assert.equal(JSON.parse(opened.environment).properties.s9.value, "v9");
+  assert.deepEqual([opening.count(), opening.most()], [1, 10]);
+  const unsealing = rounds();
+  const { yaml } = await evaluator.decryptSecrets("p/root", sealed.yaml, unsealing.host);
+  assert.match(yaml, /s9: {fn::secret: v9}/);
+  assert.deepEqual([unsealing.count(), unsealing.most()], [1, 10]);
+});
+
+test("imports side by side take as long as one", async () => {
+  const definitions = { "p/shared": "values: {shared: {fn::open::p: {x: 1}}}\n" };
+  for (let i = 0; i < 5; i++)
+    definitions[`p/${i}`] = await sealedFor(
+      `p/${i}`,
+      `imports: [p/shared]\nvalues:\n  s${i}: {fn::secret: v${i}}\n  last: ${i}\n`,
+    );
+  const calls = rounds({
+    loadEnvironment: environments(definitions),
+    loadProvider: async () => provider,
+  });
+  const yaml = `imports: [${Object.keys(definitions).join(", ")}]\n`;
+  const { environment, diagnostics } = await evaluator.open(request(yaml), calls.host);
+  assert.deepEqual(diagnostics, []);
+  const { properties } = JSON.parse(environment);
+  assert.equal(properties.last.value, 4);
+  assert.equal(properties.s3.value, "v3");
+  // Authorize and load the imports, then the one they share while its provider is loaded and opened, and
+  // last their own secrets.
+  assert.ok(calls.count() <= 7, `${calls.count()} rounds`);
+  const loads = calls.asked.filter(([name]) => name === "loadEnvironment").map(([, name]) => name);
+  assert.deepEqual(loads.sort(), Object.keys(definitions).sort());
+  const authorized = calls.asked.filter(([name]) => name === "authorizeImport");
+  assert.equal(authorized.length, 11);
+  assert.equal(calls.asked.filter(([name]) => name === "loadProvider").length, 1);
+});
+
+test("an evaluation with diagnostics reports them in order and asks for nothing twice", async () => {
+  const definitions = {
+    "p/a": "values: {a: {fn::open::slow: {}}}\n",
+    "p/b": "values: {b: {fn::open::fast: {}}}\n",
+  };
+  const asked = [];
+  const waits = { slow: 10, fast: 0 };
+  const result = await open(
+    "imports: [p/a, p/refused, p/b, p/missing]\n",
+    {
+      authorizeImport: async (_, name) => {
+        asked.push(`authorize ${name}`);
+        if (name === "p/refused") throw new Error("refused");
+      },
+      loadEnvironment: async (name) => {
+        asked.push(`load ${name}`);
+        return environments(definitions)(name);
+      },
+      loadProvider: async (name) => ({
+        ...provider,
+        open: async () => {
+          asked.push(`open ${name}`);
+          await new Promise((resolve) => setTimeout(resolve, waits[name]));
+          throw new Error(`${name} failed`);
+        },
+      }),
+    },
+  );
+  assert.deepEqual(
+    result.diagnostics.map(({ summary }) => summary),
+    ["slow failed", "refused", "fast failed", "environment 'p/missing' not found"],
+  );
+  assert.deepEqual(asked.sort(), [
+    "authorize p/a",
+    "authorize p/b",
+    "authorize p/missing",
+    "authorize p/refused",
+    "load p/a",
+    "load p/b",
+    "load p/missing",
+    "open fast",
+    "open slow",
+  ]);
+});
+
+test("a host that rejects with nothing, or after the operation, is no success and no crash", async () => {
+  const unhandled = [];
+  const note = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", note);
+  const sealed = await sealedFor("p/root", "values:\n  a: {fn::secret: x}\n  b: {fn::secret: y}\n");
+  const nothing = await open(sealed, { decrypt: () => Promise.reject() });
+  assert.equal(summaries(nothing), "decrypting: undefined\ndecrypting: undefined");
+  // The first failure ends the operation, while the other call is still running.
+  let calls = 0;
+  const decrypt = async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, calls * 5 - 5));
+    throw new Error("no key");
+  };
+  await assert.rejects(evaluator.decryptSecrets("p/root", sealed, { ...secrets, decrypt }), /no key/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  process.off("unhandledRejection", note);
+  assert.equal(calls, 2);
+  assert.deepEqual(unhandled, []);
+});
+
+test("secrets that are not text and differ are not confused when an evaluation begins again", async () => {
+  // Neither ciphertext is UTF-8, and both would read as the same text.
+  const keys = new Map([[255, "first"], [254, "second"]]);
+  let next = 255;
+  const binary = {
+    encrypt: async () => new Uint8Array(40).fill(next--),
+    decrypt: async (_, ciphertext) => encoder.encode(keys.get(ciphertext[0])),
+  };
+  const source = "values:\n  a: {fn::secret: first}\n  b: {fn::secret: second}\n  c: ${missing}\n";
+  const { yaml } = await evaluator.encryptSecrets("p/root", source, binary);
+  const result = await open(yaml, binary);
+  assert.equal(result.diagnostics.length, 1);
+  assert.equal(result.properties.a.value, "first");
+  assert.equal(result.properties.b.value, "second");
+});

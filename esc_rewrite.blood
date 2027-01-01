@@ -159,6 +159,10 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
     let known = Map.new<str, str>()
     for call in calls {
         let id = tree.child(call.mapping, 1)
+        if tree.nodes[id].kind == .Str { Providers.expect_encrypt(environment, std.bytes.of_str(tree.value(id))) }
+    }
+    for call in calls {
+        let id = tree.child(call.mapping, 1)
         let argument = tree.nodes[id]
         if argument.kind != .Str { continue }
         let sealed = try { Providers.encrypt(environment, std.bytes.of_str(tree.value(id)))? } catch {
@@ -185,6 +189,13 @@ pub fn encrypt_secrets(source: str, environment: str) -> str needs { Providers }
     checked(tree, apply_edits(first_document(source, tree), edits), known)?
 }
 
+// The ciphertext of a call to decrypt. Upstream only decrypts below `values`.
+priv fn ciphertext_of(tree: YamlTree, call: SecretCall) -> Option<u64> {
+    if !call.in_values { return .None }
+    let field = sole_member(tree, tree.child(call.mapping, 1), "ciphertext") ?? { return .None }
+    if tree.nodes[field].kind == .Str { .Some(field) } else { .None }
+}
+
 pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers } fails { RewriteError } {
     let tree = parsed_secrets(source)?
     let calls = Vec.new<SecretCall>()
@@ -192,11 +203,14 @@ pub fn decrypt_secrets(source: str, environment: str) -> str needs { Providers }
     let edits = Vec.new<Edit>()
     let known = Map.new<str, str>()
     for call in calls {
-        // Upstream only decrypts below `values`.
-        if !call.in_values { continue }
+        let field = ciphertext_of(tree, call) ?? continue
+        // Nothing after one that is invalid is decrypted.
+        let payload = decode_ciphertext(tree.value(field)) ?? break
+        Providers.expect_decrypt(environment, payload.view_of())
+    }
+    for call in calls {
+        let field = ciphertext_of(tree, call) ?? continue
         let id = tree.child(call.mapping, 1)
-        let field = sole_member(tree, id, "ciphertext") ?? continue
-        if tree.nodes[field].kind != .Str { continue }
         let cipher = tree.value(field).to_owned()
         let payload = try { decode_ciphertext(cipher)? } catch {
             e => {

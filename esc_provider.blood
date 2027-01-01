@@ -106,6 +106,9 @@ pub service Providers default NoProviders {
     fn open(name: str, inputs: ProviderValue, context: std.json.Value) -> ProviderValue fails { ProviderError }
     fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
     fn encrypt(environment: str, plaintext: [u8]) -> std.bytes.Bytes fails { SecretHostError }
+    // Announces calls of `encrypt` and `decrypt`, which a host can begin before they are made.
+    fn expect_encrypt(_environment: str, _plaintext: [u8]) -> () { () }
+    fn expect_decrypt(_environment: str, _ciphertext: [u8]) -> () { () }
     fn rotator(name: str) -> RotatorSchema fails { ProviderError }
     // `path` is where the rotator is in its definition, as in `EvalMode.rotate_paths`. `state` is null
     // when the definition has none. Returns the outputs.

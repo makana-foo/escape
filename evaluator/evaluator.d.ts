@@ -1,5 +1,7 @@
-/** Calls the evaluator makes while it evaluates. A rejection becomes an error diagnostic at the
- * expression that needed the call, with the error's message: never put a secret in one. */
+/** Calls the evaluator makes while it evaluates. Those that do not depend on each other overlap and can
+ * be answered in any order, but for those of `rotate`, which makes one after the other. A rejection
+ * becomes an error diagnostic at the expression that needed the call, with the error's message: never put
+ * a secret in one. */
 export interface Host extends SecretHost {
   /** The definition of an imported environment. `name` is the name it is evaluated under, which can
    * differ from the imported one, for example after resolving a version. */
@@ -14,7 +16,7 @@ export interface Host extends SecretHost {
 }
 
 /** The secrets of the environment with the given name: the request's, or one `loadEnvironment` named.
- * Both return a `Uint8Array`. WebCrypto returns an `ArrayBuffer`, which is refused: wrap it. */
+ * An operation asks for all that it can at once. Both return a `Uint8Array`. WebCrypto returns an `ArrayBuffer`, which is refused: wrap it. */
 export interface SecretHost {
   encrypt(environment: string, plaintext: Uint8Array): Promise<Uint8Array>;
   decrypt(environment: string, ciphertext: Uint8Array): Promise<Uint8Array>;

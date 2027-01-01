@@ -45,7 +45,7 @@ Each operation parses the definition and every imported environment, evaluates i
 `esc.Environment` and its diagnostics as JSON. Both engines use Pulumi ESC's test providers and crypter and serve
 imports from memory. escape's fixture code is in [testing/fixture.blood](testing/fixture.blood).
 
-Native results compare native builds. WebAssembly (WASM) results compare the released [evaluator for JavaScript](evaluator/README.md) with a benchmark module of Pulumi ESC in the same version of Node. escape's time includes what a host pays for each operation: a new instance, the request and the result as JSON, and suspending for every import, provider, and decryption. Pulumi ESC's module evaluates again and again in one instance, with its fixtures compiled in. The WASI CLI is not measured.
+Native results compare native builds. WebAssembly (WASM) results compare the released [evaluator for JavaScript](evaluator/README.md) with a benchmark module of Pulumi ESC in the same version of Node. escape's time includes what a host pays for each operation: a new instance, the request and the result as JSON, and suspending for imports, providers, and decryption. Pulumi ESC's module evaluates again and again in one instance, with its fixtures compiled in. The WASI CLI is not measured.
 
 | Result | How to read it |
 |---|---|
@@ -94,8 +94,10 @@ its results without saving them.
   three imports, two providers and three secrets. In `service+large`, 1% have 200 objects.
 - With clients, each asks again once it has an answer. With a rate, evaluations arrive at random whether others are done or
   not, and one that has to wait counts from when it was due. Those that have not begun at the end are unserved.
-- The latency is what an evaluation takes on top of the 1 to 10 ms that the host waits each time. `none` asks the host the
-  same and evaluates nothing, so it shows what the test itself takes.
+- The host takes 1 to 10 ms for each answer. The latency is what an evaluation takes on top of the least that it has to wait,
+  which is 12 ms with a provider and an import. escape asks for what does not depend on each other at the same time, and
+  Pulumi ESC for one after the other. `none` asks the host the same and evaluates nothing, so it shows what the test itself
+  takes.
 - Every answer is compared with that of an evaluation alone, and those with the other engine's.
 
 ## Workloads

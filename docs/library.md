@@ -8,6 +8,7 @@ Use the Blood package `escape` and the `escape` namespace. Pass a definition as 
 | --- | --- |
 | `evaluate_environment` | Evaluate, check, or rotate with imports from a JSON map of names to definitions. Returns an `Outcome` with the graph, diagnostics, and patches. |
 | `evaluate_with_loader` | Do the same with a host implementation of `Environments`. |
+| `evaluate_overlapping` | Do the same with a host implementation of `Deferred`, which works on several calls at the same time. |
 | `environment_json` | Serialize an `Outcome` as diagnostics and, when available, the `esc.Environment`, including values, expressions, schemas, traces, and execution context. |
 | `evaluated_environment_json` | Serialize only the `esc.Environment`. Returns `None` if no value was evaluated or the output exceeds `max_output`. |
 | `write_evaluated_environment` | Write the same to an `Output` in pieces of about 64 KiB, which takes less memory. Returns false where `evaluated_environment_json` returns `None`, possibly after writing some pieces. |
@@ -23,11 +24,13 @@ Implement [`Environments`](../esc_provider.blood) when imports need access contr
 
 Implement [`Providers`](../esc_provider.blood) to supply provider schemas and evaluation, rotator schemas and operations, and encryption and decryption. The default `NoProviders` supplies none of these. Use `ProviderValue` to pass JSON with secret and unknown paths, such as `a.b[0]`; unknown values hold `null`. Providers and rotators also receive the execution context, including `currentEnvironment` and `rootEnvironment`. Rotators return the new state to persist, which must be an object. If it is secret as a whole, `apply_patches` writes each member as a secret, with its name in plaintext.
 
+Implement [`Deferred`](../esc_later.blood) as well when the host's answers take long. An evaluation then goes on with what does not depend on an answer, and makes the calls it gets to. The result and its diagnostics are those of `evaluate_with_loader`, whatever the order of the answers. If there are diagnostics, the evaluation is done once more in order, for which `Deferred.restart` asks the host to use the answers it has again. Rotating makes one call after the other.
+
 Both rotator operations receive the rotator's property path in the definition of `currentEnvironment`. Use it in `rotate` to store the new state durably before returning it. The evaluation can still fail afterwards, when the old credential may be gone.
 
 `ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read or is not an `esc.Value` at some level, such as `{}` or a `secret` that is not a boolean. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
 
-Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. As in Pulumi ESC, encryption leaves an `fn::secret` as it is when its argument is not a string, as in `fn::secret: 12345`. `unencryptable_secrets` finds these; check it before storing an encrypted definition. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
+Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. They announce what they will ask for with `expect_encrypt` and `expect_decrypt`, so that a host can work on all of it at the same time. As in Pulumi ESC, encryption leaves an `fn::secret` as it is when its argument is not a string, as in `fn::secret: 12345`. `unencryptable_secrets` finds these; check it before storing an encrypted definition. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
 
 ## Set limits for untrusted definitions
 

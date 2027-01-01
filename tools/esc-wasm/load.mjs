@@ -138,15 +138,21 @@ const engines = {
       open: async ({ name }) => {
         const [tenant, kind] = name.split("/");
         const [imports, opens, secrets] = asked[kind];
-        for (let i = 0; i < imports; i++) {
-          await host.authorizeImport();
-          await host.loadEnvironment(`${tenant}/${["shared", "region", "app"][i]}`);
-        }
-        for (let i = 0; i < opens; i++) {
-          await host.loadProvider();
-          await test.open("{}");
-        }
-        for (let i = 0; i < secrets; i++) await host.decrypt("", new Uint8Array(8));
+        // At the same time where nothing depends on the other, as the least that an engine can wait.
+        const several = (count, ask) => Array.from({ length: count }, (_, i) => ask(i));
+        await Promise.all(
+          several(imports, async (i) => {
+            await host.authorizeImport();
+            await host.loadEnvironment(`${tenant}/${["shared", "region", "app"][i]}`);
+          }),
+        );
+        await Promise.all([
+          ...several(opens, async () => {
+            await host.loadProvider();
+            await test.open("{}");
+          }),
+          ...several(secrets, () => host.decrypt("", new Uint8Array(8))),
+        ]);
         return name;
       },
       memory: () => 0,
@@ -172,7 +178,9 @@ for (const [kind, definitions] of Object.entries(cases)) {
   }
   const count = (name) => (calls[name] - before[name]) / TENANTS;
   asked[kind] = [count("loadEnvironment"), count("open"), count("decrypt")];
-  const waits = count("loadEnvironment") * wait.environment + count("open") * wait.open + count("decrypt") * wait.decrypt;
+  // The least: no import has one of its own, and providers and secrets do not depend on each other.
+  const [imports, opens, secrets] = asked[kind];
+  const waits = (imports && wait.environment) + Math.max(opens && wait.open, secrets && wait.decrypt);
   for (const definition of definitions) definition.waits = waits;
 }
 
@@ -192,7 +200,7 @@ const next = () => {
   return cases[kind][Math.floor(random() * TENANTS)];
 };
 
-// Milliseconds that each took on top of what the host waits for it.
+// Milliseconds that each took on top of the least that the host makes it wait.
 let latencies = [];
 let current = 0;
 let most = 0;

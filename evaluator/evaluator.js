@@ -40,14 +40,17 @@ async function json(answer, name) {
   throw new TypeError(`${name} must return JSON text`);
 }
 
+const authorizeImport = 0;
+const loadEnvironment = 1;
+
 // The host's functions in the order in which evaluator.blood numbers them. Each gets two strings
 // around one block of bytes and returns text, bytes or nothing.
 function calls(host) {
   const providers = new Map();
   const rotators = new Map();
   // Every use of a name in one operation gets the same provider or rotator.
-  async function loaded(from, name, load) {
-    if (!from.has(name)) from.set(name, await load());
+  function loaded(from, name, load) {
+    if (!from.has(name)) from.set(name, load());
     return from.get(name);
   }
   return [
@@ -62,10 +65,12 @@ function calls(host) {
       const { inputs, outputs } = await loaded(providers, name, () => host.loadProvider(name));
       return JSON.stringify({ inputs, outputs });
     },
-    (name, inputs, context) => {
-      const opened = providers
-        .get(name)
-        .open(decoder.decode(inputs), executionContext(JSON.parse(context)));
+    async (name, inputs, context) => {
+      const provider = await providers.get(name);
+      const opened = provider.open(
+        decoder.decode(inputs),
+        executionContext(JSON.parse(context)),
+      );
       return json(opened, "open");
     },
     (environment, plaintext) => bytes(host.encrypt(environment, plaintext), "encrypt"),
@@ -78,24 +83,114 @@ function calls(host) {
         outputs: rotator.outputs,
       });
     },
-    (target, inputs, state) => {
+    async (target, inputs, state) => {
       const [name, path, context] = JSON.parse(target);
-      const opened = rotators
-        .get(name)
-        .open(decoder.decode(inputs), state, executionContext(context), path);
+      const rotator = await rotators.get(name);
+      const opened = rotator.open(decoder.decode(inputs), state, executionContext(context), path);
       return json(opened, "open");
     },
-    (target, inputs, state) => {
+    async (target, inputs, state) => {
       const [name, path, context] = JSON.parse(target);
-      const rotated = rotators
-        .get(name)
-        .rotate(decoder.decode(inputs), state || null, executionContext(context), path);
+      const rotator = await rotators.get(name);
+      const rotated = rotator.rotate(
+        decoder.decode(inputs),
+        state || null,
+        executionContext(context),
+        path,
+      );
       return json(rotated, "rotate");
     },
   ];
 }
 
 const toBytes = (answer) => (ArrayBuffer.isView(answer) ? answer : encoder.encode(answer ?? ""));
+
+const sameBytes = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+// The calls of one operation on the environment `root`. Most are begun before their answer is needed.
+function createCalls(host, root) {
+  const functions = calls(host);
+  // All calls, and those with an answer that is still to be asked for, by what they have in common.
+  const made = [];
+  let expected = new Map();
+  // The calls that load environments, of which each is loaded once. The root is there already.
+  const environments = new Map([[root, undefined]]);
+  // The answers by ticket, and the tickets in the order of their answers, of which `settled` has returned
+  // some.
+  const answers = [];
+  const ready = [];
+  let returned = 0;
+  let wake;
+
+  // `answer` never rejects, as an operation can end without asking for it.
+  function begin(id, a, b, c) {
+    const answer = (async () => {
+      try {
+        return { bytes: toBytes(await functions[id](a, b, c)) };
+      } catch (error) {
+        return { bytes: encoder.encode(message(error)), failed: true, error };
+      }
+    })();
+    const call = { id, a, b, c, answer };
+    made.push(call);
+    return call;
+  }
+  const kindOf = (id, a, c) => JSON.stringify([id, a, c]);
+  function expect(call) {
+    const kind = kindOf(call.id, call.a, call.c);
+    const others = expected.get(kind);
+    if (others) others.push(call);
+    else expected.set(kind, [call]);
+  }
+  function takeExpected(id, a, b, c) {
+    if (expected.size === 0) return undefined;
+    const found = expected.get(kindOf(id, a, c)) ?? [];
+    const at = found.findIndex((call) => sameBytes(call.b, b));
+    return at === -1 ? undefined : found.splice(at, 1)[0];
+  }
+  // Returns the ticket for the answer that `work` resolves to, and the `next` one if it has that.
+  function ticketFor(work) {
+    const ticket = answers.push(undefined) - 1;
+    work.then((answer) => {
+      answers[ticket] = answer;
+      ready.push(ticket);
+      wake?.();
+    });
+    return ticket;
+  }
+  async function authorizeAndLoad(importer, imported, isRoot) {
+    const authorized = await begin(authorizeImport, importer, imported, isRoot).answer;
+    // Only what may be imported is loaded.
+    if (authorized.failed) return authorized;
+    const name = decoder.decode(imported);
+    if (!environments.has(name)) environments.set(name, begin(loadEnvironment, name, new Uint8Array(0), ""));
+    return { ...authorized, next: await environments.get(name)?.answer };
+  }
+  return {
+    call: (id, a, b, c) => (takeExpected(id, a, b, c) ?? begin(id, a, b, c)).answer,
+    begin: (...asked) => ticketFor(begin(...asked).answer),
+    expect: (...asked) => expect(begin(...asked)),
+    import: (...asked) => ticketFor(authorizeAndLoad(...asked)),
+    settled() {
+      if (returned < ready.length) return ready[returned++];
+      return new Promise((resolve) => {
+        wake = () => {
+          wake = undefined;
+          resolve(ready[returned++]);
+        };
+      });
+    },
+    answer(ticket) {
+      const answer = answers[ticket];
+      answers[ticket] = answer.next;
+      return answer;
+    },
+    restart() {
+      expected = new Map();
+      made.forEach(expect);
+    },
+  };
+}
 
 // An instance of the module. It is suspended while the host works, and nothing else may enter it then.
 function instantiate(module) {
@@ -106,25 +201,29 @@ function instantiate(module) {
     new Uint8Array(exports.memory.buffer, pointer >>> 0, length >>> 0);
   const text = (pointer, length) => decoder.decode(view(pointer, length));
 
-  async function call(id, a, aLength, b, bLength, c, cLength) {
-    try {
-      operation.answer = toBytes(
-        await operation.functions[id](
-          text(a, aLength),
-          view(b, bLength).slice(),
-          text(c, cLength),
-        ),
-      );
-      return operation.answer.length;
-    } catch (error) {
-      operation.failure = error;
-      operation.answer = encoder.encode(message(error));
-      return -1 - operation.answer.length;
-    }
+  // Keeps an answer for `esc_take` and returns its length, as evaluator.blood describes it.
+  function answered({ bytes, failed, error }) {
+    operation.answer = bytes;
+    if (!failed) return bytes.length;
+    operation.failure = error;
+    return -1 - bytes.length;
   }
+  const given = (a, aLength, b, bLength, c, cLength) => [
+    text(a, aLength),
+    view(b, bLength).slice(),
+    text(c, cLength),
+  ];
   const { exports } = new WebAssembly.Instance(module, {
     env: {
-      esc_call: new WebAssembly.Suspending(call),
+      esc_call: new WebAssembly.Suspending(async (id, ...block) =>
+        answered(await operation.calls.call(id, ...given(...block))),
+      ),
+      esc_begin: (id, ...block) => operation.calls.begin(id, ...given(...block)),
+      esc_settled: new WebAssembly.Suspending(() => operation.calls.settled()),
+      esc_answer: (ticket) => answered(operation.calls.answer(ticket)),
+      esc_expect: (id, ...block) => operation.calls.expect(id, ...given(...block)),
+      esc_import: (...block) => operation.calls.import(...given(...block)),
+      esc_restart: () => operation.calls.restart(),
       esc_take: (pointer, length) => view(pointer, length).set(operation.answer),
       esc_rotation: (rotators, rotatorsLength, yaml, yamlLength) => {
         operation.rotation = {
@@ -150,8 +249,8 @@ function instantiate(module) {
 
   return {
     size: () => exports.memory.buffer.byteLength,
-    async run(number, request, host) {
-      operation = { functions: calls(host), answer: request, pieces: [] };
+    async run(number, request, root, host) {
+      operation = { calls: createCalls(host, root), answer: request, pieces: [] };
       await start(number, request.length);
       const { reply, rotation, failure } = operation;
       operation = undefined;
@@ -190,7 +289,7 @@ function createRunner(module) {
     let ended;
     try {
       const instance = take();
-      ended = await instance.run(operations[operation], encoded, host);
+      ended = await instance.run(operations[operation], encoded, request.name, host);
       // One that failed is not used again.
       giveBack(instance);
     } catch (error) {

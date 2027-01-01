@@ -935,7 +935,7 @@ struct LoadResult {
     // Of what the definitions evaluate to, and how often each asks the host.
     digest: str, asked: str,
     completed: u64, wrong: u64, unserved: u64, per_second: f64,
-    // Milliseconds on top of what the host waits for.
+    // Milliseconds on top of the least that the host makes an evaluation wait.
     p50: f64, p95: f64, p99: f64,
     cpu_ms: f64, busy: f64, most_at_once: u64, made: u64, memory: u64, resident: u64,
 }

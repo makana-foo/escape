@@ -6,6 +6,18 @@ extern service Js {
     // Calls the host and suspends the module until it answers. Returns the length of the answer or,
     // for an error, -1 minus the length of its message.
     fn call(operation: u32, a: [u8], b: [u8], c: [u8]) -> i32 = "esc_call"
+    // Calls the host without waiting for it. Returns a ticket for the answer.
+    fn begin(operation: u32, a: [u8], b: [u8], c: [u8]) -> u32 = "esc_begin"
+    // Suspends the module until the next call that was begun is answered, and returns its ticket.
+    fn settled() -> u32 = "esc_settled"
+    // Begins what the same `call` is going to ask for.
+    fn expect(operation: u32, a: [u8], b: [u8], c: [u8]) -> () = "esc_expect"
+    // As `begin`, for authorizing and then loading an import.
+    fn import(importer: [u8], name: [u8], is_root: [u8]) -> u32 = "esc_import"
+    // As `call`, for a ticket that `settled` returned. That of an import has two answers.
+    fn answer(ticket: u32) -> i32 = "esc_answer"
+    // From now on, a call that was made already gets the answer it had.
+    fn restart() -> () = "esc_restart"
     // Copies the request, or the answer to the last call.
     fn take(mut out: [u8]) -> () = "esc_take"
     // A piece of the result, after those before.
@@ -47,7 +59,10 @@ priv fn taken(size: u64) -> std.bytes.Bytes needs { Js } {
 }
 
 priv fn ask(operation: u32, a: str, b: [u8], c: str) -> std.bytes.Bytes needs { Js } fails { HostError } {
-    let size = Js.call(operation, std.bytes.of_str(a), b, std.bytes.of_str(c))
+    answered(Js.call(operation, std.bytes.of_str(a), b, std.bytes.of_str(c)))?
+}
+
+priv fn answered(size: i32) -> std.bytes.Bytes needs { Js } fails { HostError } {
     if size < 0 {
         let message = taken((-(size + 1)).to_u64())
         fail HostError { message: std.text.from_utf8_lossy(message.view_of()) }
@@ -87,18 +102,31 @@ priv fn state_schema(schema: std.json.Value) -> std.json.Value {
     std.json.ObjectBuilder.finish(move accept)
 }
 
+priv fn provider_schema(name: str, answer: std.bytes.Bytes) -> escape.ProviderSchema fails { escape.ProviderError } {
+    let schemas = std.json.Value.parse_bytes(answer.view_of()) catch {
+        std.json.Bad { .. } => fail escape.ProviderError { message: "invalid schema of provider ${escape.go_quoted(name)}" },
+    }
+    escape.ProviderSchema {
+        inputs: schemas.get("inputs") ?? std.json.Value.Bool(true),
+        outputs: schemas.get("outputs") ?? std.json.Value.Bool(true),
+    }
+}
+
+priv fn provider_output(name: str, answer: std.bytes.Bytes) -> escape.ProviderValue fails { escape.ProviderError } {
+    // evaluator.js encodes every answer from a string, so only other callers could send bytes that are
+    // not UTF-8.
+    let output = std.text.from_utf8_lossy(answer.view_of())
+    escape.ProviderValue.from_esc_json(output) catch {
+        std.json.Bad { .. } => fail escape.ProviderError { message: "invalid output of provider ${escape.go_quoted(name)}" },
+    }
+}
+
 layer Host: escape.Providers needs { Js } {
     fn schema(name: str) -> escape.ProviderSchema fails { escape.ProviderError } {
         let answer = ask(LOAD_PROVIDER, name, [], "") catch {
             HostError { message } => fail escape.ProviderError { message: message.clone() },
         }
-        let schemas = std.json.Value.parse_bytes(answer.view_of()) catch {
-            std.json.Bad { .. } => fail escape.ProviderError { message: "invalid schema of provider ${escape.go_quoted(name)}" },
-        }
-        escape.ProviderSchema {
-            inputs: schemas.get("inputs") ?? std.json.Value.Bool(true),
-            outputs: schemas.get("outputs") ?? std.json.Value.Bool(true),
-        }
+        provider_schema(name, answer)?
     }
 
     fn open(name: str, inputs: escape.ProviderValue, context: std.json.Value) -> escape.ProviderValue fails { escape.ProviderError } {
@@ -106,12 +134,7 @@ layer Host: escape.Providers needs { Js } {
         let answer = ask(OPEN_PROVIDER, name, std.bytes.of_str(encoded), context.encode()) catch {
             HostError { message } => fail escape.ProviderError { message: message.clone() },
         }
-        // evaluator.js encodes every answer from a string, so only other callers could send bytes
-        // that are not UTF-8.
-        let output = std.text.from_utf8_lossy(answer.view_of())
-        escape.ProviderValue.from_esc_json(output) catch {
-            std.json.Bad { .. } => fail escape.ProviderError { message: "invalid output of provider ${escape.go_quoted(name)}" },
-        }
+        provider_output(name, answer)?
     }
 
     fn decrypt(environment: str, ciphertext: [u8]) -> std.bytes.Bytes fails { escape.SecretHostError } {
@@ -124,6 +147,14 @@ layer Host: escape.Providers needs { Js } {
         ask(ENCRYPT, environment, plaintext, "") catch {
             HostError { message } => fail escape.SecretHostError { message: message.clone() },
         }
+    }
+
+    fn expect_encrypt(environment: str, plaintext: [u8]) -> () {
+        Js.expect(ENCRYPT, std.bytes.of_str(environment), plaintext, [])
+    }
+
+    fn expect_decrypt(environment: str, ciphertext: [u8]) -> () {
+        Js.expect(DECRYPT, std.bytes.of_str(environment), ciphertext, [])
     }
 
     fn rotator(name: str) -> escape.RotatorSchema fails { escape.ProviderError } {
@@ -148,6 +179,16 @@ layer Host: escape.Providers needs { Js } {
     }
 }
 
+priv fn read_definition(name: str, answer: std.bytes.Bytes) -> escape.Definition fails { escape.LoadError } {
+    let loaded = std.json.Value.parse_bytes(answer.view_of()) ?? std.json.Value.Null
+    let resolved = (loaded.get("name") ?? std.json.Value.Null).as_str()
+    let yaml = (loaded.get("yaml") ?? std.json.Value.Null).as_str()
+    if resolved is .Some(resolved_name) && yaml is .Some(source) {
+        return escape.Definition { name: resolved_name.clone(), source: source.clone() }
+    }
+    fail escape.LoadError { message: "invalid definition of environment ${escape.go_quoted(name)}" }
+}
+
 layer Loader: escape.Environments needs { Js } {
     fn authorize_import(importer: str, name: str, is_root: bool) -> () fails { escape.LoadError } {
         let _ = ask(AUTHORIZE_IMPORT, importer, std.bytes.of_str(name), if is_root { "1" } else { "" }) catch {
@@ -159,14 +200,65 @@ layer Loader: escape.Environments needs { Js } {
         let answer = ask(LOAD_ENVIRONMENT, name, [], "") catch {
             HostError { message } => fail escape.LoadError { message: message.clone() },
         }
-        let loaded = std.json.Value.parse_bytes(answer.view_of()) ?? std.json.Value.Null
-        let resolved = (loaded.get("name") ?? std.json.Value.Null).as_str()
-        let yaml = (loaded.get("yaml") ?? std.json.Value.Null).as_str()
-        if resolved is .Some(resolved_name) && yaml is .Some(source) {
-            return escape.Definition { name: resolved_name.clone(), source: source.clone() }
-        }
-        fail escape.LoadError { message: "invalid definition of environment ${escape.go_quoted(name)}" }
+        read_definition(name, answer)?
     }
+}
+
+// The same calls, which `settled` has the answers of.
+layer Overlapping: escape.Deferred needs { Js } {
+    fn import(importer: str, name: str, is_root: bool) -> u64 {
+        let root = if is_root { "1" } else { "" }
+        Js.import(std.bytes.of_str(importer), std.bytes.of_str(name), std.bytes.of_str(root)).to_u64()
+    }
+
+    fn schema(name: str) -> u64 { Js.begin(LOAD_PROVIDER, std.bytes.of_str(name), [], []).to_u64() }
+
+    fn open(name: str, inputs: escape.ProviderValue, context: std.json.Value) -> u64 {
+        let encoded = inputs.members_to_esc_json()
+        let values = context.encode()
+        Js.begin(OPEN_PROVIDER, std.bytes.of_str(name), std.bytes.of_str(encoded), std.bytes.of_str(values)).to_u64()
+    }
+
+    fn decrypt(environment: str, ciphertext: [u8]) -> u64 {
+        Js.begin(DECRYPT, std.bytes.of_str(environment), ciphertext, []).to_u64()
+    }
+
+    fn settled() -> u64 { Js.settled().to_u64() }
+
+    fn authorized(ticket: u64) -> () fails { escape.LoadError } {
+        let _ = answered(Js.answer(ticket.to_u32())) catch {
+            HostError { message } => fail escape.LoadError { message: message.clone() },
+        }
+    }
+
+    fn definition(ticket: u64, name: str) -> escape.Definition fails { escape.LoadError } {
+        let answer = answered(Js.answer(ticket.to_u32())) catch {
+            HostError { message } => fail escape.LoadError { message: message.clone() },
+        }
+        read_definition(name, answer)?
+    }
+
+    fn schema_of(ticket: u64, name: str) -> escape.ProviderSchema fails { escape.ProviderError } {
+        let answer = answered(Js.answer(ticket.to_u32())) catch {
+            HostError { message } => fail escape.ProviderError { message: message.clone() },
+        }
+        provider_schema(name, answer)?
+    }
+
+    fn opened(ticket: u64, name: str) -> escape.ProviderValue fails { escape.ProviderError } {
+        let answer = answered(Js.answer(ticket.to_u32())) catch {
+            HostError { message } => fail escape.ProviderError { message: message.clone() },
+        }
+        provider_output(name, answer)?
+    }
+
+    fn decrypted(ticket: u64) -> std.bytes.Bytes fails { escape.SecretHostError } {
+        answered(Js.answer(ticket.to_u32())) catch {
+            HostError { message } => fail escape.SecretHostError { message: message.clone() },
+        }
+    }
+
+    fn restart() -> () { Js.restart() }
 }
 
 layer Pieces: escape.Output needs { Js } {
@@ -292,7 +384,7 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
         rotate: operation == ROTATE, rotate_paths: paths.clone(),
         stop_on_load_errors: true, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
     }
-    let run = provide { Host, Loader } { escape.evaluate_with_loader(yaml, name, context, mode) }
+    let run = provide { Host, Loader, Overlapping } { escape.evaluate_overlapping(yaml, name, context, mode) }
     let invalid = has_errors(run.load_diags)
     let diagnostics = std.json.Writer.new()
     diagnostics.begin_array()
