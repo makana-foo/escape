@@ -1,0 +1,251 @@
+namespace escape
+
+// Merging what an environment imports. Upstream copies each import with all that it is merged over, and
+// then changes the copy. In a chain of imports that takes time and memory that grow with the square of
+// its length. Here imports share the values that merging leaves as they are.
+//
+// Whether two values are the same object matters upstream: for the members of unknown values, for the
+// keys an object lists, and for the environment that ranges with no source name. So only values that
+// none of this applies to are shared. All others are copied, one key of an environment at a time.
+
+// Whether nobody can tell a value, with all in it and below it, from a copy of it.
+priv fn is_shareable(mut r: Run, value: u64) -> bool {
+    if r.g.values[value].shareable is .Some(known) { return known }
+    // For a cycle, which is never shared.
+    r.g.values[value].shareable = .Some(false)
+    if r.g.values[value].unknown || r.g.values[value].rotate_only || r.g.first_keys.contains(value)
+        || expr_span(r.g, r.g.values[value].def).is_none() { return false }
+    let parts = members_of(r.g, value)
+    if r.g.values[value].base is .Some(below) { parts.push(below) }
+    for part in parts { if !is_shareable(mut r, part) { return false } }
+    r.g.values[value].shareable = .Some(true)
+    true
+}
+
+priv fn members_of(g: Graph, value: u64) -> Vec<u64> {
+    match g.values[value].data {
+        .List(items) => items.clone(),
+        .Object { ids, .. } => ids.clone(),
+        _ => [],
+    }
+}
+
+priv fn keys_of(g: Graph, value: u64) -> Vec<str> { if g.values[value].data is .Object { keys, .. } { keys.clone() } else { [] } }
+
+// An environment's value and those it is merged over, if all of them are objects.
+priv fn environment_layers(g: Graph, value: u64) -> Option<Vec<u64>> {
+    let out = Vec.new<u64>()
+    let at = Option.Some(value)
+    while at is .Some(layer) {
+        if g.values[layer].unknown || !(g.values[layer].data is .Object { .. }) { return .None }
+        out.push(layer)
+        at = g.values[layer].base
+    }
+    .Some(move out)
+}
+
+// Another layer of an environment like `like`.
+priv fn new_layer(mut r: Run, like: u64, base: Option<u64>, schema: u64, move ids: Vec<u64>) -> u64 {
+    let keys = keys_of(r.g, like)
+    new_value(mut r, Value {
+        def: r.g.values[like].def, base, schema, secret: r.g.values[like].secret, final: r.g.values[like].final,
+        data: .Object { keys: move keys, ids: move ids },
+    })
+}
+
+// The environment with copies of what it shares for those of `keys`, which may then be changed. What it
+// does not share is its own already, and another copy of that would make a difference.
+priv fn with_own_values(mut r: Run, environment: u64, keys: [str]) -> u64 {
+    let layers = environment_layers(r.g, environment) ?? return environment
+    let own = Set.new<str>()
+    for key in keys {
+        if member(r.g, environment, key) is .Some(found) && is_shareable(mut r, found) { own.insert(key.clone()); }
+    }
+    if own.len() == 0 { environment } else { copied_keys(mut r, move layers, own) }
+}
+
+// The environment of these layers with copies of the values of `own`.
+priv fn copied_keys(mut r: Run, move layers: Vec<u64>, own: Set<str>) -> u64 {
+    let memo = Map.new<u64, u64>()
+    let base: Option<u64> = .None
+    while layers.len() != 0 {
+        let layer = layers.pop() ?? 0u64
+        let keys = keys_of(r.g, layer)
+        let ids = members_of(r.g, layer)
+        let changed = base != r.g.values[layer].base
+        for i in 0..keys.len() {
+            if !own.contains(keys[i]) { continue }
+            ids[i] = copy_value(mut r, ids[i], mut memo, false)
+            changed = true
+        }
+        base = .Some(if changed { new_layer(mut r, layer, base, r.g.values[layer].schema, move ids) } else { layer })
+    }
+    base ?? 0u64
+}
+
+struct Overlay {
+    // What has been made in place of values of the import.
+    made: Map<u64, u64>,
+    // Those whose base belongs to what the import is merged over.
+    lowest: Set<u64>,
+    // Whether one value had to be merged in two ways.
+    clash: bool = false,
+}
+
+@derive(Copy)
+struct Inherited {
+    id: u64,
+    // Whether it belongs to what the import is merged over, which can share values with the import.
+    outside: bool,
+}
+
+// `property` of a known value.
+priv fn inherited_from(g: Graph, o: Overlay, value: u64, outside: bool, key: str) -> Option<Inherited> {
+    let at = value
+    let left = outside
+    loop {
+        if !(g.values[at].data is .Object { .. }) { return .None }
+        if own_member(g, at, key) is .Some(id) { return .Some(Inherited { id, outside: left }) }
+        if o.lowest.contains(at) { left = true }
+        at = g.values[at].base ?? { return .None }
+    }
+}
+
+// What `merge` would make of a copy of `value`, both being shareable, without changing either.
+priv fn overlaid(mut r: Run, mut o: Overlay, value: u64, under: u64, outside: bool) -> u64 {
+    if o.made.lookup(value) is .Some(done) {
+        o.clash = true
+        return done
+    }
+    let base = under
+    let lowest = outside
+    if r.g.values[value].base is .Some(below) {
+        lowest = false
+        if outside || (o.made.lookup(below) ?? below) != under { base = overlaid(mut r, mut o, below, under, outside) }
+    }
+    let data = match r.g.values[value].data {
+        .Null => Data.Null,
+        .Bool(truth) => Data.Bool(truth),
+        .Number(text) => Data.Number(text.clone()),
+        .Str(text) => Data.Str(text.clone()),
+        .List(items) => Data.List(items.clone()),
+        .Object { keys, ids } => Data.Object { keys: keys.clone(), ids: ids.clone() },
+    }
+    if data is .Object { keys, ids } {
+        let merged = Vec.with_capacity<u64>(ids.len())
+        for i in 0..ids.len() {
+            // The same value may be in what the import is merged over, where something that is no object
+            // hides it. It would then be in two places.
+            merged.push(overlaid_member(mut r, mut o, ids[i], keys[i], base, lowest) ?? copy_value(mut r, ids[i], mut o.made, false))
+        }
+        data = Data.Object { keys: keys.clone(), ids: move merged }
+    }
+    let schema = merged_schema_node(mut r.g.schemas, r.g.values[base].schema, r.g.values[value].schema)
+    let out = new_value(mut r, Value {
+        def: r.g.values[value].def, base: .Some(base), schema, secret: r.g.values[value].secret,
+        final: r.g.values[value].final, data: move data, shareable: .Some(true),
+    })
+    o.made.insert(value, out)
+    if lowest { o.lowest.insert(out); }
+    out
+}
+
+// The member `key` of a value whose base is now `base`; none if it is not merged over anything.
+priv fn overlaid_member(mut r: Run, mut o: Overlay, id: u64, key: str, base: u64, outside: bool) -> Option<u64> {
+    let under = inherited_from(r.g, o, base, outside, key) ?? { return .None }
+    let now = o.made.lookup(id) ?? id
+    // Merged already, or `fn::final` in an environment below.
+    if !under.outside && (now == under.id || r.g.values[now].base == Option.Some(under.id)) { return .Some(now) }
+    .Some(overlaid(mut r, mut o, id, under.id, under.outside))
+}
+
+// The value of an import merged over those before it, as `merge` does to a copy of it.
+priv fn merge_import(mut r: Run, imported: u64, below: Option<u64>) -> u64 {
+    let layers = environment_layers(r.g, imported) ?? return merge_copy(mut r, imported, below)
+    if below is .Some(value) && environment_layers(r.g, value).is_none() { return merge_copy(mut r, imported, below) }
+    // The keys whose values cannot be shared.
+    let copied = Set.new<str>()
+    for layer in layers {
+        let keys = keys_of(r.g, layer)
+        let ids = members_of(r.g, layer)
+        for i in 0..ids.len() {
+            let under: Option<u64> = .None
+            if below is .Some(value) { under = member(r.g, value, keys[i]) }
+            let shared = is_shareable(mut r, ids[i])
+            if under is .Some(value) && !is_shareable(mut r, value) { shared = false }
+            if !shared { copied.insert(keys[i].clone()); }
+        }
+    }
+    let memo = Map.new<u64, u64>()
+    let lower = below ?? { return if copied.len() == 0 { imported } else { copied_keys(mut r, move layers, copied) } }
+    let base = with_own_values(mut r, lower, copied.items_view())
+    let o = Overlay { made: Map.new<u64, u64>(), lowest: Set.new<u64>() }
+    let outside = true
+    while layers.len() != 0 {
+        let layer = layers.pop() ?? 0u64
+        let keys = keys_of(r.g, layer)
+        let ids = members_of(r.g, layer)
+        for i in 0..ids.len() {
+            if !copied.contains(keys[i]) {
+                ids[i] = overlaid_member(mut r, mut o, ids[i], keys[i], base, outside) ?? ids[i]
+                continue
+            }
+            let own = copy_value(mut r, ids[i], mut memo, false)
+            let node = r.g.exprs[r.g.values[own].def].node
+            let under = property(mut r, base, node, keys[i])
+            merge(mut r, own, under)
+            ids[i] = own
+        }
+        let schema = merged_schema_node(mut r.g.schemas, r.g.values[base].schema, r.g.values[layer].schema)
+        base = new_layer(mut r, layer, .Some(base), schema, move ids)
+        if outside { o.lowest.insert(base); }
+        outside = false
+    }
+    if o.clash { merge_copy(mut r, imported, below) } else { base }
+}
+
+// `merge_import` by copying everything, as upstream does.
+priv fn merge_copy(mut r: Run, imported: u64, below: Option<u64>) -> u64 {
+    let out = copy(mut r, imported)
+    if below is .Some(value) {
+        // Merging can change what is below as well.
+        let keys = merged_keys(r.g, value)
+        let under = with_own_values(mut r, value, keys)
+        merge(mut r, out, .Some(under))
+    }
+    out
+}
+
+// Whether evaluating `node` cannot return an object with members of its own, other than those written in
+// it. Merging any other can change what it is merged over, if it has unknown values.
+priv fn is_written_out(ast: Ast, node: u64) -> bool {
+    match ast.nodes[node].kind {
+        .Symbol | .Open | .Rotate | .FromJson | .Final | .Validate => false,
+        .Object => {
+            for i in 0..ast.count(node) { if !is_written_out(ast, ast.entry(node, i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn has_members(g: Graph, value: u64) -> bool {
+    let at = Option.Some(value)
+    while at is .Some(layer) {
+        if g.values[layer].data is .Object { keys, .. } && !keys.is_empty() { return true }
+        at = g.values[layer].base
+    }
+    false
+}
+
+// Gives an environment its own copies of what its values could change in its imports.
+priv fn own_overridden(mut r: Run, ctx: u64) {
+    let base = r.contexts[ctx].base ?? return
+    let own = Vec.new<str>()
+    for i in 0..r.contexts[ctx].decl_keys.len() {
+        if is_written_out(r.g.ast, r.contexts[ctx].decl_values[i]) { continue }
+        let key = r.g.ast.text_of(r.contexts[ctx].decl_keys[i]).to_owned()
+        if member(r.g, base, key) is .Some(found) && has_members(r.g, found) { own.push(move key) }
+    }
+    r.contexts[ctx].base = .Some(with_own_values(mut r, base, own))
+}

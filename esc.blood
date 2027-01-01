@@ -1998,6 +1998,7 @@ priv fn environment(mut r: Run, mut f: Frame, found: Option<u64>) -> Step needs 
         f.at += 1
     }
     finish_imports(mut r, f)
+    own_overridden(mut r, f.ctx)
     let root = declare_root(mut r, f.ctx)
     start(mut r, f.ctx, root, s_always(), false)
 }
@@ -2007,9 +2008,7 @@ priv fn take_import(mut r: Run, mut f: Frame, value: u64) {
     let entry = r.contexts[f.ctx].imports[f.at]
     f.ids.push(value)
     if entry.merge {
-        let merged = copy(mut r, value)
-        merge(mut r, merged, r.contexts[f.ctx].base)
-        r.contexts[f.ctx].base = .Some(merged)
+        r.contexts[f.ctx].base = .Some(merge_import(mut r, value, r.contexts[f.ctx].base))
     }
 }
 
