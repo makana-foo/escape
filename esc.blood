@@ -877,7 +877,7 @@ priv fn key_order(ast: Ast, node: u64) -> Vec<u64> {
 }
 
 // The accept schema of a member, and whether it is rotate-only.
-priv fn member_accept(accept: std.json.Value, rotate_only: bool, key: str) -> (std.json.Value, bool) {
+priv fn member_accept(accept: std.json.Value, places: Map<str, u64>, rotate_only: bool, key: str) -> (std.json.Value, bool) {
     if is_always(accept) { return (s_always(), rotate_only) }
     let only = rotate_only
     if !only && accept.get_view("rotateOnly") is .Some(.List(names)) {
@@ -885,9 +885,8 @@ priv fn member_accept(accept: std.json.Value, rotate_only: bool, key: str) -> (s
             if names[i] is .Str(name) && name == key { only = true }
         }
     }
-    let properties = accept.get_view("properties")
-    let schema = if properties is .Some(fields) && fields.get_view(key) is .Some(field) {
-        field.to_owned()
+    let schema = if property_of(accept, places, key) is .Some(field) {
+        move field
     } else if accept.get_view("additionalProperties") is .Some(extra) {
         extra.to_owned()
     } else {
@@ -918,6 +917,8 @@ struct Frame {
     at: u64 = 0,
     // The accessor a reference goes on from once what it waits for is evaluated.
     accessor: u64 = 0,
+    // Where `accept` has the members of an object, if it has many.
+    places: Option<Box<Map<str, u64>>> = .None,
     // The elements, operands or imports so far; `ABSENT_IMPORT` for one that failed.
     ids: Vec<u64> = [],
     text: str = "",
@@ -1047,14 +1048,20 @@ priv fn node_kind(g: Graph, x: u64) -> NodeKind {
     g.ast.nodes[node].kind
 }
 
+priv fn accepted_member(f: Frame, key: str) -> (std.json.Value, bool) {
+    if f.places is .Some(places) { return member_accept(f.accept, places.view(), f.rotate_only, key) }
+    member_accept(f.accept, Map.new<str, u64>(), f.rotate_only, key)
+}
+
 // Evaluates the elements of an array or the members of an object.
 priv fn members(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
     if found is .Some(child) { f.ids.push(child) }
     let object = f.kind == .Object
+    if object && found.is_none() && !is_always(f.accept) { f.places = .Some(Box.new(property_places(f.accept))) }
     while f.ids.len() < r.g.exprs[f.x].items.len() {
         let i = f.ids.len()
         let child = r.g.exprs[f.x].items[i]
-        let inner = if object { member_accept(f.accept, f.rotate_only, r.g.exprs[f.x].keys[i]) } else { (s_item(f.accept, i), f.rotate_only) }
+        let inner = if object { accepted_member(f, r.g.exprs[f.x].keys[i]) } else { (s_item(f.accept, i), f.rotate_only) }
         let (accept, only) = move inner
         match start(mut r, f.ctx, child, accept, only) {
             .Done(value) => f.ids.push(value),

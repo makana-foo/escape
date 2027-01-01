@@ -35,9 +35,7 @@ priv fn loc_index(g: Graph, loc: Loc, index: u64) -> Loc {
 priv fn loc_property(g: Graph, loc: Loc, key: str) -> Loc {
     let expr = g.exprs[loc.expr]
     if expr.kind == .Node && expr.node is .Some(node) && g.ast.nodes[node].kind == .Object {
-        for i in 0..expr.keys.len() {
-            if expr.keys[i] == key { return Loc { expr: expr.items[i], path: join_key("", key) } }
-        }
+        if position_of(expr.keys, key) is .Some(i) { return Loc { expr: expr.items[i], path: join_key("", key) } }
     }
     Loc { expr: loc.expr, path: join_key(loc.path, key), prefix: true }
 }
@@ -64,9 +62,23 @@ priv fn additional_of(schema: std.json.Value) -> std.json.Value {
     schema.get("additionalProperties") ?? s_always()
 }
 
-priv fn property_of(schema: std.json.Value, name: str) -> Option<std.json.Value> {
+// Where each property of a schema is, to look up many of them; empty if it has few. `std.json` searches
+// for each from the end.
+priv fn property_places(schema: std.json.Value) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    if schema.get_view("properties") is .Some(.Object { keys, .. }) && keys.len() > 8 {
+        out.reserve(keys.len())
+        // A repeated one keeps its last place.
+        for i in 0..keys.len() { out.insert(keys[i].clone(), i) }
+    }
+    out
+}
+
+priv fn property_of(schema: std.json.Value, places: Map<str, u64>, name: str) -> Option<std.json.Value> {
     let properties = schema.get_view("properties") ?? { return .None }
-    .Some(properties.get(name) ?? { return .None })
+    if places.len() == 0 { return .Some(properties.get(name) ?? { return .None }) }
+    let place = places.lookup(name) ?? { return .None }
+    if properties is .Object { values, .. } { .Some(values[place].clone()) } else { .None }
 }
 
 priv fn required_of(schema: std.json.Value) -> Vec<str> {
@@ -168,7 +180,7 @@ priv fn check_array_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.
     ok
 }
 
-priv fn check_required(g: Graph, mut diags: Vec<Diag>, wanted: Vec<str>, present: Vec<str>, loc: Loc) -> bool {
+priv fn check_required(g: Graph, mut diags: Vec<Diag>, wanted: Vec<str>, present: Set<str>, loc: Loc) -> bool {
     let ok = true
     for name in wanted {
         if !present.contains(name) {
@@ -181,8 +193,9 @@ priv fn check_required(g: Graph, mut diags: Vec<Diag>, wanted: Vec<str>, present
 priv fn check_object_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std.json.Value, accept: std.json.Value, loc: Loc, depth: u64) -> bool {
     let ok = true
     if x.get_view("properties") is .Some(.Object { keys, values }) {
+        let places = property_places(accept)
         for i in 0..keys.len() {
-            let into = property_of(accept, keys[i]) ?? additional_of(accept)
+            let into = property_of(accept, places, keys[i]) ?? additional_of(accept)
             if !check_schema(g, mut diags, check, values[i], into, loc_property(g, loc, keys[i]), depth + 1) { ok = false }
         }
     }
@@ -192,7 +205,8 @@ priv fn check_object_schema(g: Graph, mut diags: Vec<Diag>, check: Check, x: std
         }
         return ok
     }
-    let present = required_of(x)
+    let present = Set.new<str>()
+    for name in required_of(x) { present.insert(name.clone()); }
     if !check_required(g, mut diags, required_of(accept), present, loc) { ok = false }
     for (name, needed) in dependencies_of(accept) {
         if present.contains(name) && !check_required(g, mut diags, needed, present, loc) { ok = false }
@@ -339,17 +353,18 @@ priv fn check_kind(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: 
             let errors = Vec.new<str>()
             schema_size(mut errors, accept, "", keys.len(), "object")
             let ok = complain_all(g, mut diags, loc, errors)
+            let places = property_places(accept)
             for m in members {
                 let child = m.id
                 let key = member_key(g, m)
-                let rule = property_of(accept, key) ?? additional_of(accept)
+                let rule = property_of(accept, places, key) ?? additional_of(accept)
                 if !check_value(g, mut diags, root, child, rule, depth + 1) { ok = false }
             }
             let missing = Vec.new<str>()
-            for name in required_of(accept) { if !keys.contains(name) { missing.push(name.clone()) } }
+            for name in required_of(accept) { if position_of(keys, name).is_none() { missing.push(name.clone()) } }
             for (name, needed) in dependencies_of(accept) {
-                if !keys.contains(name) { continue }
-                for wanted in needed { if !keys.contains(wanted) { missing.push(wanted.clone()) } }
+                if position_of(keys, name).is_none() { continue }
+                for wanted in needed { if position_of(keys, wanted).is_none() { missing.push(wanted.clone()) } }
             }
             if !missing.is_empty() {
                 ok = complain(g, mut diags, loc, "missing required properties: ${std.text.join(missing, ", ")}")
@@ -368,4 +383,19 @@ pub fn validate(g: Graph, value: u64, accept: std.json.Value, mut diags: Vec<Dia
 pub fn json_schema_schema() -> std.json.Value {
     let text = r#"{"$defs":{"schema":{"anyOf":[{"type":"boolean"},{"type":"object","properties":{"$defs":{"type":"object","additionalProperties":{"$ref":"\u0023/$defs/schema"}},"$ref":{"type":"string"},"anyOf":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"oneOf":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"prefixItems":{"type":"array","items":{"$ref":"\u0023/$defs/schema"}},"items":{"$ref":"\u0023/$defs/schema"},"additionalProperties":{"$ref":"\u0023/$defs/schema"},"properties":{"type":"object","additionalProperties":{"$ref":"\u0023/$defs/schema"}},"type":{"type":"string","enum":["string","number","boolean","array","object","null"]},"const":{},"enum":{"type":"array"},"multipleOf":{"type":"number"},"maximum":{"type":"number"},"exclusiveMaximum":{"type":"number"},"minimum":{"type":"number"},"exclusiveMinimum":{"type":"number"},"maxLength":{"type":"number"},"minLength":{"type":"number"},"pattern":{"type":"string"},"maxItems":{"type":"number"},"minItems":{"type":"number"},"uniqueItems":{"type":"boolean"},"maxProperties":{"type":"number"},"minProperties":{"type":"number"},"required":{"type":"array","items":{"type":"string"}},"dependentRequired":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"title":{"type":"string"},"description":{"type":"string"},"default":{},"deprecated":{"type":"boolean"},"examples":{"type":"array"}}}]}},"$ref":"\u0023/$defs/schema"}"#
     std.json.Value.parse(text) ?? s_always()
+}
+
+test "a schema with many properties checks each against its own" {
+    let schema = ""
+    let value = ""
+    for i in 10..30u64 {
+        schema.push("          k$i: {type: ${if i == 27 { "number" } else { "string" }}}\n")
+        value.push("        k$i: v\n")
+    }
+    let source = "values:\n  a:\n    fn::validate:\n      schema:\n        type: object\n        required: [k10, k99]\n        additionalProperties: {type: string}\n        properties:\n$schema      value:\n$value        other: 1\n"
+    let diagnostics = (provide { NoProviders } { evaluate_json(source) }).diagnostics
+    assert diagnostics.len() == 3
+    assert std.text.join(diagnostics, "\n").contains("k27: expected number, got string")
+    assert std.text.join(diagnostics, "\n").contains("other: expected string, got number")
+    assert std.text.join(diagnostics, "\n").contains("missing required properties: k99")
 }

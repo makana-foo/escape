@@ -296,28 +296,25 @@ pub fn s_property(schema: std.json.Value, name: str) -> std.json.Value {
     union(move out)
 }
 
-priv fn property_entry(schema: std.json.Value, name: str) -> Option<std.json.Value> {
-    let properties = schema.get_view("properties") ?? { return .None }
-    .Some(properties.get(name) ?? { return .None })
-}
-
 /// The schema of merging `top` over `base` as a JSON merge patch.
 pub fn merged_schema(base: std.json.Value, top: std.json.Value) -> std.json.Value {
     if schema_kind(top) != "object" || schema_kind(base) != "object" { return top.clone() }
     let names = Vec.new<str>()
+    let below_places = property_places(base)
+    let above_places = property_places(top)
     if base.get_view("properties") is .Some(.Object { keys, .. }) {
         for i in 0..keys.len() { names.push(keys[i].clone()) }
     }
     if top.get_view("properties") is .Some(.Object { keys, .. }) {
         for i in 0..keys.len() {
-            if !names.contains(keys[i]) { names.push(keys[i].clone()) }
+            if property_of(base, below_places, keys[i]).is_none() { names.push(keys[i].clone()) }
         }
     }
     names.sort()
     let schemas = Vec.with_capacity<std.json.Value>(names.len())
     for i in 0..names.len() {
-        let below = property_entry(base, names[i])
-        let above = property_entry(top, names[i])
+        let below = property_of(base, below_places, names[i])
+        let above = property_of(top, above_places, names[i])
         let chosen = match (below, above) {
             (.Some(b), .Some(t)) => merged_schema(b, t),
             (.Some(b), .None) => b.clone(),
