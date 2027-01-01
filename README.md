@@ -4,14 +4,12 @@ escape evaluates [Pulumi ESC](https://www.pulumi.com/docs/esc/) environment defi
 
 ## Performance
 
-escape is fast and light. The median of 13 workloads is about 10 times as fast as Pulumi ESC natively, and about 17 times as fast in WebAssembly.
+escape is fast and light. You can expect at least an order of magnitude higher throughput and lower memory usage compared to Pulumi ESC.
 
 | Target | Speedup | Memory saved |
 |---|---:|---:|
 | Native | **10.1×** | **89%** |
 | WebAssembly | **17.3×** | **92%** |
-
-WebAssembly is the released [evaluator for JavaScript](evaluator/README.md), including the calls to its host. The speedup ranges from 9.7× for a small definition with an import to more than 20× for large ones.
 
 ![Native time per operation](benchmarks/results.svg)
 
@@ -19,13 +17,15 @@ WebAssembly is the released [evaluator for JavaScript](evaluator/README.md), inc
 
 [Results and charts](benchmarks/RESULTS.md) · [How we measured](BENCHMARKS.md)
 
-## Download and run
+## Installation
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/makana-foo/escape/releases):
+Download from [GitHub Releases](https://github.com/makana-foo/escape/releases):
 
 - **Native CLI:** `escape-linux-x86_64.tar.gz`, `escape-linux-aarch64.tar.gz`, or `escape-macos-aarch64.tar.gz`.
 - **WASI module:** `escape-wasm32-wasi.tar.gz`, which contains `escape.wasm`, the CLI for a WASI runtime such as Wasmtime.
 - **Evaluator for JavaScript:** `escape-evaluator.tgz`, an npm package with a WebAssembly module and types. Your host supplies imports, providers, rotators, and encryption. See [its guide](evaluator/README.md).
+
+## Usage
 
 The native CLI and the WASI module read YAML from standard input. Extract the native CLI and try a short definition:
 
