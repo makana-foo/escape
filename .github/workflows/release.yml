@@ -59,15 +59,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         if: matrix.target != 'linux-aarch64'
-      # The installer supports Linux ARM64, but setup-blood v0.0.29 does not.
+      # The installer supports Linux ARM64, but setup-blood v0.0.30 does not.
       - name: Install Blood on Linux ARM64
         if: matrix.target == 'linux-aarch64'
         run: |
           version=$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
           test -n "$version"
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install native link tools
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - name: Install WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - uses: actions/setup-node@v4
@@ -138,7 +138,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - name: Install WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - uses: actions/setup-node@v4

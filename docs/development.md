@@ -1,6 +1,6 @@
 # Develop and release escape
 
-You need Blood 0.0.29. Run these commands from the repository root.
+You need Blood 0.0.30. Run these commands from the repository root.
 
 ## Run the local checks
 
