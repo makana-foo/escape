@@ -62,10 +62,8 @@ priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, t
         out.null()
         return
     }
-    let at: view str = match g.values[value].exported_as {
-        .Some(name) => name,
-        .None => environment,
-    }
+    let exporter = g.values[value].exported_as
+    let at: view str = if exporter == NOT_EXPORTED { environment } else { g.exporters[exporter.to_u64()] }
     out.begin_object()
     out.text.push_str("\"value\":")
     match g.values[value].data {
