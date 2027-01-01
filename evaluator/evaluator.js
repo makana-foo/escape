@@ -16,7 +16,7 @@ const defaultLimits = { budget: 64 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
 
 // The most memory, in bytes, that one instance is kept with and that all of them are, as none shrinks.
 // Under load, a limit below what the overlapping operations need drops instances only to make them again.
-const keptMemory = 16 * 2 ** 20;
+const keptMemory = 32 * 2 ** 20;
 const keptInAll = 256 * 2 ** 20;
 
 // What providers and rotators are told about where they run, as Pulumi's `EnvExecContext`.
@@ -132,10 +132,14 @@ function instantiate(module) {
           yaml: yamlLength ? text(yaml, yamlLength) : null,
         };
       },
-      esc_reply: (code, result, resultLength, diagnostics, diagnosticsLength) => {
+      esc_output: (json, length) => {
+        operation.pieces.push(text(json, length));
+      },
+      esc_reply: (code, rest, restLength, diagnostics, diagnosticsLength) => {
+        operation.pieces.push(text(rest, restLength));
         operation.reply = {
           code,
-          result: text(result, resultLength),
+          result: operation.pieces.join(""),
           diagnostics: JSON.parse(text(diagnostics, diagnosticsLength)),
         };
       },
@@ -147,7 +151,7 @@ function instantiate(module) {
   return {
     size: () => exports.memory.buffer.byteLength,
     async run(number, request, host) {
-      operation = { functions: calls(host), answer: request };
+      operation = { functions: calls(host), answer: request, pieces: [] };
       await start(number, request.length);
       const { reply, rotation, failure } = operation;
       operation = undefined;
@@ -171,10 +175,15 @@ function createRunner(module) {
     return instance;
   }
   function giveBack(instance) {
-    const size = instance.size();
-    if (size > keptMemory || held + size > keptInAll) return;
-    held += size;
+    if (instance.size() > keptMemory) return;
+    held += instance.size();
     idle.push(instance);
+    // The largest goes first, so that a few that are large do not displace many that are small.
+    while (held > keptInAll) {
+      const largest = idle.reduce((found, { size }, i) => (size() > idle[found].size() ? i : found), 0);
+      held -= idle[largest].size();
+      idle.splice(largest, 1);
+    }
   }
   return async (operation, request, host) => {
     const encoded = encoder.encode(JSON.stringify(request));

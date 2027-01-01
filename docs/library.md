@@ -10,6 +10,7 @@ Use the Blood package `escape` and the `escape` namespace. Pass a definition as 
 | `evaluate_with_loader` | Do the same with a host implementation of `Environments`. |
 | `environment_json` | Serialize an `Outcome` as diagnostics and, when available, the `esc.Environment`, including values, expressions, schemas, traces, and execution context. |
 | `evaluated_environment_json` | Serialize only the `esc.Environment`. Returns `None` if no value was evaluated or the output exceeds `max_output`. |
+| `write_evaluated_environment` | Write the same to an `Output` in pieces of about 64 KiB, which takes less memory. Returns false where `evaluated_environment_json` returns `None`, possibly after writing some pieces. |
 | `evaluate_with_host` | Use map-based imports and return just values, secret and unknown paths, diagnostic strings, and patches. |
 | `ProviderValue.to_esc_json`, `ProviderValue.from_esc_json` | Convert provider values to and from `esc.Value` JSON. |
 | `ProviderValue.members_to_esc_json` | Serialize the inputs of a provider or rotator as a JSON map of `esc.Value`s. |

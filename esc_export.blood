@@ -4,6 +4,22 @@ namespace escape
 // export it, diagnostics and patches as the upstream tests marshal them, and a
 // compact projection of values for callers that need only those.
 
+/// Takes an environment as it is written, in pieces of whole characters that follow each other.
+pub service Output { fn write(json: [u8]) -> () }
+
+// For text that is kept until it is complete.
+priv layer Kept: Output { fn write(_json: [u8]) -> () { () } }
+
+// How long a piece gets before it is written.
+priv const PIECE: u64 = 65536
+
+priv fn write_piece(mut out: JsonText) needs { Output } {
+    if !out.streamed || out.text.len() < PIECE { return }
+    Output.write(out.text.view_of())
+    out.written += out.text.len()
+    out.text.clear()
+}
+
 // The members after `environment` of the object being written. They are most of what is written, and
 // always the same but for their numbers, so they are appended without a check for each.
 priv fn write_extent(mut out: JsonText, begin: Pos, end: Pos) {
@@ -49,7 +65,7 @@ priv fn write_number(mut out: JsonText, text: str) {
 // Values and expressions are left out once there is more than `Graph.output`, as what has been written
 // is then going to be discarded.
 // Callers mark the whole tree before writing it. Shared children keep their first export's name.
-priv fn write_child(mut out: JsonText, g: Graph, from: u64, value: u64, environment: str, traced: bool) {
+priv fn write_child(mut out: JsonText, g: Graph, from: u64, value: u64, environment: str, traced: bool) needs { Output } {
     if g.cycles.is_empty() || !g.cycles.contains((from, value)) {
         write_value(mut out, g, value, environment, traced)
         return
@@ -57,11 +73,12 @@ priv fn write_child(mut out: JsonText, g: Graph, from: u64, value: u64, environm
     out.raw(r#"{"value":null,"unknown":true,"trace":{"def":{"environment":"","begin":{"line":0,"column":0,"byte":0},"end":{"line":0,"column":0,"byte":0}}}}"#)
 }
 
-priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) {
+priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) needs { Output } {
     if out.len() > g.output {
         out.null()
         return
     }
+    write_piece(mut out)
     let exporter = g.values[value].exported_as
     let at: view str = if exporter == NOT_EXPORTED { environment } else { g.exporters[exporter.to_u64()] }
     out.begin_object()
@@ -130,7 +147,7 @@ priv fn write_access_parts(mut out: JsonText, g: Graph, x: u64, node: u64, part:
     out.end_array()
 }
 
-priv fn write_operand(mut out: JsonText, g: Graph, key: str, x: u64, at: u64, environment: str, depth: u64) {
+priv fn write_operand(mut out: JsonText, g: Graph, key: str, x: u64, at: u64, environment: str, depth: u64) needs { Output } {
     out.key(key)
     write_expr(mut out, g, g.exprs[x].items[at], environment, depth + 1)
 }
@@ -171,7 +188,7 @@ priv fn call_member(g: Graph, node: u64, i: u64) -> Option<(str, u64)> {
 
 // The frames of `write_builtin` and `write_expr` are on the stack once for each level, so what does
 // not recurse is kept out of them.
-priv fn write_builtin(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str, depth: u64) {
+priv fn write_builtin(mut out: JsonText, g: Graph, x: u64, node: u64, environment: str, depth: u64) needs { Output } {
     out.member("builtin")
     out.begin_object()
     write_call(mut out, g, x, node, environment)
@@ -251,7 +268,7 @@ priv fn provider_schema(g: Graph, x: u64, node: u64) -> std.json.Value {
 }
 
 @inline(never)
-priv fn write_expr_head(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_expr_head(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) needs { Output } {
     out.member("range")
     write_range(mut out, g, expr_span(g, x), environment)
     out.member("schema")
@@ -264,7 +281,7 @@ priv fn write_expr_head(mut out: JsonText, g: Graph, x: u64, environment: str, d
 
 // Accesses of unknown values chain through their receivers' definitions.
 @inline(never)
-priv fn write_late_access(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_late_access(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) needs { Output } {
     let keys = Vec.new<str>()
     let inner = x
     loop {
@@ -293,11 +310,12 @@ priv fn write_late_access(mut out: JsonText, g: Graph, x: u64, environment: str,
     out.end_object()
 }
 
-priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_expr(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) needs { Output } {
     if out.len() > g.output {
         out.null()
         return
     }
+    write_piece(mut out)
     out.begin_object()
     if depth >= MAX_HEIGHT {
         out.member("range")
@@ -392,7 +410,7 @@ priv fn write_key_ranges(mut out: JsonText, g: Graph, node: u64, environment: st
     out.end_object()
 }
 
-priv fn write_members(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) {
+priv fn write_members(mut out: JsonText, g: Graph, x: u64, environment: str, depth: u64) needs { Output } {
     out.begin_object()
     for i in 0..g.exprs[x].keys.len() {
         out.key(g.exprs[x].keys[i])
@@ -401,7 +419,7 @@ priv fn write_members(mut out: JsonText, g: Graph, x: u64, environment: str, dep
     out.end_object()
 }
 
-priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) {
+priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) needs { Output } {
     out.begin_object()
     if g.values[value].base.is_none() && g.values[value].data is .Object { keys, ids } {
         for i in 0..keys.len() {
@@ -432,7 +450,7 @@ priv fn has_properties(g: Graph, value: u64) -> bool {
     }
 }
 
-priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
+priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) needs { Output } {
     let name = run.name.clone()
     out.begin_object()
     if !run.graph.exprs[run.root].keys.is_empty() {
@@ -522,7 +540,7 @@ priv fn collect_traces(exported: std.json.DocNode, path: str, mut out: Vec<(str,
 // keeps the traces of whatever it copies. The value has to be marked as exported.
 pub fn traced_value(g: Graph, value: u64, environment: str) -> ProviderValue {
     let writer = JsonText.new()
-    write_value(mut writer, g, value, environment, true)
+    provide { Kept } { write_value(mut writer, g, value, environment, true) }
     let out = provider_value(g, value)
     let text = JsonText.finish(move writer)
     let options = std.json.ParseOptions { max_depth: ESC_JSON_DEPTH }
@@ -654,12 +672,23 @@ pub fn ProviderValue.from_esc_json(text: str) -> ProviderValue fails { std.json.
 // About the least an environment is serialized to: each expression has a range and a schema.
 priv fn least_output(run: Outcome) -> u64 { std.num.min(256 * run.graph.exprs.len(), run.graph.output) }
 
-/// The `esc.Environment` of an evaluation alone, without its diagnostics; none
-/// when nothing was evaluated or it takes more than `EvalMode.max_output`.
+/// Writes the `esc.Environment` of an evaluation alone, without its diagnostics. False when nothing was
+/// evaluated or it takes more than `EvalMode.max_output`. What was written is then no whole JSON.
+pub fn write_evaluated_environment(move run: Outcome) -> bool needs { Output } {
+    let value = run.value ?? { return false }
+    let out = JsonText.with_capacity(std.num.min(least_output(run), 2 * PIECE))
+    out.streamed = true
+    write_environment(mut out, mut run, value)
+    if out.len() > run.graph.output { return false }
+    Output.write(out.text.view_of())
+    true
+}
+
+/// `write_evaluated_environment` to one text.
 pub fn evaluated_environment_json(move run: Outcome) -> Option<str> {
     let value = run.value ?? { return .None }
     let out = JsonText.with_capacity(least_output(run))
-    write_environment(mut out, mut run, value)
+    provide { Kept } { write_environment(mut out, mut run, value) }
     if out.len() > run.graph.output { return .None }
     .Some(JsonText.finish(move out))
 }
@@ -672,7 +701,7 @@ pub fn environment_json(move run: Outcome) -> str {
     write_diags(mut out, "evalDiags", run.graph.ast, run.diags)
     if run.value is .Some(value) {
         out.member("eval")
-        write_environment(mut out, mut run, value)
+        provide { Kept } { write_environment(mut out, mut run, value) }
         if out.len() > run.graph.output {
             run.diags.push(too_large())
             out = JsonText.new()
@@ -725,7 +754,7 @@ priv fn write_outcome(mut out: JsonText, move run: Outcome, diags: str, key: str
             out.value(root_json(run.graph, value, false))
         }
         out.key(key)
-        write_environment(mut out, mut run, value)
+        provide { Kept } { write_environment(mut out, mut run, value) }
     }
 }
 

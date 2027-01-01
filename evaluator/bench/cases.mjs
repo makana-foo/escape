@@ -73,9 +73,8 @@ export const cases = Object.fromEntries(
     ...growth("import-list", 80, 160, 320),
     ...growth("inputs", 250, 500, 1000),
     ...growth("secrets", 50, 100, 200),
-    // Needs more memory than an instance is kept with, so each evaluation makes a new one. Its time has
-    // not settled in any run so far.
-    { group: "warm", shape: "generated", size: 800 },
+    // Takes about 25 MiB, more than most.
+    { group: "warm", shape: "generated", size: 2000 },
   ].map((one) => {
     const size = one.size ? `-${one.size}` : "";
     return [`${one.shape}${size}${one.fresh ? " (new instance)" : ""}${one.wait ? " (host waits)" : ""}`, one];

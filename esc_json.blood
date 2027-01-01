@@ -95,6 +95,9 @@ priv fn value_of(node: std.json.DocNode) -> std.json.Value {
 
 pub struct JsonText {
     text: std.bytes.Bytes,
+    // Whether it is written in pieces, and the bytes of those that were.
+    streamed: bool = false,
+    written: u64 = 0,
     // Whether what comes next follows something in the same array or object.
     comma: bool = false,
     // The last infinity or NaN written, which makes what is written no JSON that Pulumi ESC can produce.
@@ -105,7 +108,8 @@ pub fn JsonText.new() -> JsonText { JsonText { text: std.bytes.Bytes.new() } }
 
 pub fn JsonText.with_capacity(size: u64) -> JsonText { JsonText { text: std.bytes.Bytes.with_capacity(size) } }
 
-pub fn JsonText.len(out: JsonText) -> u64 { out.text.len() }
+/// The bytes of the text, with those that were written already.
+pub fn JsonText.len(out: JsonText) -> u64 { out.written + out.text.len() }
 
 pub fn JsonText.finish(move out: JsonText) -> str {
     let JsonText { text, .. } = move out

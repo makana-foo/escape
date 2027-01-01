@@ -8,7 +8,10 @@ extern service Js {
     fn call(operation: u32, a: [u8], b: [u8], c: [u8]) -> i32 = "esc_call"
     // Copies the request, or the answer to the last call.
     fn take(mut out: [u8]) -> () = "esc_take"
-    fn reply(status: u32, result: [u8], diagnostics: [u8]) -> () = "esc_reply"
+    // A piece of the result, after those before.
+    fn output(json: [u8]) -> () = "esc_output"
+    // Ends the operation. The result is what was written, followed by `rest`.
+    fn reply(status: u32, rest: [u8], diagnostics: [u8]) -> () = "esc_reply"
     fn rotation(rotators: [u8], yaml: [u8]) -> () = "esc_rotation"
 }
 
@@ -166,6 +169,10 @@ layer Loader: escape.Environments needs { Js } {
     }
 }
 
+layer Pieces: escape.Output needs { Js } {
+    fn write(json: [u8]) -> () { Js.output(json) }
+}
+
 // Diagnostics as the ESC API's `EnvironmentDiagnostic`.
 
 priv fn write_position(mut out: std.json.Writer, key: str, at: escape.Pos) {
@@ -296,19 +303,17 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
         let patches = std.mem.take(mut run.patches)
         rotation_reply(yaml, run, move patches, mut diagnostics)
     }
-    let environment = if invalid || run.value.is_none() {
-        "{}"
-    } else if escape.evaluated_environment_json(move run) is .Some(text) {
-        text
-    } else {
+    let rest = ""
+    if invalid || run.value.is_none() {
+        rest = "{}"
+    } else if !(provide { Pieces } { escape.write_evaluated_environment(move run) }) {
         invalid = true
         let diags = Vec.new<escape.Diag>()
         diags.push(escape.Diag { summary: "the environment exceeds its size limit" })
         write_diagnostics(mut diagnostics, Vec.new<str>(), diags)
-        ""
     }
     diagnostics.end_array()
-    reply(if invalid { NO_RESULT } else { DONE }, environment, diagnostics)
+    reply(if invalid { NO_RESULT } else { DONE }, rest, diagnostics)
 }
 
 priv fn rewrite(name: str, yaml: str, encrypting: bool) needs { Js } {

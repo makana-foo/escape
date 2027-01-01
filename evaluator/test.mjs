@@ -600,9 +600,9 @@ test("operations that overlap, crash or take much memory do not share an instanc
     await Promise.all([small(), small()]);
     assert.equal(memories.length, 3);
 
-    const keys = Array.from({ length: 15_000 }, (_, i) => `  k${i}: v\n`).join("");
+    const keys = Array.from({ length: 50_000 }, (_, i) => `  k${i}: v\n`).join("");
     await own.open(request(`values:\n${keys}`), host());
-    assert(memories.some((memory) => memory.buffer.byteLength > 16 * 2 ** 20));
+    assert(memories.some((memory) => memory.buffer.byteLength > 32 * 2 ** 20));
     await Promise.all([small(), small()]);
     assert.equal(memories.length, 4);
   }));
@@ -614,12 +614,41 @@ test("instances are kept for as many operations as overlap, up to a limit", () =
     for (let i = 0; i < 3; i++) await many(40, "values: {a: ok}\n");
     assert.equal(memories.length, 40);
     // Each of these takes more than 8 MiB, so 256 MiB are not enough for all of them.
-    const keys = Array.from({ length: 5_000 }, (_, i) => `  k${i}: v\n`).join("");
+    const keys = Array.from({ length: 10_000 }, (_, i) => `  k${i}: v\n`).join("");
     await many(40, `values:\n${keys}`);
     assert.equal(memories.length, 40);
+    assert(memories.every((memory) => memory.buffer.byteLength > 8 * 2 ** 20));
     await many(40, "values: {a: ok}\n");
     assert(memories.length > 40);
   }));
+
+test("large instances make room for small ones", () =>
+  instancesOf(async (own, memories) => {
+    const keys = Array.from({ length: 30_000 }, (_, i) => `  k${i}: v\n`).join("");
+    const open = (count, yaml) => Array.from({ length: count }, () => own.open(request(yaml), host()));
+    // The small ones are done first, and the large ones take more than is kept in all.
+    await Promise.all([...open(20, "values: {a: ok}\n"), ...open(14, `values:\n${keys}`)]);
+    const sizes = memories.map((memory) => memory.buffer.byteLength);
+    assert(sizes.reduce((sum, size) => sum + size) > 256 * 2 ** 20);
+    await Promise.all(open(20, "values: {a: ok}\n"));
+    assert.equal(memories.length, 34);
+  }));
+
+test("an environment written in pieces is complete", async () => {
+  // Characters of two to four bytes, at every offset from the end of a piece.
+  const keys = Array.from({ length: 2_000 }, (_, i) => `  k${i}: "${"x".repeat(i % 7)}é世😀"\n`);
+  const { environment, diagnostics } = await evaluator.open(request(`values:\n${keys.join("")}`), host());
+  assert.deepEqual(diagnostics, []);
+  assert(Buffer.byteLength(environment) > 4 * 65_536);
+  assert(!environment.includes("\ufffd"));
+  const { properties } = JSON.parse(environment);
+  for (let i = 0; i < 2_000; i++) assert.equal(properties[`k${i}`].value, `${"x".repeat(i % 7)}é世😀`);
+  // What is refused for its length returns nothing of what was written before.
+  const limited = createEvaluator(await WebAssembly.compile(wasm), { maxOutput: 200_000 });
+  const refused = await limited.open(request(`values:\n${keys.join("")}`), host());
+  assert.equal(refused.environment, null);
+  assert.match(summaries(refused), /exceeds its size limit/);
+});
 
 test("a request that is no JSON is the caller's error, not a crash", async () => {
   const context = {};

@@ -1879,7 +1879,7 @@ priv fn refuse_non_finite(mut run: Outcome) {
     }
     if !written { return }
     let out = JsonText.new()
-    write_environment(mut out, mut run, value)
+    provide { Kept } { write_environment(mut out, mut run, value) }
     if out.non_finite is .Some(number) {
         run.diags.push(Diag { summary: "json: invalid number literal ${go_quoted(number)}" })
     } else if out.len() > run.graph.output {
