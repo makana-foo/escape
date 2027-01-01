@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,6 +126,8 @@ func referenceRotatePaths() ([]resource.PropertyPath, error) {
 
 // runGolden prints everything upstream's TestEval compares, for any environment.
 func runGolden(name, root string) error {
+	// Some cycles of merged values never end in Pulumi ESC. Go would let them take a gigabyte first.
+	debug.SetMaxStack(64 << 20)
 	source, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		return err

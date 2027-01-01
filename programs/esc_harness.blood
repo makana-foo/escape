@@ -601,10 +601,10 @@ priv fn refused_more(output: str) -> bool {
 
 // How one definition compares; `None` when upstream itself crashes on it, or escape refuses it as it
 // may.
-priv fn document_differences(rig: Rig, source: str, exact: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn document_differences(rig: Rig, source: str, root: str, imports: str, exact: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let settings: Vec<(str, str)> = [setting("ESC_GOLDEN", "1")]
-    let reference = run_go(rig, "syntax", rig.empty, 1, source, settings)?
-    let result = run_blood(rig, "syntax", "{}", 1, source, settings) catch {
+    let reference = run_go(rig, "syntax", root, 1, source, settings)?
+    let result = run_blood(rig, "syntax", imports, 1, source, settings) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return .Some(["Blood timed out"]),
         _ => ?,
     }
@@ -615,7 +615,8 @@ priv fn document_differences(rig: Rig, source: str, exact: bool) -> Option<Vec<s
                 && !(result.stdout.contains("\"eval\":{") && result.stdout.contains("\"check\":{"))
             return .Some(if refused { [] } else { one("Blood exports what Go cannot") })
         }
-        if result.status is .Code { code: 0 } | .Code { code: 1 } { return .None }
+        // Nor does escape follow every cycle of merged values that upstream cannot.
+        if result.status is .Code { code: 0 } | .Code { code: 1 } || reference.stderr.contains("stack overflow") { return .None }
         return .Some(["Blood ended with ${result.status} where Go fails"])
     }
     if !succeeded(result) { return .Some(["Blood ended with ${result.status}: ${clipped(result.stderr.trim(), 200)}"]) }
@@ -634,7 +635,7 @@ priv fn syntax(rig: Rig, exact: bool, limit: u64) -> bool needs { std.sys.Fs, st
     let crashes = 0u64
     let cases = syntax_cases()?
     for i in 0..cases.len() {
-        let found = document_differences(rig, cases[i], exact)? ?? { crashes += 1; continue }
+        let found = document_differences(rig, cases[i], rig.empty, "{}", exact)? ?? { crashes += 1; continue }
         verdict(mut tally, "case $i ${std.json.encode(cases[i])}", found, limit, true)?
     }
     if crashes != 0 { say("$crashes not compared")? }
@@ -777,21 +778,33 @@ priv fn fuzz(rig: Rig, seed: u64, count: u64, replay: str, exact: bool) -> bool 
         if !source.is_empty() { corpus.push(source) }
     }
     for case in syntax_cases()? { if !case.is_empty() { corpus.push(case.clone()) } }
+    let layered = "${rig.empty}-layered"
     let proof = verify.check(name: "esc_differential", seed: seed, trials: count, shrink_replays: 512, replay: replay.clone()) { mut t =>
-        // Half are valid by construction, so that evaluation is reached; half are damaged.
-        let document = escape_testing.definition(mut t)
+        let document = ""
+        let imported = Vec.new<(str, str)>()
         if t.bool() {
-            if t.bool() { document = corpus[t.pick(corpus.len())].clone() }
-            document = mutated(mut t, move document)
+            let (root, others) = escape_testing.environments(mut t)
+            document = move root
+            imported = move others
+        } else {
+            // Half are valid by construction, so that evaluation is reached; half are damaged.
+            document = escape_testing.definition(mut t)
+            if t.bool() {
+                if t.bool() { document = corpus[t.pick(corpus.len())].clone() }
+                document = mutated(mut t, move document)
+            }
         }
-        let outcome = document_differences(rig, document, exact) catch {
-            std.sys.IoError { .. } => .None,
-        }
+        let outcome = try {
+            write_environments(layered, imported)?
+            let root = if imported.is_empty() { rig.empty } else { layered }
+            document_differences(rig, document, root, listed(imported), exact)?
+        } catch { std.sys.IoError { .. } => .None }
         match outcome {
             .None => { t.reject(); true },
             .Some(found) => {
                 if !found.is_empty() {
                     t.show("definition", document)
+                    for (name, source) in imported { t.show(name, source) }
                     t.show("difference", found[0])
                 }
                 found.is_empty()
@@ -1045,6 +1058,7 @@ priv fn measure_wasm(wasm: Wasm, module: str, runtime: str, work: Workload, writ
 // The definitions a shape imports, as files for the Go side to read.
 priv fn write_environments(root: str, environments: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/p")?
+    std.sys.Fs.make_dir_all("$root/project")?
     for (name, source) in environments { std.sys.write_text("$root/$name.yaml", source)? }
 }
 

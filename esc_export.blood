@@ -49,6 +49,14 @@ priv fn write_number(mut out: JsonText, text: str) {
 // Values and expressions are left out once there is more than `Graph.output`, as what has been written
 // is then going to be discarded.
 // Callers mark the whole tree before writing it. Shared children keep their first export's name.
+priv fn write_child(mut out: JsonText, g: Graph, from: u64, value: u64, environment: str, traced: bool) {
+    if g.cycles.is_empty() || !g.cycles.contains((from, value)) {
+        write_value(mut out, g, value, environment, traced)
+        return
+    }
+    out.raw(r#"{"value":null,"unknown":true,"trace":{"def":{"environment":"","begin":{"line":0,"column":0,"byte":0},"end":{"line":0,"column":0,"byte":0}}}}"#)
+}
+
 priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, traced: bool) {
     if out.len() > g.output {
         out.null()
@@ -63,7 +71,7 @@ priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, t
     match g.values[value].data {
         .List(items) => {
             out.begin_array()
-            for child in items { write_value(mut out, g, child, at, traced) }
+            for child in items { write_child(mut out, g, value, child, at, traced) }
             out.end_array()
         },
         .Object { .. } => write_properties(mut out, g, value, at, traced),
@@ -80,7 +88,7 @@ priv fn write_value(mut out: JsonText, g: Graph, value: u64, environment: str, t
         write_range(mut out, g, expr_span(g, g.values[value].def), at)
         if g.values[value].base is .Some(below) {
             out.member("base")
-            write_value(mut out, g, below, "<import>", true)
+            write_child(mut out, g, value, below, "<import>", true)
         }
         out.end_object()
     } else {
@@ -400,13 +408,13 @@ priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: s
     if g.values[value].base.is_none() && g.values[value].data is .Object { keys, ids } {
         for i in 0..keys.len() {
             out.key(keys[i])
-            write_value(mut out, g, ids[i], environment, traced)
+            write_child(mut out, g, value, ids[i], environment, traced)
         }
     } else {
         for key in merged_keys(g, value) {
             if member(g, value, key) is .Some(child) {
                 out.key(key)
-                write_value(mut out, g, child, environment, traced)
+                write_child(mut out, g, value, child, environment, traced)
             }
         }
     }
@@ -432,9 +440,6 @@ priv fn has_properties(g: Graph, value: u64) -> bool {
 
 priv fn write_environment(mut out: JsonText, mut run: Outcome, value: u64) {
     let name = run.name.clone()
-    // Upstream exports the context first, then the properties.
-    export_marks(mut run.graph, run.context, name)
-    export_marks(mut run.graph, value, name)
     out.begin_object()
     if !run.graph.exprs[run.root].keys.is_empty() {
         out.member("exprs")
@@ -520,10 +525,9 @@ priv fn collect_traces(exported: std.json.DocNode, path: str, mut out: Vec<(str,
 }
 
 // `provider_value` with the trace of every node, for rotators, whose new state
-// keeps the traces of whatever it copies.
-pub fn traced_value(mut g: Graph, value: u64, environment: str) -> ProviderValue {
+// keeps the traces of whatever it copies. The value has to be marked as exported.
+pub fn traced_value(g: Graph, value: u64, environment: str) -> ProviderValue {
     let writer = JsonText.new()
-    export_marks(mut g, value, environment)
     write_value(mut writer, g, value, environment, true)
     let out = provider_value(g, value)
     let text = JsonText.finish(move writer)
@@ -959,9 +963,44 @@ test "a value reached twice is exported under its first name" {
         // Rotators are given the same traces.
         let other = evaluate_environment(source, "p/root", environments, context, EvalMode {})
         let given = member(other.graph, other.value ?? 0u64, "a") ?? 0u64
-        let traced = traced_value(mut other.graph, given, "first")
+        let traced = traced_value(other.graph, given, "p/root")
         assert traced.traces[0].0.is_empty()
-        assert environment_of_id(traced.traces[0].1.get("base")?)? == "first"
+        assert environment_of_id(traced.traces[0].1.get("base")?)? == "p/root"
+    }
+}
+
+priv fn with_imports(source: str, imports: Vec<(str, str)>) -> str {
+    let below = std.json.object()
+    for (name, definition) in imports { below.push(name, std.json.Value.Str(definition.clone())) }
+    let environments = std.json.ObjectBuilder.finish(move below)
+    let none = no_environments()
+    provide { NoProviders } { environment_json(evaluate_environment(source, "root", environments, none, EvalMode {})) }
+}
+
+test "values that are merged into a cycle are cut where it closes" {
+    // `b` overrides an unknown value with a copy of what it is merged over.
+    let below = "imports: [p/unknown, p/base, p/base]\nvalues: {a: \"$${b}\", b: \"$${imports[\\\"p/base\\\"].a}\"}"
+    let out = with_imports("imports: [p/base, p/below]\nvalues: {z: 0}", [
+        ("p/base", "values: {a: {c: {a: 1}}}"), ("p/unknown", "values: {b: \"$${a.a}\"}"), ("p/below", below),
+    ])
+    assert out.contains("internal error: cyclic export")
+    assert out.contains(r#"{"value":null,"unknown":true,"trace":{"def":{"environment":"","#)
+}
+
+test "a final object does not list what it is merged over" {
+    let base = "values: {a: {b: 1, c: {d: 1}}}"
+    for (call, close) in [("{fn::final: ", "}"), ("{fn::validate: {schema: true, value: ", "}}")] {
+        let source = "values: {a: $call{c: {e: 1}}$close}"
+        let once = std.json.Value.parse(with_imports("imports: [p/base]\n$source", [("p/base", base.clone())]))?
+        let a = once.get("eval")?.get("properties")?.get("a")?
+        assert a.get("value")?.get_view("b").is_none() && a.get("value")?.get("c")?.get("value")?.get_view("d").is_none()
+        assert a.get("trace")?.get("base")?.get("value")?.get_view("b").is_some()
+        // An environment that imports it does list them.
+        let twice = std.json.Value.parse(with_imports("imports: [p/final]", [
+            ("p/base", base.clone()), ("p/final", "imports: [p/base]\n$source"),
+        ]))?
+        let imported = twice.get("eval")?.get("properties")?.get("a")?.get("value")?
+        assert imported.get_view("b").is_some() && imported.get("c")?.get("value")?.get_view("d").is_some()
     }
 }
 

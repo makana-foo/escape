@@ -435,6 +435,76 @@ priv fn values(mut t: std.Tape, mut w: Writer) {
     w.out.push("\n")
 }
 
+// Keys that environments share, so that they override each other at every level.
+priv const SHARED: [str; 3] = ["a", "b", "c"]
+
+// A value that overrides, or is overridden by, one of another kind in another environment.
+priv fn layer(mut t: std.Tape, mut w: Writer, depth: u64) {
+    if depth < 3 && t.pick(2) == 1 {
+        w.out.push("{")
+        let first = true
+        for key in SHARED {
+            if t.pick(2) == 0 { continue }
+            if !first { w.out.push(", ") }
+            first = false
+            w.out.push("$key: ")
+            layer(mut t, mut w, depth + 1)
+        }
+        w.out.push("}")
+        return
+    }
+    let key = SHARED[t.pick(3)]
+    let inner = SHARED[t.pick(3)]
+    w.out.push(match t.pick(18) {
+        0 | 1 => "1",
+        2 => "x",
+        3 => "null",
+        4 => "[1, {a: 2}]",
+        5 => "[]",
+        6 | 7 => "\"$${$key}\"",
+        8 => "\"$${$key.$inner}\"",
+        9 => "\"<$${$key}>\"",
+        10 => "\"$${imports.$key}\"",
+        11 => "\"$${imports[\\\"project/$key\\\"].$inner}\"",
+        12 => "\"$${environments.project.$key.$inner}\"",
+        13 => "\"$${context.pulumi}\"",
+        14 => "{fn::open::test: {$key: {$inner: 1}}}",
+        15 => "{fn::final: {$key: 1}}",
+        16 => "{fn::secret: hidden}",
+        _ => "{fn::fromJSON: '{\"$key\":{\"$inner\":[1]}}'}",
+    })
+}
+
+priv fn layers(mut t: std.Tape, below: [str]) -> str {
+    let w = Writer { out: "", known: [] }
+    if !below.is_empty() {
+        w.out.push("imports: [")
+        for i in 0..t.pick(4) {
+            if i != 0 { w.out.push(", ") }
+            let name = below[t.pick(below.len())]
+            w.out.push(if t.pick(8) == 1 { "{$name: {merge: false}}" } else { name.clone() })
+        }
+        w.out.push("]\n")
+    }
+    w.out.push("values:\n")
+    for key in SHARED {
+        if t.pick(3) == 0 { continue }
+        w.out.push("  $key: ")
+        layer(mut t, mut w, 0)
+        w.out.push("\n")
+    }
+    w.out.push("  z: 0\n")
+    w.out
+}
+
+/// Draws a definition and environments, by name, that import each other and override what they share.
+pub fn environments(mut t: std.Tape) -> (str, Vec<(str, str)>) {
+    let names: [str; 5] = ["project/a", "a", "project/b", "b", "project/c"]
+    let out = Vec.new<(str, str)>()
+    for i in 0..names.len() { out.push((names[i].clone(), layers(mut t, names[0..i]))) }
+    (layers(mut t, names), move out)
+}
+
 /// Draws one definition.
 pub fn definition(mut t: std.Tape) -> str {
     let w = Writer { out: "", known: [] }
