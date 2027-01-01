@@ -1,7 +1,6 @@
 // Declares the case that ESC_BENCH_CASE names. main.mjs starts a process with this for each.
 import * as runner from "node:bench";
 import { readFileSync } from "node:fs";
-import { createEvaluator } from "../evaluator.js";
 import { cases, prepare } from "./cases.mjs";
 import { measured } from "./steady.mjs";
 
@@ -19,7 +18,9 @@ WebAssembly.Instance = class extends Instance {
   }
 };
 
-const module = new WebAssembly.Module(readFileSync(new URL("../esc.wasm", import.meta.url)));
+const evaluators = new URL(process.env.ESC_BENCH_EVALUATOR);
+const { createEvaluator } = await import(new URL("evaluator.js", evaluators));
+const module = new WebAssembly.Module(readFileSync(new URL("esc.wasm", evaluators)));
 const { yaml, host, length } = prepare(one);
 
 measured(runner, name, { samples: one.wait ? 20 : 40 }, async (context) => {

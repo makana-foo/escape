@@ -24,6 +24,7 @@ blood bench --hw --samples 41                # from the repository root; `-k imp
 cd evaluator
 npm run bench                                # every case, about 8 minutes
 npm run bench -- --rounds 5 tiny generated   # cases with these in their names
+npm run bench -- --against DIRECTORY         # with the evaluator.js and esc.wasm of another version
 ```
 
 - **Read allocations and instructions first.** `blood bench --hw` counts them, and they hardly vary. `blood bench --save NAME` and `--compare NAME` tell whether a change made something slower.
