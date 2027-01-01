@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
       - name: Install native and WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - name: Set up comparison tools
@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
       - name: Install native and WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - name: Set up comparison tools

@@ -5,7 +5,9 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: ["esc_*"]
-        common: Link { ld_flags: ["--allow-undefined"] }
+        links: [
+            Link { ld_flags: ["--allow-undefined"] }
+        ]
     }
     deps: [Dep { name: "escape", source: .Path { path: ".." }, caps: [] }]
 }

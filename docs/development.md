@@ -1,6 +1,6 @@
 # Develop and release escape
 
-Run these commands from the repository root. The workspace pins Blood 0.0.28.
+Run these commands from the repository root. The workspace pins Blood 0.0.29.
 
 ## Run the local checks
 
