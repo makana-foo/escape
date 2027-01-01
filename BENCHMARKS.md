@@ -60,6 +60,23 @@ The [Node host](tools/esc-wasm/run.mjs) runs both. It uses escape's module throu
 and crypter in JavaScript, and Pulumi ESC's through Go's `wasm_exec.js`. The Pulumi ESC module includes the evaluator, fixture
 providers, and the Go runtime, not the SDK's test binary. Module sizes do not include either JavaScript file.
 
+## Load test
+
+The benchmarks evaluate one definition after another. A service evaluates many at once, and most of them wait for storage,
+providers or keys. `blood run esc_harness.main -- load` shows how both engines do then. It takes about 12 minutes and prints
+its results without saving them.
+
+- Both engines run in Node on one thread, behind the [same JavaScript host](tools/esc-wasm/load.mjs), and return the whole
+  environment with full traces. Pulumi ESC has a [bridge to that host](tools/esc-reference/wasm_host.go), which evaluates each
+  definition in a goroutine of one instance. escape uses an instance for each evaluation that overlaps others.
+- Half of the evaluations of the `service` mix are settings alone, 35% have an import, a provider and a secret, and 15% have
+  three imports, two providers and three secrets. In `service+large`, 1% have 200 objects.
+- With clients, each asks again once it has an answer. With a rate, evaluations arrive at random whether others are done or
+  not, and one that has to wait counts from when it was due. Those that have not begun at the end are unserved.
+- The latency is what an evaluation takes on top of the 1 to 10 ms that the host waits each time. `none` asks the host the
+  same and evaluates nothing, so it shows what the test itself takes.
+- Every answer is compared with that of an evaluation alone, and those with the other engine's.
+
 ## Workloads
 
 Workloads without a number use Pulumi ESC's evaluator fixtures unchanged. The [workload generator](programs/esc_shapes.blood)

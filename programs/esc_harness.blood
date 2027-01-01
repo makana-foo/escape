@@ -70,6 +70,11 @@ pub enum Task {
         @cli.Command(help: "Target milliseconds per sample", default: "1000") millis: u64,
         @cli.Command(help: "Write what it measured to benchmarks/") write: bool,
     },
+    /// Evaluate many definitions at once with escape and Pulumi ESC in WebAssembly
+    Load {
+        @cli.Command(help: "Seconds to measure each load", default: "5") seconds: u64,
+        @cli.Command(help: "Seconds to warm up an engine", default: "8") warmup: u64,
+    },
     /// Redraw the charts and page in benchmarks/ from results.json, without measuring
     Chart,
 }
@@ -295,6 +300,7 @@ priv fn build_reference_wasm(go: str, module: str, repository: str) -> (str, str
     let command = "$package/wasm"
     std.sys.Fs.make_dir_all(command)?
     std.sys.write_text("$command/main.go", std.sys.Fs.read_text("$repository/$TOOLS/wasm_main.go")?)?
+    std.sys.write_text("$command/host.go", std.sys.Fs.read_text("$repository/$TOOLS/wasm_host.go")?)?
     let providers = excerpt("$package/eval_test.go", "type errorProvider struct{}", "type testEnvironments struct")?
     let crypter = excerpt("$package/crypt_test.go", "type rot128 struct{}", "func TestCrypt(")?
     let imports = "\t\"context\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pulumi/pulumi/sdk/v3/go/common/esc\"\n\t\"github.com/pulumi/pulumi/sdk/v3/go/common/esc/schema\"\n"
@@ -893,6 +899,82 @@ priv fn wasm_limits(wasm: Wasm, requested: Vec<str>) -> bool needs { std.sys.Env
     ok
 }
 
+// ---- Load
+
+// How evaluations arrive: from `clients` that each wait for an answer before they ask again, or `rate` in
+// a second whether others are done or not. tools/esc-wasm/load.mjs has the mixes and waits.
+@derive(std.Json)
+struct Scenario { mix: str, waits: str, clients: u64 = 0, rate: u64 = 0 }
+
+@derive(std.Json)
+struct LoadRequest {
+    engine: str, scenario: Scenario, seconds: u64, warmup: u64,
+    // escape's module, and Pulumi ESC's with the JavaScript that it needs.
+    module: str, reference: str, runtime: str,
+}
+
+@derive(std.Json)
+struct LoadResult {
+    // Of what the definitions evaluate to, and how often each asks the host.
+    digest: str, asked: str,
+    completed: u64, wrong: u64, unserved: u64, per_second: f64,
+    // Milliseconds on top of what the host waits for.
+    p50: f64, p95: f64, p99: f64,
+    cpu_ms: f64, busy: f64, most_at_once: u64, made: u64, memory: u64, resident: u64,
+}
+
+priv fn Scenario.title(s: Scenario) -> str {
+    let host = if s.waits == "none" { "the host answers at once" } else { "the host takes 1 to 10 ms to answer" }
+    let load = if s.rate != 0 { "${s.rate} evaluations a second" } else if s.clients == 1 { "1 client" } else { "${s.clients} clients" }
+    "$load, ${s.mix} mix, $host"
+}
+
+priv fn column(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+priv fn fixed(value: f64, digits: u64) -> str { std.text.fmt_f64_fixed(value, digits) }
+
+priv fn milliseconds(value: f64) -> str { "${fixed(value, if value < 100.0 { 1 } else { 0 })} ms" }
+
+priv fn load_test(rig: Rig, wasm: Wasm, seconds: u64, warmup: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let scenarios = Vec.new<Scenario>()
+    for clients in [1u64, 8, 64] { scenarios.push(Scenario { mix: "service", waits: "none", clients }) }
+    for rate in [50u64, 100, 200, 300, 1000, 2000, 4000] { scenarios.push(Scenario { mix: "service", waits: "slow", rate }) }
+    for rate in [100u64, 1000] { scenarios.push(Scenario { mix: "service+large", waits: "slow", rate }) }
+    let ok = true
+    for scenario in scenarios {
+        say("\n${scenario.title()}")?
+        say("              served/s  unserved   added p50       p95       p99    CPU each   busy  at once    made  WASM MiB  RSS MiB")?
+        let digest = ""
+        let asked = ""
+        for engine in ["none", "escape", "pulumi"] {
+            let request = LoadRequest {
+                engine: engine.clone(), scenario: scenario.clone(), seconds, warmup: if engine == "none" { 1 } else { warmup },
+                module: wasm.module.clone(), reference: rig.module.clone(), runtime: rig.runtime.clone(),
+            }
+            let out = run(wasm.node, ["tools/esc-wasm/load.mjs"], std.json.encode(request), [], 300, "")?
+            if !succeeded(out) { fail trouble("$engine: ${out.status} ${clipped(out.stderr.trim(), 400)}") }
+            let found = std.json.decode<LoadResult>(out.stdout) catch { _ => fail trouble("$engine: unexpected output ${clipped(out.stdout, 200)}") }
+            let line = "  $engine${column("", 10 - engine.len())}"
+            line.push("${column(fixed(found.per_second, 0), 10)}${column("${found.unserved}", 10)}")
+            line.push("${column(milliseconds(found.p50), 12)}${column(milliseconds(found.p95), 10)}${column(milliseconds(found.p99), 10)}")
+            line.push("${column("${fixed(found.cpu_ms, 2)} ms", 12)}${column("${fixed(found.busy * 100.0, 0)}%", 7)}")
+            line.push("${column("${found.most_at_once}", 9)}${column("${found.made}", 8)}${column("${found.memory / MIB}", 10)}${column("${found.resident / MIB}", 9)}")
+            say(line)?
+            if found.wrong != 0 { say("  FAIL: ${found.wrong} answers differ from those of an evaluation alone")?; ok = false }
+            if engine == "escape" { digest = found.digest.clone() }
+            if engine == "pulumi" && found.digest != digest { say("  FAIL: the engines evaluate to different environments")?; ok = false }
+            if engine == "escape" { asked = found.asked.clone() }
+            if engine == "pulumi" && found.asked != asked { say("  FAIL: the engines ask the host ${asked} and ${found.asked}")?; ok = false }
+        }
+    }
+    ok
+}
+
 // ---- Benchmark
 
 @derive(Copy)
@@ -1106,6 +1188,7 @@ priv fn perform(task: Task, temp: str) -> bool needs { std.sys.Fs, std.sys.Env, 
             bench(prepare(temp, blood_bin)?, prepare_wasm(temp)?, workloads, samples, millis, write)?
             true
         },
+        .Load { seconds, warmup } => load_test(prepare(temp, .None)?, prepare_wasm(temp)?, seconds, warmup)?,
         .Chart => { redraw()?; true },
     }
 }
