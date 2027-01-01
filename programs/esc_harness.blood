@@ -848,6 +848,8 @@ struct WasmResult {
     error: str, ns: Vec<f64>, repeats: u64,
     // Nanoseconds that one in 100 evaluations takes longer than.
     p99: f64,
+    // Why the times say little, if they do.
+    unsteady: str,
     // The memory of an instance before and after one evaluation, and the most of its stack in use.
     at_rest: u64, used: u64, stack: u64,
 }
@@ -999,6 +1001,9 @@ struct Timing { median: f64, least: f64, most: f64, repeats: u64, bytes: u64 }
 
 struct Workload { name: str, root: str, imports: str, source: str }
 
+// How many processes may be tried for one that the rest of the machine does not disturb.
+priv const WASM_TRIES: u64 = 5
+
 // The peak a benchmark process reports in KiB on standard error, in bytes; zero where it cannot tell.
 priv fn peak_of(stderr: str) -> u64 {
     for line in stderr.lines() {
@@ -1043,12 +1048,20 @@ priv fn measure(rig: Rig, work: Workload, go: bool, samples: u64, millis: u64) -
 
 // The same work in WebAssembly, by the evaluator for JavaScript or with `runtime` by Pulumi ESC's
 // module, which has to write what the native build of the same evaluator wrote.
-priv fn measure_wasm(wasm: Wasm, module: str, runtime: str, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Trouble } {
+priv fn measure_wasm(wasm: Wasm, module: str, runtime: str, work: Workload, written: str, samples: u64, millis: u64) -> (Timing, WasmResult) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
     let go = !runtime.is_empty()
-    let found = run_wasm(Wasm { node: wasm.node.clone(), module: module.clone(), size: 0, gzip_size: 0 }, WasmRequest {
+    let engine = Wasm { node: wasm.node.clone(), module: module.clone(), size: 0, gzip_size: 0 }
+    let request = WasmRequest {
         name: work.name.clone(), source: work.source.clone(), environments: work.imports.clone(), context: CONTEXT,
         samples, millis, runtime: runtime.clone(), expected: if go { "" } else { written.clone() },
-    })?
+    }
+    let found = run_wasm(engine, request)?
+    for _ in 1..WASM_TRIES {
+        if found.unsteady.is_empty() { break }
+        say("${work.name}, WASM: measuring again, as the time of an evaluation ${found.unsteady}")?
+        found = run_wasm(engine, request)?
+    }
+    if !found.unsteady.is_empty() { fail trouble("${work.name} in WebAssembly: the time of an evaluation ${found.unsteady}") }
     if !found.error.is_empty() { fail trouble("${work.name} in WebAssembly: ${found.error}") }
     if go && found.checksum != std.text.fmt_hex_u64(escape_testing.checksum(written.trim_end()), 16) {
         fail trouble("${work.name}: WebAssembly wrote something else than the native build")

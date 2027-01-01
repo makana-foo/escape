@@ -58,7 +58,8 @@ The raw data also records escape's WASM stack use: the deepest write into patter
 A time sample is elapsed wall time divided by the number of operations. For native builds, each sample runs in a separate
 process. The repetition count is set separately for each engine so that a sample takes about a second and startup is a small
 part of it. Node times the WASM modules in one process each, [once they are steady](#look-for-what-is-slow-in-escape), and
-compares every output with the first.
+compares every output with the first. A process whose times still change by more than 10% is replaced by a new one, up to
+four times.
 
 For each workload, the driver compares the native outputs as parsed JSON and checks that each WASM module returns what its
 own native build wrote. A mismatch aborts the run.

@@ -161,13 +161,13 @@ async function time() {
     if (data.error) throw data.error;
     found = { ...summarize(data.samples), repeats: data.samples[0].operations };
   }
-  if (found.unsteady) throw new Error(`the time of an evaluation ${found.unsteady}`);
-  return { ns: found.each, repeats: found.repeats, p99: found.histogram.percentile(99) };
+  const { each, repeats, histogram, unsteady = "" } = found;
+  return { ns: each, repeats, p99: histogram.percentile(99), unsteady };
 }
 
 // Measured first, as Go's instance is used again.
 const taken = await measure();
-const times = request.samples > 0 ? await time() : { ns: [], repeats: 0, p99: 0 };
+const times = request.samples > 0 ? await time() : { ns: [], repeats: 0, p99: 0, unsteady: "" };
 console.log(JSON.stringify({ ...times, ...taken }));
 // A Go instance stays alive.
 process.exit();
