@@ -238,6 +238,11 @@ priv fn new_expr(mut r: Run, move expr: Expr) -> u64 {
 
 priv fn new_schema(mut r: Run, move node: SchemaNode) -> u64 { add_schema_node(mut r.g.schemas, move node) }
 
+priv fn new_record(mut r: Run, move names: Vec<str>, move ids: Vec<u64>, additional: Option<u64>) -> u64 {
+    let record = record_node(r.g.schemas, move names, move ids, additional)
+    add_schema_node(mut r.g.schemas, move record)
+}
+
 pub fn expr_span(g: Graph, expr: u64) -> Option<Span> {
     let node = g.exprs[expr].node ?? { return .None }
     g.ast.nodes[node].span
@@ -293,34 +298,92 @@ pub fn own_member(g: Graph, value: u64, key: str) -> Option<u64> {
     .None
 }
 
-/// An object value's keys, with those of its bases, per JSON merge patch.
-pub fn merged_keys(g: Graph, value: u64) -> Vec<str> {
-    let .Object { keys, .. } = g.values[value].data else { return [] }
-    if g.first_keys.len() != 0 && g.first_keys.get_view(value) is .Some(first) { return first.to_owned() }
-    let base = g.values[value].base ?? { return keys.clone() }
-    let below = merged_keys(g, base)
-    if below.is_empty() { return keys.clone() }
-    let out = Vec.with_capacity<str>(std.num.max(keys.len(), below.len()))
-    let i = 0u64
-    for key in move below {
-        while i < keys.len() && std.text.cmp(keys[i], key) is .Less {
-            out.push(keys[i].clone())
-            i += 1
+/// A member of an object value: `id`, which is member `index` of the data of `owner`.
+@derive(Copy)
+pub struct Member { owner: u64, index: u64, id: u64 }
+
+pub fn member_key(g: Graph, m: Member) -> view str from { g } {
+    let .Object { keys, .. } = g.values[m.owner].data else { return "" }
+    keys[m.index]
+}
+
+priv fn own_members(g: Graph, value: u64) -> Vec<Member> {
+    let .Object { ids, .. } = g.values[value].data else { return [] }
+    let out = Vec.with_capacity<Member>(ids.len())
+    for i in 0..ids.len() { out.push(Member { owner: value, index: i, id: ids[i] }) }
+    out
+}
+
+/// An object value's members in the order of their keys, with those of its bases, per JSON merge patch.
+pub fn merged_members(g: Graph, value: u64) -> Vec<Member> {
+    if g.first_keys.len() != 0 && g.first_keys.get_view(value) is .Some(first) {
+        let out = Vec.with_capacity<Member>(first.len())
+        for key in first { if find_member(g, value, key) is .Some(found) { out.push(found) } }
+        return out
+    }
+    if g.values[value].base.is_none() { return own_members(g, value) }
+    let runs = Vec.new<Vec<Member>>()
+    let at = Option.Some(value)
+    while at is .Some(layer) {
+        if !(g.values[layer].data is .Object { .. }) { break }
+        // What `fn::final` or `fn::validate` returned lists no more than that here either.
+        if layer != value && g.first_keys.contains(layer) {
+            runs.push(merged_members(g, layer))
+            break
         }
-        if i < keys.len() && keys[i] == key { i += 1 }
-        out.push(move key)
+        runs.push(own_members(g, layer))
+        at = g.values[layer].base
     }
-    while i < keys.len() {
-        out.push(keys[i].clone())
-        i += 1
+    // Neighbours are merged, and then those that makes, so that each member is compared only a few times.
+    while runs.len() > 1 {
+        let next = Vec.with_capacity<Vec<Member>>(runs.len() / 2 + 1)
+        for i in 0..runs.len() / 2 { next.push(overriding(g, runs[2 * i], runs[2 * i + 1])) }
+        if runs.len() % 2 == 1 { next.push(runs.pop() ?? []) }
+        runs = move next
     }
+    runs.pop() ?? []
+}
+
+// The members of both, or of `above` for the keys that both have.
+priv fn overriding(g: Graph, above: Vec<Member>, below: Vec<Member>) -> Vec<Member> {
+    let out = Vec.with_capacity<Member>(above.len() + below.len())
+    let j = 0u64
+    for m in above {
+        while j < below.len() {
+            let order = std.text.cmp(member_key(g, below[j]), member_key(g, m))
+            if order is .Greater { break }
+            if order is .Less { out.push(below[j]) }
+            j += 1
+        }
+        out.push(m)
+    }
+    while j < below.len() {
+        out.push(below[j])
+        j += 1
+    }
+    out
+}
+
+priv fn find_member(g: Graph, value: u64, key: str) -> Option<Member> {
+    let at = Option.Some(value)
+    while at is .Some(layer) {
+        let .Object { keys, ids } = g.values[layer].data else { return .None }
+        if position_of(keys, key) is .Some(index) { return .Some(Member { owner: layer, index, id: ids[index] }) }
+        at = g.values[layer].base
+    }
+    .None
+}
+
+priv fn keys_of_members(g: Graph, members: Vec<Member>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(members.len())
+    for m in members { out.push(member_key(g, m).to_owned()) }
     out
 }
 
 priv fn keep_keys(mut g: Graph, value: u64) {
     if g.first_keys.contains(value) || !(g.values[value].data is .Object { .. }) { return }
     if g.values[value].base is .Some(below) { keep_keys(mut g, below) }
-    let keys = merged_keys(g, value)
+    let keys = keys_of_members(g, merged_members(g, value))
     g.first_keys.insert(value, move keys)
 }
 
@@ -333,7 +396,7 @@ priv fn keep_keys_until(mut g: Graph, value: u64, secret: bool) -> bool {
         .List(items) => items.clone(),
         .Object { .. } => {
             let found = Vec.new<u64>()
-            for key in merged_keys(g, value) { if member(g, value, key) is .Some(child) { found.push(child) } }
+            for m in merged_members(g, value) { found.push(m.id) }
             found
         },
         _ => [],
@@ -381,9 +444,7 @@ priv fn contains_unknowns(g: Graph, value: u64) -> bool {
             for i in 0..items.len() { if contains_unknowns(g, items[i]) { return true } }
         },
         .Object { .. } => {
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) && contains_unknowns(g, child) { return true }
-            }
+            for m in merged_members(g, value) { if contains_unknowns(g, m.id) { return true } }
         },
         _ => (),
     }
@@ -400,9 +461,7 @@ priv fn observable_unknowns(g: Graph, value: u64, rotating: bool) -> bool {
             for i in 0..items.len() { if observable_unknowns(g, items[i], rotating) { return true } }
         },
         .Object { .. } => {
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) && observable_unknowns(g, child, rotating) { return true }
-            }
+            for m in merged_members(g, value) { if observable_unknowns(g, m.id, rotating) { return true } }
         },
         _ => (),
     }
@@ -416,9 +475,7 @@ priv fn contains_secrets(g: Graph, value: u64) -> bool {
             for i in 0..items.len() { if contains_secrets(g, items[i]) { return true } }
         },
         .Object { .. } => {
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) && contains_secrets(g, child) { return true }
-            }
+            for m in merged_members(g, value) { if contains_secrets(g, m.id) { return true } }
         },
         _ => (),
     }
@@ -503,9 +560,7 @@ pub fn plain_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
         },
         .Object { .. } => {
             let out = std.json.object()
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) { out.push(key, plain_json(g, child, redact)) }
-            }
+            for m in merged_members(g, value) { out.push(member_key(g, m).to_owned(), plain_json(g, m.id, redact)) }
             std.json.ObjectBuilder.finish(move out)
         },
     }
@@ -583,7 +638,7 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
                 ids.push(child)
                 names.push(keys[i].clone())
             }
-            let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
+            let schema = new_record(mut r, names.clone(), move schemas, .None)
             new_value(mut r, Value { def, schema, secret, data: .Object { keys: move names, ids: move ids } })
         },
     }
@@ -620,10 +675,9 @@ priv fn gather(g: Graph, value: u64, path: str, mut out: ProviderValue) -> std.j
         },
         .Object { .. } => {
             let object = std.json.object()
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) {
-                    object.push(key, gather(g, child, property_path(path, key), mut out))
-                }
+            for m in merged_members(g, value) {
+                let key = member_key(g, m).to_owned()
+                object.push(key, gather(g, m.id, property_path(path, key), mut out))
             }
             std.json.ObjectBuilder.finish(move object)
         },
@@ -788,7 +842,7 @@ priv fn declare_literal(mut r: Run, path: str, node: u64, base: Option<u64>) -> 
 priv fn declare_node(mut r: Run, path: str, node: u64, base: Option<u64>, move items: Vec<u64>, move keys: Vec<str>) -> u64 {
     let schema = match r.g.ast.nodes[node].kind {
         .Array | .Concat => new_schema(mut r, .Array(ALWAYS)),
-        .Object => new_schema(mut r, .Record { names: [], ids: [], additional: .Some(ALWAYS) }),
+        .Object => new_record(mut r, [], [], .Some(ALWAYS)),
         .Split => {
             let text = new_schema(mut r, .Type("string"))
             new_schema(mut r, .Array(text))
@@ -1015,7 +1069,7 @@ priv fn members(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
         return .Done(new_value(mut r, Value { def: f.x, schema, data: .List(move ids) }))
     }
     let names = r.g.exprs[f.x].keys.clone()
-    let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
+    let schema = new_record(mut r, names.clone(), move schemas, .None)
     .Done(new_value(mut r, Value { def: f.x, schema, data: .Object { keys: move names, ids: move ids } }))
 }
 
@@ -1355,7 +1409,7 @@ priv fn wrap(mut r: Run, def: u64, key: str, child: u64) -> u64 {
     ids.push(child)
     let schemas = Vec.new<u64>()
     schemas.push(r.g.values[child].schema)
-    let schema = new_schema(mut r, .Record { names: keys.clone(), ids: move schemas, additional: .None })
+    let schema = new_record(mut r, keys.clone(), move schemas, .None)
     new_value(mut r, Value { def, schema, data: .Object { keys: move keys, ids: move ids } })
 }
 
@@ -1789,9 +1843,7 @@ priv fn unspeakable(g: Graph, value: u64) -> Option<str> {
             for i in 0..items.len() { if unspeakable(g, items[i]) is .Some(found) { return .Some(found.clone()) } }
         },
         .Object { .. } => {
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) && unspeakable(g, child) is .Some(found) { return .Some(found.clone()) }
-            }
+            for m in merged_members(g, value) { if unspeakable(g, m.id) is .Some(found) { return .Some(found.clone()) } }
         },
         _ => (),
     }
@@ -1873,9 +1925,7 @@ priv fn export_marks(mut g: Graph, from: u64, value: u64, environment: u32) {
     // Members of a base that nothing overrides take this name, not "<import>". When that is this name,
     // it makes no difference, so each value below an import only marks its own members.
     if environment != IMPORTED && g.values[value].base.is_some() && g.values[value].data is .Object { .. } {
-        for key in merged_keys(g, value) {
-            if member(g, value, key) is .Some(child) { export_marks(mut g, value, child, environment) }
-        }
+        for m in merged_members(g, value) { export_marks(mut g, value, m.id, environment) }
     } else {
         let count = match g.values[value].data {
             .List(items) => items.len(),
@@ -2030,7 +2080,7 @@ priv fn finish_imports(mut r: Run, f: Frame) {
         ids.push(f.ids[i])
         schemas.push(r.g.values[f.ids[i]].schema)
     }
-    let schema = new_schema(mut r, .Record { names: names.clone(), ids: move schemas, additional: .None })
+    let schema = new_record(mut r, names.clone(), move schemas, .None)
     let def = named_def(mut r, "imports")
     r.g.exprs[def].schema = schema
     r.g.exprs[def].state = .Done
@@ -2082,7 +2132,7 @@ priv fn declare_root(mut r: Run, ctx: u64) -> u64 {
         }
     }
     let node = r.g.ast.add(Node { kind: .Object })
-    let schema = new_schema(mut r, .Record { names: [], ids: [], additional: .Some(ALWAYS) })
+    let schema = new_record(mut r, [], [], .Some(ALWAYS))
     let root = new_expr(mut r, Expr {
         kind: .Node, node: .Some(node), path: "<$name>", base, schema,
         items: move items, keys: move names,

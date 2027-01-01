@@ -409,11 +409,9 @@ priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: s
             write_child(mut out, g, value, ids[i], environment, traced)
         }
     } else {
-        for key in merged_keys(g, value) {
-            if member(g, value, key) is .Some(child) {
-                out.key(key)
-                write_child(mut out, g, value, child, environment, traced)
-            }
+        for m in merged_members(g, value) {
+            out.key(member_key(g, m))
+            write_child(mut out, g, value, m.id, environment, traced)
         }
     }
     out.end_object()
@@ -421,9 +419,7 @@ priv fn write_properties(mut out: JsonText, g: Graph, value: u64, environment: s
 
 priv fn root_json(g: Graph, value: u64, redact: bool) -> std.json.Value {
     let out = std.json.object()
-    for key in merged_keys(g, value) {
-        if member(g, value, key) is .Some(child) { out.push(key, plain_json(g, child, redact)) }
-    }
+    for m in merged_members(g, value) { out.push(member_key(g, m).to_owned(), plain_json(g, m.id, redact)) }
     std.json.ObjectBuilder.finish(move out)
 }
 
@@ -763,10 +759,9 @@ priv fn project(g: Graph, value: u64, path: str, mut secrets: Vec<str>, mut unkn
         },
         .Object { .. } => {
             let out = std.json.object()
-            for key in merged_keys(g, value) {
-                if member(g, value, key) is .Some(child) {
-                    out.push(key, project(g, child, property_path(path, key), mut secrets, mut unknowns))
-                }
+            for m in merged_members(g, value) {
+                let key = member_key(g, m).to_owned()
+                out.push(key, project(g, m.id, property_path(path, key), mut secrets, mut unknowns))
             }
             std.json.ObjectBuilder.finish(move out)
         },
@@ -782,10 +777,9 @@ pub fn evaluate_with_host(source: str, name: str, environments: std.json.Value, 
     let values = std.json.ObjectBuilder.finish(move empty)
     if run.value is .Some(root) {
         let out = std.json.object()
-        for key in merged_keys(run.graph, root) {
-            if member(run.graph, root, key) is .Some(child) {
-                out.push(key, project(run.graph, child, property_path("", key), mut secrets, mut unknowns))
-            }
+        for m in merged_members(run.graph, root) {
+            let key = member_key(run.graph, m).to_owned()
+            out.push(key, project(run.graph, m.id, property_path("", key), mut secrets, mut unknowns))
         }
         values = std.json.ObjectBuilder.finish(move out)
     }

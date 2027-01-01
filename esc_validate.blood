@@ -334,12 +334,14 @@ priv fn check_kind(g: Graph, mut diags: Vec<Diag>, root: std.json.Value, value: 
         },
         .Object { .. } => {
             if !check_type(g, mut diags, "object", accept, loc) { return false }
-            let keys = merged_keys(g, value)
+            let members = merged_members(g, value)
+            let keys = keys_of_members(g, members)
             let errors = Vec.new<str>()
             schema_size(mut errors, accept, "", keys.len(), "object")
             let ok = complain_all(g, mut diags, loc, errors)
-            for key in keys {
-                let child = member(g, value, key) ?? continue
+            for m in members {
+                let child = m.id
+                let key = member_key(g, m)
                 let rule = property_of(accept, key) ?? additional_of(accept)
                 if !check_value(g, mut diags, root, child, rule, depth + 1) { ok = false }
             }

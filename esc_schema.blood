@@ -349,8 +349,110 @@ pub enum SchemaNode {
     Array(u64),
     // `schema.Tuple`, which admits no further elements.
     Tuple(Vec<u64>),
-    // `schema.Record`: every property is required, and `names` are sorted.
-    Record { names: Vec<str>, ids: Vec<u64>, additional: Option<u64> },
+    // `schema.Record`: every property is required, and `names` are sorted. Made by `record_node`.
+    Record { names: Vec<str>, ids: Vec<u64>, additional: Option<u64>, simple: bool },
+    // What merging an object over `below` makes, which is simple, as both are. `above` is a record of the
+    // properties that this adds or changes, merged already. Each environment adds to the schema of what
+    // it imports, and few of these are ever written, so nothing repeats the other properties before that.
+    Merged { below: u64, above: u64 },
+}
+
+pub fn record_node(nodes: Vec<SchemaNode>, move names: Vec<str>, move ids: Vec<u64>, additional: Option<u64>) -> SchemaNode {
+    let simple = additional.is_none()
+    for id in ids { if !is_simple(nodes, id) { simple = false } }
+    .Record { names: move names, ids: move ids, additional, simple }
+}
+
+// Whether merging it over itself changes nothing, be it as a part of something else. That is so unless
+// it has the JSON of an object, which can say what other members are.
+priv fn is_simple(nodes: Vec<SchemaNode>, id: u64) -> bool {
+    match nodes[id] {
+        .Json(json) => schema_kind(json) != "object",
+        .Record { simple, .. } => simple,
+        _ => true,
+    }
+}
+
+priv fn has_fields(nodes: Vec<SchemaNode>, id: u64) -> bool { nodes[id] is .Record { .. } | .Merged { .. } }
+
+// The schema of property `name` of a record or a merged schema.
+priv fn field_of(nodes: Vec<SchemaNode>, id: u64, name: str) -> Option<u64> {
+    let at = id
+    loop {
+        let record = if nodes[at] is .Merged { above, .. } { above } else { at }
+        if nodes[record] is .Record { names, ids, .. } && position_of(names, name) is .Some(index) { return .Some(ids[index]) }
+        let .Merged { below, .. } = nodes[at] else { return .None }
+        at = below
+    }
+}
+
+// Property `index` of a record.
+@derive(Copy)
+struct Field { record: u64, index: u64 }
+
+priv fn field_name(nodes: Vec<SchemaNode>, f: Field) -> view str from { nodes } {
+    let .Record { names, .. } = nodes[f.record] else { return "" }
+    names[f.index]
+}
+
+priv fn field_schema(nodes: Vec<SchemaNode>, f: Field) -> u64 {
+    if nodes[f.record] is .Record { ids, .. } { ids[f.index] } else { ALWAYS }
+}
+
+// The properties of a record or a merged schema in the order of their names.
+priv fn fields_of(nodes: Vec<SchemaNode>, id: u64) -> Vec<Field> {
+    let runs = Vec.new<Vec<Field>>()
+    let at = id
+    loop {
+        let record = if nodes[at] is .Merged { above, .. } { above } else { at }
+        if nodes[record] is .Record { ids, .. } {
+            let run = Vec.with_capacity<Field>(ids.len())
+            for index in 0..ids.len() { run.push(Field { record, index }) }
+            runs.push(move run)
+        }
+        let .Merged { below, .. } = nodes[at] else { break }
+        at = below
+    }
+    // Neighbours first, and then what that makes, so that each is compared only a few times.
+    while runs.len() > 1 {
+        let next = Vec.with_capacity<Vec<Field>>(runs.len() / 2 + 1)
+        for i in 0..runs.len() / 2 { next.push(fields_over(nodes, runs[2 * i], runs[2 * i + 1])) }
+        if runs.len() % 2 == 1 { next.push(runs.pop() ?? []) }
+        runs = move next
+    }
+    runs.pop() ?? []
+}
+
+priv fn fields_over(nodes: Vec<SchemaNode>, above: Vec<Field>, below: Vec<Field>) -> Vec<Field> {
+    let out = Vec.with_capacity<Field>(above.len() + below.len())
+    let j = 0u64
+    for field in above {
+        while j < below.len() {
+            let order = std.text.cmp(field_name(nodes, below[j]), field_name(nodes, field))
+            if order is .Greater { break }
+            if order is .Less { out.push(below[j]) }
+            j += 1
+        }
+        out.push(field)
+    }
+    while j < below.len() {
+        out.push(below[j])
+        j += 1
+    }
+    out
+}
+
+// A record that is the same as a merged schema.
+priv fn as_record(mut nodes: Vec<SchemaNode>, id: u64) -> u64 {
+    if !(nodes[id] is .Merged { .. }) { return id }
+    let names = Vec.new<str>()
+    let ids = Vec.new<u64>()
+    for f in fields_of(nodes, id) {
+        names.push(field_name(nodes, f).to_owned())
+        ids.push(field_schema(nodes, f))
+    }
+    let record = record_node(nodes, move names, move ids, .None)
+    add_schema_node(mut nodes, move record)
 }
 
 /// The kind a node's `type` names, or nothing.
@@ -360,7 +462,7 @@ pub fn schema_node_type(nodes: Vec<SchemaNode>, id: u64) -> str {
         .Type(kind) => kind.clone(),
         .Const { kind, .. } => kind.clone(),
         .Array(_) | .Tuple(_) => "array",
-        .Record { .. } => "object",
+        .Record { .. } | .Merged { .. } => "object",
     }
 }
 
@@ -376,7 +478,16 @@ pub fn schema_json(nodes: Vec<SchemaNode>, id: u64) -> std.json.Value {
             for i in 0..ids.len() { prefix.push(schema_json(nodes, ids[i])) }
             s_tuple(move prefix)
         },
-        .Record { names, ids, additional } => {
+        .Merged { .. } => {
+            let names = Vec.new<str>()
+            let schemas = Vec.new<std.json.Value>()
+            for f in fields_of(nodes, id) {
+                names.push(field_name(nodes, f).to_owned())
+                schemas.push(schema_json(nodes, field_schema(nodes, f)))
+            }
+            s_record(names, schemas, .None)
+        },
+        .Record { names, ids, additional, .. } => {
             let schemas = Vec.with_capacity<std.json.Value>(ids.len())
             for i in 0..ids.len() { schemas.push(schema_json(nodes, ids[i])) }
             let extra: Option<std.json.Value> = .None
@@ -424,7 +535,8 @@ pub fn write_schema_node(mut out: JsonText, nodes: Vec<SchemaNode>, id: u64) {
             out.bool(false)
             out.end_object()
         },
-        .Record { names, ids, additional } => {
+        .Merged { .. } => write_merged(mut out, nodes, id),
+        .Record { names, ids, additional, .. } => {
             out.begin_object()
             out.field_str("type", "object")
             if !names.is_empty() {
@@ -449,6 +561,27 @@ pub fn write_schema_node(mut out: JsonText, nodes: Vec<SchemaNode>, id: u64) {
     }
 }
 
+@inline(never)
+priv fn write_merged(mut out: JsonText, nodes: Vec<SchemaNode>, id: u64) {
+    let fields = fields_of(nodes, id)
+    out.begin_object()
+    out.field_str("type", "object")
+    if !fields.is_empty() {
+        out.member("properties")
+        out.begin_object()
+        for f in fields {
+            out.key(field_name(nodes, f))
+            write_schema_node(mut out, nodes, field_schema(nodes, f))
+        }
+        out.end_object()
+        out.member("required")
+        out.begin_array()
+        for f in fields { out.str(field_name(nodes, f)) }
+        out.end_array()
+    }
+    out.end_object()
+}
+
 /// `s_property` of the node at `id`.
 pub fn schema_node_property(nodes: Vec<SchemaNode>, id: u64, name: str) -> std.json.Value {
     if nodes[id] is .Json(json) { return s_property(json, name) }
@@ -462,10 +595,42 @@ pub fn add_schema_node(mut nodes: Vec<SchemaNode>, move node: SchemaNode) -> u64
 
 /// `merged_schema` of two nodes.
 pub fn merged_schema_node(mut nodes: Vec<SchemaNode>, base: u64, top: u64) -> u64 {
+    if !has_fields(nodes, base) || !has_fields(nodes, top) {
+        return merged_records(mut nodes, base, top)
+    }
+    if !is_simple(nodes, base) || !is_simple(nodes, top) {
+        let below = as_record(mut nodes, base)
+        return merged_records(mut nodes, below, as_record(mut nodes, top))
+    }
+    if nodes[top] is .Merged { below, .. } && below == base { return top }
+    let record = as_record(mut nodes, top)
+    let names: Vec<str> = []
+    let ids: Vec<u64> = []
+    if nodes[record] is .Record { names: own, ids: schemas, .. } {
+        names = own.clone()
+        ids = schemas.clone()
+    }
+    for i in 0..ids.len() {
+        if field_of(nodes, base, names[i]) is .Some(under) { ids[i] = merged_schema_node(mut nodes, under, ids[i]) }
+    }
+    let above = record_node(nodes, move names, move ids, .None)
+    let added = add_schema_node(mut nodes, move above)
+    add_schema_node(mut nodes, .Merged { below: base, above: added })
+}
+
+/// `merged_schema_node` of a schema that was merged over `before` already, which is now a part of `base`.
+pub fn remerged_schema_node(mut nodes: Vec<SchemaNode>, before: Option<u64>, base: u64, top: u64) -> u64 {
+    if is_simple(nodes, base) && nodes[top] is .Merged { below, above } && before == Option.Some(below) {
+        return merged_schema_node(mut nodes, base, above)
+    }
+    merged_schema_node(mut nodes, base, top)
+}
+
+priv fn merged_records(mut nodes: Vec<SchemaNode>, base: u64, top: u64) -> u64 {
     let below_names = Vec.new<str>()
     let below = Vec.new<u64>()
     let below_extra: Option<u64> = .None
-    if nodes[base] is .Record { names, ids, additional } {
+    if nodes[base] is .Record { names, ids, additional, .. } {
         below_names = names.clone()
         below = ids.clone()
         below_extra = additional
@@ -473,7 +638,7 @@ pub fn merged_schema_node(mut nodes: Vec<SchemaNode>, base: u64, top: u64) -> u6
     let above_names = Vec.new<str>()
     let above = Vec.new<u64>()
     let above_extra: Option<u64> = .None
-    if nodes[top] is .Record { names, ids, additional } {
+    if nodes[top] is .Record { names, ids, additional, .. } {
         above_names = names.clone()
         above = ids.clone()
         above_extra = additional
@@ -513,7 +678,8 @@ pub fn merged_schema_node(mut nodes: Vec<SchemaNode>, base: u64, top: u64) -> u6
     let additional = if below_extra.is_none() { above_extra }
         else if above_extra.is_none() { below_extra }
         else { Option.Some(ALWAYS) }
-    add_schema_node(mut nodes, .Record { names: move names, ids: move ids, additional })
+    let record = record_node(nodes, move names, move ids, additional)
+    add_schema_node(mut nodes, move record)
 }
 
 /// Why a schema cannot be compiled, as `Schema.Compile` reports it.

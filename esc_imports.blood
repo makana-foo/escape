@@ -44,6 +44,35 @@ priv fn environment_layers(g: Graph, value: u64) -> Option<Vec<u64>> {
     .Some(move out)
 }
 
+// Whether an environment's value and those it is merged over are objects that hold nothing but what can be
+// shared. Each of them is only looked at once.
+priv fn is_shareable_environment(mut r: Run, value: u64) -> bool {
+    let unseen = Vec.new<u64>()
+    let at = Option.Some(value)
+    let shareable = true
+    while at is .Some(layer) {
+        if r.g.values[layer].shareable is .Some(known) {
+            shareable = known
+            break
+        }
+        unseen.push(layer)
+        at = r.g.values[layer].base
+    }
+    while unseen.len() != 0 {
+        let layer = unseen.pop() ?? 0u64
+        if r.g.values[layer].unknown || !(r.g.values[layer].data is .Object { .. }) { shareable = false }
+        let i = 0u64
+        while shareable {
+            let .Object { ids, .. } = r.g.values[layer].data else { break }
+            if i == ids.len() { break }
+            shareable = is_shareable(mut r, ids[i])
+            i += 1
+        }
+        r.g.values[layer].shareable = .Some(shareable)
+    }
+    shareable
+}
+
 // Another layer of an environment like `like`.
 priv fn new_layer(mut r: Run, like: u64, base: Option<u64>, schema: u64, move ids: Vec<u64>) -> u64 {
     let keys = keys_of(r.g, like)
@@ -56,6 +85,7 @@ priv fn new_layer(mut r: Run, like: u64, base: Option<u64>, schema: u64, move id
 // The environment with copies of what it shares for those of `keys`, which may then be changed. What it
 // does not share is its own already, and another copy of that would make a difference.
 priv fn with_own_values(mut r: Run, environment: u64, keys: [str]) -> u64 {
+    if keys.is_empty() { return environment }
     let layers = environment_layers(r.g, environment) ?? return environment
     let own = Set.new<str>()
     for key in keys {
@@ -81,6 +111,13 @@ priv fn copied_keys(mut r: Run, move layers: Vec<u64>, own: Set<str>) -> u64 {
         base = .Some(if changed { new_layer(mut r, layer, base, r.g.values[layer].schema, move ids) } else { layer })
     }
     base ?? 0u64
+}
+
+// The schema of `value` once what it is merged over is part of `base`.
+priv fn layer_schema(mut r: Run, base: u64, value: u64) -> u64 {
+    let before: Option<u64> = .None
+    if r.g.values[value].base is .Some(below) { before = .Some(r.g.values[below].schema) }
+    remerged_schema_node(mut r.g.schemas, before, r.g.values[base].schema, r.g.values[value].schema)
 }
 
 struct Overlay {
@@ -140,7 +177,7 @@ priv fn overlaid(mut r: Run, mut o: Overlay, value: u64, under: u64, outside: bo
         }
         data = Data.Object { keys: keys.clone(), ids: move merged }
     }
-    let schema = merged_schema_node(mut r.g.schemas, r.g.values[base].schema, r.g.values[value].schema)
+    let schema = layer_schema(mut r, base, value)
     let out = new_value(mut r, Value {
         def: r.g.values[value].def, base: .Some(base), schema, secret: r.g.values[value].secret,
         final: r.g.values[value].final, data: move data, shareable: .Some(true),
@@ -161,11 +198,15 @@ priv fn overlaid_member(mut r: Run, mut o: Overlay, id: u64, key: str, base: u64
 
 // The value of an import merged over those before it, as `merge` does to a copy of it.
 priv fn merge_import(mut r: Run, imported: u64, below: Option<u64>) -> u64 {
+    let shareable = is_shareable_environment(mut r, imported)
+    if below is .Some(value) { shareable = is_shareable_environment(mut r, value) && shareable }
+    if shareable && below.is_none() { return imported }
     let layers = environment_layers(r.g, imported) ?? return merge_copy(mut r, imported, below)
-    if below is .Some(value) && environment_layers(r.g, value).is_none() { return merge_copy(mut r, imported, below) }
+    if !shareable && below is .Some(value) && environment_layers(r.g, value).is_none() { return merge_copy(mut r, imported, below) }
     // The keys whose values cannot be shared.
     let copied = Set.new<str>()
     for layer in layers {
+        if shareable { break }
         let keys = keys_of(r.g, layer)
         let ids = members_of(r.g, layer)
         for i in 0..ids.len() {
@@ -196,8 +237,9 @@ priv fn merge_import(mut r: Run, imported: u64, below: Option<u64>) -> u64 {
             merge(mut r, own, under)
             ids[i] = own
         }
-        let schema = merged_schema_node(mut r.g.schemas, r.g.values[base].schema, r.g.values[layer].schema)
+        let schema = layer_schema(mut r, base, layer)
         base = new_layer(mut r, layer, .Some(base), schema, move ids)
+        if shareable { r.g.values[base].shareable = .Some(true) }
         if outside { o.lowest.insert(base); }
         outside = false
     }
@@ -209,7 +251,7 @@ priv fn merge_copy(mut r: Run, imported: u64, below: Option<u64>) -> u64 {
     let out = copy(mut r, imported)
     if below is .Some(value) {
         // Merging can change what is below as well.
-        let keys = merged_keys(r.g, value)
+        let keys = keys_of_members(r.g, merged_members(r.g, value))
         let under = with_own_values(mut r, value, keys)
         merge(mut r, out, .Some(under))
     }
