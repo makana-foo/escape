@@ -7,12 +7,9 @@
 | Speedup | **10.1×** | **17.3×** |
 | Memory saved | **88.8%** | **92.4%** |
 
-Both engines parse and evaluate each workload with full traces, then write JSON.
-Speedup divides Pulumi ESC's time by escape's; above 1× favors escape.
-Memory and size savings are percentages of Pulumi ESC's measurements.
-WebAssembly measures the [evaluator for JavaScript](../evaluator/README.md) as released: its time includes the request and result as JSON and calls to a JavaScript host, while Pulumi ESC's module has its fixtures compiled in. Both use an instance again.
-Native memory is peak process memory. WebAssembly memory is the linear memory of a new instance after one evaluation, excluding the rest of the Node process.
-See the [benchmark method](../BENCHMARKS.md) and [caveats](../BENCHMARKS.md#caveats).
+A speedup of 2× means escape takes half as long as Pulumi ESC. WebAssembly is the [evaluator for JavaScript](../evaluator/README.md), running in Node.
+
+See [what is compared](../BENCHMARKS.md#what-is-compared) and the [caveats](../BENCHMARKS.md#caveats).
 
 ## Native
 

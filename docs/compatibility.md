@@ -1,28 +1,32 @@
 # Check Pulumi ESC compatibility
 
-The default conformance run uses the Go evaluator in `github.com/pulumi/pulumi/sdk/v3` v3.283.0 and checks the SDK against the repository's pinned checksum. It compares results, not just whether an evaluation completes.
+escape is tested against the Go evaluator in `github.com/pulumi/pulumi/sdk/v3` v3.283.0. That is what "Pulumi ESC" means in these docs.
 
-| Check | What it compares |
+| Check | What has to match |
 | --- | --- |
-| Pulumi ESC fixtures | Values in open, check, and rotate modes, plus full environment output against Pulumi ESC's `expected.json` fixtures. |
-| [Syntax corpus](../tools/esc-reference/syntax-cases.json) | Full environment results for malformed and unusual definitions. |
-| Written documents | Encryption, decryption, and patch results after go-yaml re-marshals both sides. |
-| Pulumi ESC secret rewrite corpus | Written documents byte for byte. |
+| Pulumi ESC's own fixtures | The results of opening, checking, and rotating, and the full exported environment |
+| [Malformed and unusual definitions](../tools/esc-reference/syntax-cases.json) | The full exported environment |
+| Encryption, decryption, and patches | The rewritten YAML, ignoring formatting |
+| Pulumi ESC's own secret rewrite cases | The rewritten YAML, byte for byte |
 
-In these documents, Pulumi ESC means the Go evaluator that escape reimplements, at the version above.
+The results include values, schemas, traces, patches, and which expressions have errors or warnings. The wording and exact position of a diagnostic can differ. To compare those too, run `blood run esc_harness.main -- test --exact`. That can report a difference in "did you mean" suggestions when two names are equally close.
 
-The comparisons cover values, schemas, traces, patches, and where errors or warnings occur. Diagnostic wording and source locations can differ in the default comparison. Add `--exact` to `blood run esc_harness.main -- test` to compare those details too. When two names are equally close, Pulumi ESC can pick different “did you mean” suggestions, so exact comparisons can report a difference.
+Providers are compared with Pulumi ESC's test providers. escape doesn't include real ones.
 
-Use the [development guide](development.md) to run the pinned checks, try a newer Go SDK, or reproduce a generated failure. Performance measurements are separate; see the [benchmark method and caveats](../BENCHMARKS.md).
+To run the checks yourself or try a newer SDK, see the [development guide](development.md).
 
 ## Limits and differences
 
-The size and depth limits below are escape's own. A definition that exceeds one can still evaluate in Pulumi ESC.
+These definitions work in Pulumi ESC but not in escape, or give a different result:
 
-- Strings are UTF-8. `fn::fromBase64` reports an error if the decoded bytes are not. Pulumi ESC keeps them for `fn::toBase64` and emits them as `!!binary` in `fn::toYAML`. Keep binary data encoded when passing it through escape.
-- As in Pulumi ESC, an environment with `.inf` or `.nan` in its values or expressions cannot be exported: escape reports an error and returns no values. Rotation patches are still returned. Unlike Pulumi ESC, escape also refuses these numbers in the inputs and state of providers and rotators.
-- Definitions and values can nest 512 levels. The document and `values` are the first two levels, and each environment merged below a value adds one. Deeper nesting is reported. This fixed limit bounds stack use in WebAssembly. It also applies to text passed to `fn::fromJSON`.
-- Text made from a value by interpolation, `fn::toString`, `fn::toJSON`, or `fn::toYAML` can use up to one eighth of the remaining evaluation budget. Quoting at every nested level can make the text much larger than the original value.
-- As in Pulumi ESC, the `state` of `fn::rotate` must be an object literal. When a rotator returns a state that is secret as a whole, Pulumi ESC writes `fn::fromJSON` around an `fn::secret`, which neither can read back. `apply_patches` writes each member as a secret instead, which both can read. The names of the members are then in plaintext.
-- Rewrites and patch application keep the surrounding layout and comments instead of reformatting the document. Do not expect byte-for-byte agreement with go-yaml for arbitrary input. Only the first document is returned, and aliases are refused.
-- Provider comparisons use the test doubles of Pulumi ESC. escape does not implement real providers, and those checks do not cover live provider behavior.
+- **Deep nesting.** Definitions and values can nest 512 levels, including text passed to `fn::fromJSON`. The document and `values` count as two levels, and each environment merged below a value adds one. Deeper nesting is an error.
+- **Large generated text.** Text from interpolation, `fn::toString`, `fn::toJSON`, or `fn::toYAML` can use at most an eighth of the remaining evaluation budget. Nested `fn::toJSON` calls reach this quickly, because each one escapes the quotes of the last.
+- **Binary data.** `fn::fromBase64` reports an error if the result isn't UTF-8. Keep binary data encoded.
+- **`.inf` and `.nan` in providers.** escape refuses these numbers in the inputs and state of providers and rotators.
+- **Rotated state that is secret as a whole.** Pulumi ESC writes YAML that neither engine can read back. escape makes each member a secret instead, which both can read. The member names are in plaintext.
+- **Formatting of rewritten YAML.** escape keeps your layout and comments, so its output won't always match Pulumi ESC's byte for byte. It returns only the first document and refuses aliases.
+
+Two limits are the same in both and may still surprise you:
+
+- An environment that contains `.inf` or `.nan` can't be exported. You get an error and no values, but rotation patches are still returned.
+- The `state` of `fn::rotate` must be an object literal.

@@ -1,20 +1,26 @@
 # Use the CLI
 
-Run `escape < environment.yaml` with the native release executable, or run `blood run escape_cli.main < environment.yaml` from a checkout. The CLI reads UTF-8 YAML from standard input, with a 16 MiB input limit. It does not take a filename argument.
+The CLI reads YAML from standard input, up to 16 MiB. It doesn't take a filename:
+
+```sh
+escape < environment.yaml
+```
+
+From a checkout, use `blood run escape_cli.main` instead of `escape`.
 
 ## Run the WASI release
 
-Extract `escape-wasm32-wasi.tar.gz` and pass a self-contained definition (no imports) on standard input:
+Extract `escape-wasm32-wasi.tar.gz` and run it with a WASI runtime:
 
 ```sh
 wasmtime run escape.wasm < environment.yaml
 ```
 
-The WASI executable evaluates with default options and writes JSON to standard output. It does not read `ESC_` environment variables or accept import configuration. All `ESC_` controls below are native-only.
+The WASI module can't load imports and ignores the `ESC_` variables below. Use the native CLI if you need either.
 
 ## Supply imports and context
 
-Pass imports in `ESC_ENVIRONMENTS`. Keys are the exact names used in `imports`, and values are YAML strings or inline JSON definitions. The CLI does not load imports from disk or look them up remotely.
+Pass imported environments as JSON in `ESC_ENVIRONMENTS`. Use the same names as in `imports`, and give each definition as JSON or as a string of YAML. The CLI doesn't look for imports on disk or in Pulumi Cloud.
 
 ```sh
 ESC_NAME=app/dev \
@@ -27,30 +33,38 @@ values:
 YAML
 ```
 
-`ESC_NAME` names the root definition; it does not open a file or fetch an environment. `ESC_CONTEXT` supplies execution context as a JSON object. Imports and context default to `{}`.
+`ESC_NAME` sets the name of the environment you pass on standard input. `ESC_CONTEXT` sets the execution context as a JSON object.
 
-## Check a definition and read the result
-
-Set `ESC_CHECK=1` for symbolic checking. The normal result contains:
+## Read the result
 
 | Field | Meaning |
 | --- | --- |
-| `values` | Evaluated values. Unknown values appear as `null`. |
-| `secrets` | Property paths marked secret. |
-| `unknowns` | Property paths that are unknown, distinct from known `null` values. |
-| `diagnostics` | Diagnostic messages, with property paths when available. |
-| `patches` | Rotation replacements, when present, as `path` and `value` pairs. |
+| `values` | The evaluated values. Unknown values are `null`. |
+| `secrets` | Paths of the values that are secret. |
+| `unknowns` | Paths of the values that are unknown, so you can tell them from a real `null`. |
+| `diagnostics` | Errors and warnings, with a path where there is one. |
+| `patches` | New values from rotation, as `path` and `value` pairs. |
 
-Read `diagnostics` even when the command exits successfully. Definition errors can be reported in JSON without a failing exit status, and results can contain partial values. Invalid environment-variable JSON or a failed rewrite can fail the command instead.
+Always read `diagnostics`. A definition with errors can still exit successfully and return some of its values. The command itself fails for problems such as invalid JSON in an `ESC_` variable.
 
-**Treat the entire result as sensitive.** `secrets` labels paths; it does not redact their contents. This includes plaintext `fn::secret` arguments and values derived from them. `ESC_SHOW_SECRETS=1` allows an attempt to decrypt encrypted secrets in check mode; it is not an output-redaction switch. Normal evaluation already attempts decryption. The CLI has no decrypter, so encrypted secrets cannot be opened. `ESC_GOLDEN=1` is a fixture format, not a safer output format: it runs its own check and evaluation and can include revealed values even when `ESC_SHOW_SECRETS` is unset.
+**Treat the whole result as sensitive.** `secrets` tells you which values are secret, but `values` still has them in plaintext.
+
+## Check a definition
+
+Set `ESC_CHECK=1` to check a definition without opening providers. Checking doesn't decrypt secrets unless you also set `ESC_SHOW_SECRETS=1`. Leaving that variable unset does not hide plaintext secrets in the output.
+
+The CLI has no decryption key, so it can't open encrypted secrets in any mode.
+
+`ESC_GOLDEN=1` prints the format used by the test fixtures. It can reveal secrets even without `ESC_SHOW_SECRETS`.
 
 ## Rotate or rewrite a definition
 
-The CLI has no providers, rotators, or crypter. Use the [library](library.md) with host services to open provider-backed values, rotate credentials, or encrypt and decrypt secret arguments. The CLI exposes the following controls for inspecting results or working with existing patches:
+The CLI can't open providers, rotate credentials, or encrypt and decrypt secrets, because it has no providers, rotators, or keys. Use the [library](library.md) for that. These variables are for inspecting results and applying patches you already have:
 
-- `ESC_ROTATE=1` requests rotation. `ESC_ROTATE_PATHS` is a JSON array of property paths relative to `values`, such as `["credentials.database"]`. An empty array selects all rotators. Neither setting supplies a rotator.
-- `ESC_APPLY=1` writes YAML to standard output instead of returning JSON. Set `ESC_PATCHES` to an array of replacement objects, for example `[{"path":"values.example","value":"new"}]`. Each object can have a `secret` array of paths relative to the replacement value; `""` marks the entire replacement secret. This marks a value but does not encrypt it. If you omit `ESC_PATCHES`, the CLI attempts to generate the patches by evaluating in rotation mode.
-- `ESC_REWRITE=encrypt` or `ESC_REWRITE=decrypt` selects a secret rewrite and writes YAML instead of JSON. It takes precedence over normal evaluation and patch application. The executable fails when a secret needs a crypter; the switch does not add one. Use the exact spelling: any value other than `encrypt` selects decryption.
+- `ESC_ROTATE=1` evaluates in rotation mode. To select rotators, set `ESC_ROTATE_PATHS` to a JSON array of paths below `values`, such as `["credentials.database"]`. An empty array selects all of them.
+- `ESC_APPLY=1` applies the patches in `ESC_PATCHES` and prints the new YAML. Patches look like `[{"path":"values.example","value":"new"}]`. To mark parts of the value as secret, add `"secret"` to the patch with an array of paths within the value, or `[""]` for all of it. This marks them but doesn't encrypt them. Without `ESC_PATCHES`, the CLI tries to get patches by rotating.
+- `ESC_REWRITE=encrypt` or `ESC_REWRITE=decrypt` rewrites the secrets and prints the new YAML. It fails if a secret needs a key. Check your spelling: anything other than `encrypt` decrypts. This overrides the other modes.
 
-Set boolean switches to `1`. Rewrites and patch application return only the first YAML document. Write the result to a different file; redirecting output to the input file truncates it before escape reads it.
+Only `1` turns a switch on.
+
+Applying patches and rewriting secrets keep only the first YAML document. Write the output to a new file. If you redirect it to the input file, your shell empties that file before escape can read it.

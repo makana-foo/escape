@@ -1,45 +1,81 @@
 # Embed the library
 
-Use the Blood package `escape` and the `escape` namespace. Pass a definition as text, a name for the root environment, a JSON execution context, and an `EvalMode`.
+Add the Blood package `escape` and use the `escape` namespace. To evaluate, pass the definition as text, a name for it, an execution context as JSON, and an `EvalMode`.
 
 ## Evaluate and export
 
 | Function | Use it to |
 | --- | --- |
-| `evaluate_environment` | Evaluate, check, or rotate with imports from a JSON map of names to definitions. Returns an `Outcome` with the graph, diagnostics, and patches. |
-| `evaluate_with_loader` | Do the same with a host implementation of `Environments`. |
-| `evaluate_overlapping` | Do the same with a host implementation of `Deferred`, which works on several calls at the same time. |
-| `environment_json` | Serialize an `Outcome` as diagnostics and, when available, the `esc.Environment`, including values, expressions, schemas, traces, and execution context. |
-| `evaluated_environment_json` | Serialize only the `esc.Environment`. Returns `None` if no value was evaluated or the output exceeds `max_output`. |
-| `write_evaluated_environment` | Write the same to an `Output` in pieces of about 64 KiB, which takes less memory. Returns false where `evaluated_environment_json` returns `None`, possibly after writing some pieces. |
-| `evaluate_with_host` | Use map-based imports and return just values, secret and unknown paths, diagnostic strings, and patches. |
+| `evaluate_with_host` | Get plain values, with lists of secret and unknown paths, diagnostics, and patches. Imports come from a JSON map. |
+| `evaluate_environment` | Get an `Outcome` with the full graph, diagnostics, and patches. Imports come from a JSON map. |
+| `evaluate_with_loader` | Do the same, but load imports with your own `Environments`. |
+| `evaluate_overlapping` | Do the same with your own `Deferred`, which can answer several calls at once. |
+| `environment_json` | Turn an `Outcome` into JSON with its diagnostics and `esc.Environment`. |
+| `evaluated_environment_json` | Get only the `esc.Environment`. Returns `None` if nothing was evaluated or the JSON is larger than `max_output`. |
+| `write_evaluated_environment` | Write the same JSON to an `Output` in pieces, which takes less memory. Returns false where the function above returns `None`, but may have written some of it by then. |
 | `ProviderValue.to_esc_json`, `ProviderValue.from_esc_json` | Convert provider values to and from `esc.Value` JSON. |
-| `ProviderValue.members_to_esc_json` | Serialize the inputs of a provider or rotator as a JSON map of `esc.Value`s. |
+| `ProviderValue.members_to_esc_json` | Turn the inputs of a provider or rotator into a JSON map of `esc.Value`s. |
 
-The simplified result from `evaluate_with_host` lists secret paths but does not mask their values. Treat it as sensitive. `EvalMode.checking` selects symbolic checking, and `show_secrets` allows decryption during checking. `show_secrets` does not redact output or prevent normal evaluation from decrypting. `rotate` requests rotation; `rotate_paths` selects rotators by property path relative to `values`, with an empty list selecting all. If one of the paths cannot be read, that is reported and nothing is rotated. `Outcome.rotations` lists the selected rotators in document order, each with its path and, if it has no new state, the reason. A path that no rotator is at is not in the list.
+**Treat every result as sensitive.** Secrets are marked, not hidden.
 
-## Supply imports, providers, and secret handling
+`EvalMode` also selects what to do:
 
-Implement [`Environments`](../esc_provider.blood) when imports need access control, name resolution, or lookup outside a map. The evaluator authorizes each import, including a lookup for an already loaded import. The loader returns the source and the resolved name, such as `p/a` for `p/a@2`. Source ranges, `currentEnvironment`, and decryption use that resolved name.
+- `checking` checks the definition without opening providers. Secrets stay encrypted unless you set `show_secrets`. That setting only affects checking, and it doesn't hide anything in the output.
+- `rotate` rotates credentials. `rotate_paths` selects rotators by their path below `values`, and an empty list selects all of them. If a path is malformed, you get a diagnostic and nothing is rotated.
 
-Implement [`Providers`](../esc_provider.blood) to supply provider schemas and evaluation, rotator schemas and operations, and encryption and decryption. The default `NoProviders` supplies none of these. Use `ProviderValue` to pass JSON with secret and unknown paths, such as `a.b[0]`; unknown values hold `null`. Providers and rotators also receive the execution context, including `currentEnvironment` and `rootEnvironment`. Rotators return the new state to persist, which must be an object. If it is secret as a whole, `apply_patches` writes each member as a secret, with its name in plaintext.
+After rotating, `Outcome.rotations` lists the selected rotators and says why any of them has no new state. It leaves out paths that don't have a rotator.
 
-Implement [`Deferred`](../esc_later.blood) as well when the host's answers take long. An evaluation then goes on with what does not depend on an answer, and makes the calls it gets to. The result and its diagnostics are those of `evaluate_with_loader`, whatever the order of the answers. If there are diagnostics, the evaluation is done once more in order, for which `Deferred.restart` asks the host to use the answers it has again. Rotating makes one call after the other.
+## Load imports
 
-Both rotator operations receive the rotator's property path in the definition of `currentEnvironment`. Use it in `rotate` to store the new state durably before returning it. The evaluation can still fail afterwards, when the old credential may be gone.
+Implement [`Environments`](../esc_provider.blood) to load imports from your own storage or control who may import what. escape asks for permission for every import, even if it has already loaded that environment.
 
-`ProviderValue.from_esc_json` takes JSON text and fails with `std.json.Bad` when it cannot be read or is not an `esc.Value` at some level, such as `{}` or a `secret` that is not a boolean. It reads values as deep as an evaluation can hold, which `std.json.Value.parse` does not.
+Return the definition and its resolved name, such as `p/a` for `p/a@2`. escape uses the resolved name for decryption, in `currentEnvironment`, and in source locations.
 
-Use `apply_patches` to write rotation state into a definition. Use `encrypt_secrets` and `decrypt_secrets` to rewrite `fn::secret` arguments through the host's crypter. Decryption rewrites only secrets under `values`. These operations return the first YAML document with local edits instead of reformatting the whole definition. They reject aliases. They announce what they will ask for with `expect_encrypt` and `expect_decrypt`, so that a host can work on all of it at the same time. As in Pulumi ESC, encryption leaves an `fn::secret` as it is when its argument is not a string, as in `fn::secret: 12345`. `unencryptable_secrets` finds these; check it before storing an encrypted definition. Inspect and store the returned text separately from the original; rewritten YAML may contain plaintext.
+## Supply providers and keys
+
+Implement [`Providers`](../esc_provider.blood) to open providers, rotate credentials, and encrypt and decrypt secrets. The default, `NoProviders`, supports none of these.
+
+Exchange values as `ProviderValue`, which is JSON with lists of secret and unknown paths, such as `a.b[0]`. Set unknown values to `null`. Each call also gets the execution context, including `currentEnvironment` and `rootEnvironment`.
+
+If you have `esc.Value` JSON, use `ProviderValue.from_esc_json` to read it. Don't parse it with `std.json.Value.parse` first, which can't read values as deep as escape allows. Invalid input fails with `std.json.Bad`.
+
+### Rotate credentials
+
+**Store the new state inside `rotate`, before you return it.** The evaluation can still fail afterwards, when the old credential may already be gone. `rotate` gets the rotator's path in `currentEnvironment`, so you know where the state belongs.
+
+The new state must be an object. If you mark the whole object as secret, `apply_patches` makes each member a secret, and the member names stay in plaintext.
+
+### Answer calls concurrently
+
+If your host is slow to answer, for example because it uses the network, also implement [`Deferred`](../esc_later.blood) and call `evaluate_overlapping`. escape then makes independent calls at the same time. The result is the same as with `evaluate_with_loader`, in whatever order you answer. Rotation still makes one call at a time.
+
+If there are diagnostics, escape may evaluate a second time to report them in order. It calls `Deferred.restart` first. Keep your earlier answers and reuse them, so you don't make every call twice.
+
+## Rewrite definitions
+
+| Function | Use it to |
+| --- | --- |
+| `apply_patches` | Write rotated state into a definition. |
+| `encrypt_secrets` | Encrypt the `fn::secret` values in a definition. |
+| `decrypt_secrets` | Decrypt the secrets below `values`. |
+| `unencryptable_secrets` | Find secrets that `encrypt_secrets` leaves in plaintext. |
+
+**Check `unencryptable_secrets` before you store an encrypted definition.** As in Pulumi ESC, only strings are encrypted, so `fn::secret: 12345` stays as it is.
+
+The rewrites keep your layout and comments. They return only the first YAML document and refuse definitions with aliases. What `apply_patches` and `decrypt_secrets` return can contain plaintext secrets.
+
+To encrypt or decrypt many secrets at once, implement `expect_encrypt` and `expect_decrypt`. escape calls them ahead of time with everything it is going to ask for.
 
 ## Set limits for untrusted definitions
 
-| `EvalMode` field | Default | What it controls |
-| --- | --- | --- |
-| `budget` | 256 MiB | Approximate evaluation memory. The estimate includes roughly 192 bytes per value, 256 more for one read from JSON, and 640 bytes per definition node, plus strings and keys. |
-| `max_output` | 512 MiB | Output cutoff for the serialized environment. `environment_json` leaves out an oversized environment and reports a diagnostic. |
-| `max_depth` | 1,048,576 | Depth of waiting references, imports, and nested work. These wait on the heap, not on the call stack. |
-| `traces` | `true` | Whether to export value origins. Set to `false` for empty traces, like Pulumi ESC's `TraceModeNone`. |
-| `stop_on_load_errors` | `false` | Set to `true` to skip evaluation when the definition has load errors. |
+Limit the length of definitions you don't control, including imported ones, and lower `budget` and `max_output`:
 
-Set smaller `budget` and `max_output` values for definitions you do not control, and cap the source length, including imported definitions. The budget is an estimate based on WebAssembly, not a process memory cap. It does not cover parsing the definition before its size is known, decoding `fn::fromJSON` input, or serializing the result. `max_output` is not a cap on the memory used during serialization. JSON with traces can be much larger than the values alone. See the [nesting limits](compatibility.md#limits-and-differences) and [benchmark caveats](../BENCHMARKS.md#caveats).
+| `EvalMode` field | Default | What it does |
+| --- | --- | --- |
+| `budget` | 256 MiB | Limits the memory for evaluation, by estimate. |
+| `max_output` | 512 MiB | Limits the size of the exported JSON. `environment_json` leaves out a larger environment and adds a diagnostic. |
+| `max_depth` | 1,048,576 | Limits how many references, imports, and nested values can wait on each other. |
+| `traces` | `true` | Exports where each value came from. Set it to `false` for much smaller JSON. |
+| `stop_on_load_errors` | `false` | Skips evaluation if the definition has load errors. |
+
+Neither size limit caps the memory of your process. `budget` doesn't cover parsing the definition, decoding `fn::fromJSON`, or exporting the result, so leave room for those. There are also fixed [nesting limits](compatibility.md#limits-and-differences).
