@@ -14,8 +14,10 @@ const status = { noResult: 1, failed: 2 };
 // In bytes. An instance has 128 MiB for these and everything else.
 const defaultLimits = { budget: 64 * 2 ** 20, maxOutput: 32 * 2 ** 20 };
 
-// The most memory, in bytes, that an instance is kept with, as it never shrinks.
+// The most memory, in bytes, that one instance is kept with and that all of them are, as none shrinks.
+// Under load, a limit below what the overlapping operations need drops instances only to make them again.
 const keptMemory = 16 * 2 ** 20;
+const keptInAll = 256 * 2 ** 20;
 
 // What providers and rotators are told about where they run, as Pulumi's `EnvExecContext`.
 function executionContext(values) {
@@ -156,17 +158,23 @@ function instantiate(module) {
 
 // Runs operations, each in an instance that no other has while it runs: they would share a stack, and
 // could end in another order than they began. Making an instance takes longer than evaluating a small
-// definition, so one is kept for the next operation.
+// definition, so those that are done are kept for the next operations. There are never more than ran at
+// the same time.
 function createRunner(module) {
-  let idle;
+  const idle = [];
+  let held = 0;
 
   function take() {
-    const instance = idle ?? instantiate(module);
-    idle = undefined;
+    const instance = idle.pop();
+    if (!instance) return instantiate(module);
+    held -= instance.size();
     return instance;
   }
   function giveBack(instance) {
-    if (instance.size() <= keptMemory) idle = instance;
+    const size = instance.size();
+    if (size > keptMemory || held + size > keptInAll) return;
+    held += size;
+    idle.push(instance);
   }
   return async (operation, request, host) => {
     const encoded = encoder.encode(JSON.stringify(request));

@@ -593,16 +593,32 @@ test("operations that overlap, crash or take much memory do not share an instanc
       request("values: {a: {fn::open::huge: {}}}\n"),
       host({ loadProvider: async () => ({ inputs: true, outputs: true, open: async () => huge }) }),
     );
+    // Both instances are kept. The crash costs one of them.
     await assert.rejects(crash, EvaluatorCrash);
-    assert.equal(memories.length, 2);
     await small();
+    assert.equal(memories.length, 2);
+    await Promise.all([small(), small()]);
     assert.equal(memories.length, 3);
 
     const keys = Array.from({ length: 15_000 }, (_, i) => `  k${i}: v\n`).join("");
     await own.open(request(`values:\n${keys}`), host());
-    assert(memories[2].buffer.byteLength > 16 * 2 ** 20);
-    await small();
+    assert(memories.some((memory) => memory.buffer.byteLength > 16 * 2 ** 20));
+    await Promise.all([small(), small()]);
     assert.equal(memories.length, 4);
+  }));
+
+test("instances are kept for as many operations as overlap, up to a limit", () =>
+  instancesOf(async (own, memories) => {
+    const many = (count, yaml) =>
+      Promise.all(Array.from({ length: count }, () => own.open(request(yaml), host())));
+    for (let i = 0; i < 3; i++) await many(40, "values: {a: ok}\n");
+    assert.equal(memories.length, 40);
+    // Each of these takes more than 8 MiB, so 256 MiB are not enough for all of them.
+    const keys = Array.from({ length: 5_000 }, (_, i) => `  k${i}: v\n`).join("");
+    await many(40, `values:\n${keys}`);
+    assert.equal(memories.length, 40);
+    await many(40, "values: {a: ok}\n");
+    assert(memories.length > 40);
   }));
 
 test("a request that is no JSON is the caller's error, not a crash", async () => {

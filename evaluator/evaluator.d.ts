@@ -142,7 +142,7 @@ export interface Limits {
 }
 
 /** Operations that run at the same time each have an instance of their own, with at most 128 MiB of
- * memory whatever the limits are. Bound how many run at once. The evaluator keeps one instance of up to
- * 16 MiB for the next operation. Its memory can still hold what the last ones decrypted. Throws if the
- * host has no `WebAssembly.Suspending`. */
+ * memory whatever the limits are. Bound how many run at once. The evaluator keeps instances that
+ * are done for the next operations, up to 16 MiB each and 256 MiB in all. Their memory can still hold
+ * what the last ones decrypted. Throws if the host has no `WebAssembly.Suspending`. */
 export function createEvaluator(module: WebAssembly.Module, limits?: Limits): Evaluator;
