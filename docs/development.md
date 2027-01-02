@@ -59,7 +59,8 @@ To measure performance, see the [benchmark guide](../BENCHMARKS.md).
 ## Publish a release
 
 1. Set the version in [`package.blood`](../package.blood) and [`evaluator/package.json`](../evaluator/package.json).
-2. Push a matching tag, such as `v0.1.0` for version `0.1.0`.
+2. Write down what changes for hosts and library users in `.github/release-notes`, in a file named after the tag, such as `v0.1.0.md`. GitHub adds the list of changes.
+3. Push a matching tag, such as `v0.1.0` for version `0.1.0`.
 
 The [release workflow](../.github/workflows/release.yml) then runs CI against the pinned SDK, builds and tests the archives, and publishes them with a `SHA256SUMS` file. It also publishes `escape-evaluator.tgz` to GitHub Packages as `@makana-foo/escape`. Failures against newer SDKs don't block a release.
 

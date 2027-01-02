@@ -65,7 +65,11 @@ for source_file in "${sources[@]}"; do
 done > "$tmp/SHA256SUMS"
 
 if [[ "$existing" == false ]]; then
-  gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${missing[@]}" "$tmp/SHA256SUMS"
+  # GitHub's generated notes follow those written for the version, if there are any.
+  notes=(--generate-notes)
+  written=".github/release-notes/$TAG.md"
+  if [[ -f "$written" ]]; then notes+=(--notes-file "$written"); fi
+  gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${notes[@]}" "${missing[@]}" "$tmp/SHA256SUMS"
 else
   if (( ${#missing[@]} )); then
     gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
