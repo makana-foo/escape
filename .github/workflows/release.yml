@@ -25,7 +25,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Verify release version
@@ -56,7 +56,7 @@ jobs:
     env:
       BLOOD_CPU: generic
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
@@ -94,7 +94,7 @@ jobs:
             a: hello
             deploymentRegion: ${region}
           YAML
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: escape-${{ matrix.target }}
           path: escape-${{ matrix.target }}.tar.gz
@@ -103,13 +103,13 @@ jobs:
   wasm:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - name: Install WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Build and package WASI CLI
@@ -126,7 +126,7 @@ jobs:
             a: hello
             b: ${a} world
           YAML
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: escape-wasm32-wasi
           path: escape-wasm32-wasi.tar.gz
@@ -135,13 +135,13 @@ jobs:
   evaluator:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - name: Install WebAssembly link tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           # Has WebAssembly.Suspending without a flag.
           node-version: '26'
@@ -159,7 +159,7 @@ jobs:
           npm init --yes > /dev/null
           npm install --no-audit --no-fund ../escape-evaluator.tgz
           node --test test.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: escape-evaluator
           path: escape-evaluator.tgz
@@ -176,10 +176,10 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: escape-*
           path: artifacts
@@ -189,7 +189,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: bash .github/publish-release.sh artifacts
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
           registry-url: https://npm.pkg.github.com
