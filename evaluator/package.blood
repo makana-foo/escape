@@ -1,7 +1,7 @@
 // The evaluator for JavaScript hosts, as a WebAssembly module. evaluator.js is its other half.
 Package {
     name: "escape_evaluator"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     ffi: Ffi {
         symbols: ["esc_*"]

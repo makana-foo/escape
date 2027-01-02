@@ -1,6 +1,6 @@
 {
   "name": "@makana-foo/escape",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "The escape Pulumi ESC evaluator for JavaScript hosts, compiled to WebAssembly",
   "repository": {
     "type": "git",
