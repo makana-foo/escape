@@ -223,7 +223,36 @@ priv fn identifier_char(c: u8, digit: bool) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (digit && c >= 48 && c <= 57)
 }
 
-struct Lines { starts: Vec<u64>, ascii: Vec<bool> }
+// A place in wide text, and the display width of what is before it there. Each line has its own, and
+// counting from the one before a place instead of the line's start keeps long lines fast.
+@derive(Copy)
+struct WidthStop { byte: u64, width: u64 }
+
+// How many bytes are between stops, at least. Shorter text has none.
+priv const STOP_DISTANCE: u64 = 64
+
+// Adds the stops in `source[from..to]`, in which a character may not be cut.
+priv fn add_stops(mut stops: Vec<WidthStop>, source: str, from: u64, to: u64) {
+    let byte = from
+    let width = 0u64
+    let last = from
+    while byte < to {
+        let next = std.num.min(std.text.next_grapheme(source, byte), to)
+        width += std.text.grapheme_width(source[byte..next])
+        byte = next
+        if byte - last >= STOP_DISTANCE {
+            stops.push(WidthStop { byte, width })
+            last = byte
+        }
+    }
+}
+
+struct Lines {
+    starts: Vec<u64>,
+    ascii: Vec<bool>,
+    // Those of every line that is not ASCII, in order.
+    stops: Vec<WidthStop> = [],
+}
 
 priv fn lines_of(source: str) -> Lines {
     let src: [u8] = source
@@ -232,8 +261,11 @@ priv fn lines_of(source: str) -> Lines {
     while true {
         let end = std.bytes.find_byte(src, start, src.len(), '\n')
         out.starts.push(start)
-        out.ascii.push(std.bytes.find_non_ascii(src, start, end) == end)
+        let ascii = std.bytes.find_non_ascii(src, start, end) == end
+        out.ascii.push(ascii)
+        // The last line is not counted in.
         if end == src.len() { break }
+        if !ascii { add_stops(mut out.stops, source, start, end) }
         start = end + 1
     }
     out
@@ -248,6 +280,18 @@ priv fn position(source: str, lines: Lines, line: u64, column: u64) -> Pos {
     let end = lines.starts[line] - 1
     let byte = start
     let width = 1u64
+    // The last stop of this line that is before the column.
+    let low = 0u64
+    let high = lines.stops.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let stop = lines.stops[middle]
+        if stop.byte <= start || (stop.byte <= end && stop.width + 1 < column) { low = middle + 1 } else { high = middle }
+    }
+    if low != 0 && lines.stops[low - 1].byte > start {
+        byte = lines.stops[low - 1].byte
+        width += lines.stops[low - 1].width
+    }
     while byte < end && width < column {
         let next = std.num.min(std.text.next_grapheme(source, byte), end)
         width += std.text.grapheme_width(source[byte..next])
@@ -300,21 +344,29 @@ priv fn node_span(r: Reader, tree: YamlTree, id: u64) -> Option<Span> {
 }
 
 // The span of bytes `start..end` of a scalar's value, where the source spells
-// the value as it is.
-priv fn scalar_span(tree: YamlTree, id: u64, whole: Option<Span>, start: u64, end: u64) -> Option<Span> {
+// the value as it is. `stops` are those of the value.
+priv fn scalar_span(tree: YamlTree, id: u64, whole: Option<Span>, stops: Vec<WidthStop>, start: u64, end: u64) -> Option<Span> {
     let node = tree.nodes[id]
     // Nor for a tagged scalar, whose style go-yaml records as the tag's.
     if node.style != .Plain || !node.tag.is_empty() { return .None }
     let span = whole ?? { return .None }
     if span.begin.line != span.end.line { return .None }
     let value = tree.value(id)
-    .Some(Span { file: span.file, begin: position_in(value, span.begin, start), end: position_in(value, span.begin, end) })
+    .Some(Span { file: span.file, begin: position_in(value, stops, span.begin, start), end: position_in(value, stops, span.begin, end) })
 }
 
 // The position of byte `at` of `value`, which starts at `begin`.
-priv fn position_in(value: str, begin: Pos, at: u64) -> Pos {
+priv fn position_in(value: str, stops: Vec<WidthStop>, begin: Pos, at: u64) -> Pos {
     let whole = value.floor_char_boundary(std.num.min(at, value.len()))
-    Pos { line: begin.line, column: begin.column + std.text.str_width(value[0..whole]) + (at - whole), byte: begin.byte + at }
+    let low = 0u64
+    let high = stops.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if stops[middle].byte <= whole { low = middle + 1 } else { high = middle }
+    }
+    let stop = if low == 0 { WidthStop { byte: 0, width: 0 } } else { stops[low - 1] }
+    let width = stop.width + std.text.str_width(value[stop.byte..whole])
+    Pos { line: begin.line, column: begin.column + width + (at - whole), byte: begin.byte + at }
 }
 
 priv fn report_at(mut r: Reader, ast: Ast, id: u64, move summary: str) {
@@ -331,6 +383,9 @@ priv fn parse_string(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, pat
     let bytes: [u8] = value
     let at = std.bytes.find_byte(bytes, 0, bytes.len(), '$')
     if at == bytes.len() { return add_text(mut ast, .Str, span, path, value) }
+    // The width of ASCII text is found at once.
+    let stops = Vec.new<WidthStop>()
+    if std.bytes.find_non_ascii(bytes, 0, bytes.len()) != bytes.len() { add_stops(mut stops, value, 0, value.len()) }
     let parts = Vec.new<Part>()
     let text = std.bytes.Bytes.new()
     text.push_bytes(bytes[0..at])
@@ -339,7 +394,7 @@ priv fn parse_string(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, pat
         if next == '{' {
             let parsed = parse_access(value, at + 2)
             for issue in parsed.errors {
-                let found = scalar_span(tree, yaml, span, issue.start, issue.end)
+                let found = scalar_span(tree, yaml, span, stops, issue.start, issue.end)
                 let exact: Option<Extent> = .None
                 if r.exact {
                     let (from, to) = source_range(tree, yaml, issue.start, issue.end)
@@ -352,7 +407,7 @@ priv fn parse_string(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, pat
             let spans = Vec.new<Option<Span>>()
             let extents = Vec.new<(u32, u32)>()
             for (start, end) in parsed.spans {
-                spans.push(scalar_span(tree, yaml, span, start, end))
+                spans.push(scalar_span(tree, yaml, span, stops, start, end))
                 if r.exact { extents.push(source_range(tree, yaml, start, end)) }
             }
             parts.push(Part {

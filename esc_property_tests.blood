@@ -56,6 +56,49 @@ test "any text is read without a trap, into nodes that nest" (seed: u64, mut t: 
     assert decl.is_some() || !diags.is_empty()
 }
 
+// Text on one line whose width differs from its bytes: wide, combining and joined characters, flags.
+priv fn wide_line(mut t: std.Tape) -> str {
+    let pieces: [str; 12] = ["a", "é", "世", "😀", "e\u{301}", "👩\u{200D}👩\u{200D}👧", "🇩🇪", "🇩", "\u{200B}", "\t", "$${ab}", "plain text "]
+    let out = ""
+    for _ in 0..t.pick(120) { out.push(pieces[t.pick(12)]) }
+    out
+}
+
+// `position` and `position_in`, counting from the start.
+priv fn counted_position(source: str, lines: Lines, line: u64, column: u64) -> Pos {
+    if line >= lines.starts.len() { return Pos { line, column } }
+    let byte = lines.starts[line - 1]
+    let end = lines.starts[line] - 1
+    let width = 1u64
+    while byte < end && width < column {
+        let next = std.num.min(std.text.next_grapheme(source, byte), end)
+        width += std.text.grapheme_width(source[byte..next])
+        byte = next
+    }
+    Pos { line, column, byte }
+}
+
+test "positions in long lines are those counted from the start" (seed: u64, mut t: std.Tape) {
+    let text = "${wide_line(mut t)}\n${wide_line(mut t)}\n\n${wide_line(mut t)}\r\n${wide_line(mut t)}"
+    let lines = lines_of(text)
+    for _ in 0..24 {
+        let line = 1 + t.pick(6)
+        let column = 1 + t.pick(500)
+        // An ASCII line has an offset past its end as well.
+        if line < lines.ascii.len() && lines.ascii[line - 1] { continue }
+        let found = position(text, lines, line, column)
+        assert found.byte == counted_position(text, lines, line, column).byte && found.column == column
+    }
+    let value = wide_line(mut t)
+    let stops = Vec.new<WidthStop>()
+    add_stops(mut stops, value, 0, value.len())
+    for _ in 0..24 {
+        let at = t.pick(value.len() + 1)
+        let whole = value.floor_char_boundary(at)
+        assert position_in(value, stops, Pos { line: 1, column: 1, byte: 0 }, at).column == 1 + std.text.str_width(value[0..whole]) + at - whole
+    }
+}
+
 test "definitions evaluate to JSON, the same way each time" (seed: u64, mut t: std.Tape) {
     let source = any_document(mut t)
     for checking in [false, true] {

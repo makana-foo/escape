@@ -733,6 +733,19 @@ test("positions change nothing else, and are left out unless asked for", async (
   assert.match(summaries(refused), /positions exceed the size limit/);
 });
 
+test("long lines that are not ASCII take no time that grows with their square", async () => {
+  // Each took more than ten seconds when every place was counted from the start of its line.
+  for (const yaml of [
+    `values: {b: 1, a: ["${"中".repeat(80_000)}"${', "${b}"'.repeat(4_000)}]}\n`,
+    `values:\n  b: 1\n  a: é ${"${b} 中 ".repeat(20_000)}\n  z: 1\n`,
+  ]) {
+    const start = performance.now();
+    const { diagnostics } = await open(yaml);
+    assert.deepEqual(diagnostics, []);
+    assert(performance.now() - start < 5_000);
+  }
+});
+
 test("the built-in functions are those that an evaluation knows", async () => {
   const functions = await evaluator.functions();
   const names = functions.map(({ name }) => name);
