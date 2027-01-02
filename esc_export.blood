@@ -235,17 +235,40 @@ priv fn write_call(mut out: JsonText, g: Graph, x: u64, node: u64, environment: 
     out.member("nameRange")
     write_range(mut out, g, g.ast.nodes[name].span, environment)
     let kind = g.ast.nodes[node].kind
-    let schema = match kind {
+    out.member("argSchema")
+    out.value(if kind is .Open | .Rotate { provider_schema(g, x, node) } else { argument_schema(kind) })
+}
+
+// What a builtin takes, whatever provider or rotator it names.
+priv fn argument_schema(kind: NodeKind) -> std.json.Value {
+    match kind {
         .FromBase64 | .ToBase64 => s_type("string"),
         .Concat => s_array(s_array(s_always())),
         .Validate => s_record(["schema", "value"], [json_schema_schema(), s_always()], .None),
         .Join => s_tuple([s_type("string"), s_array(s_type("string"))]),
         .Split => s_tuple([s_type("string"), s_type("string")]),
-        .Open | .Rotate => provider_schema(g, x, node),
+        .Open => s_record(["inputs", "provider"], [s_always(), s_type("string")], .None),
+        .Rotate => s_record(["inputs", "provider", "state"], [s_always(), s_type("string"), s_always()], .None),
         _ => s_always(),
     }
-    out.member("argSchema")
-    out.value(schema)
+}
+
+/// Every builtin function as JSON: a list of objects with its `name`, the `argSchema` that an
+/// evaluation exports for it, and a `description`. Those that end in the name of a provider or rotator
+/// are left out.
+pub fn builtins_json() -> str {
+    let out = JsonText.new()
+    out.begin_array()
+    for (name, kind, description) in BUILTINS {
+        out.begin_object()
+        out.field_str("name", name)
+        out.member("argSchema")
+        out.value(argument_schema(kind))
+        out.field_str("description", description)
+        out.end_object()
+    }
+    out.end_array()
+    JsonText.finish(move out)
 }
 
 priv fn provider_schema(g: Graph, x: u64, node: u64) -> std.json.Value {

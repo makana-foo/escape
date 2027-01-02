@@ -1,0 +1,208 @@
+namespace escape
+
+// Where everything in a definition really is, as an editor counts: lines from zero, and in them UTF-16
+// code units from zero, as in the Language Server Protocol. Pulumi ESC's positions, which the rest of
+// escape reproduces, count in several units and do not reach into quoted or folded text.
+
+/// A place in a definition.
+@derive(Copy, Eq, Show)
+pub struct ExactPos { line: u64, character: u64 }
+
+// The lines of a text, and how many UTF-16 units come before each of its blocks. An ASCII text has as
+// many units as bytes, and no blocks.
+struct TextIndex { starts: Vec<u32>, units: Vec<u32> }
+
+priv const INDEX_BLOCK: u64 = 64
+
+// The UTF-16 units of the characters that start in `src[from..to]`.
+priv fn utf16_units(src: [u8], from: u64, to: u64) -> u64 {
+    let units = 0u64
+    for i in from..to {
+        let c = src[i]
+        if (c & 0xc0) != 0x80 { units += if c >= 0xf0 { 2 } else { 1 } }
+    }
+    units
+}
+
+priv fn index_text(source: str) -> TextIndex {
+    let src: [u8] = source
+    let index = TextIndex { starts: [0], units: [] }
+    for i in 0..src.len() {
+        // The line breaks of the protocol, which are fewer than those of YAML.
+        if src[i] == '\n' || (src[i] == '\r' && peek(src, i + 1) != '\n') { index.starts.push(i.to_u32() + 1) }
+    }
+    if std.bytes.find_non_ascii(src, 0, src.len()) == src.len() { return index }
+    let units = 0u64
+    let at = 0u64
+    while at < src.len() {
+        index.units.push(units.to_u32())
+        let end = std.num.min(at + INDEX_BLOCK, src.len())
+        units += utf16_units(src, at, end)
+        at = end
+    }
+    index.units.push(units.to_u32())
+    index
+}
+
+// The units before byte `at`. A character that `at` is inside of counts as before it.
+priv fn units_before(index: TextIndex, src: [u8], at: u64) -> u64 {
+    if index.units.is_empty() { return at }
+    let block = at / INDEX_BLOCK
+    index.units[block].to_u64() + utf16_units(src, block * INDEX_BLOCK, at)
+}
+
+priv fn place_of(index: TextIndex, src: [u8], at: u64) -> ExactPos {
+    let low = 0u64
+    let high = index.starts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if index.starts[middle].to_u64() <= at { low = middle + 1 } else { high = middle }
+    }
+    let line = low - 1
+    ExactPos { line, character: units_before(index, src, at) - units_before(index, src, index.starts[line].to_u64()) }
+}
+
+/// Finds places in the definitions of an evaluation with `EvalMode.positions`.
+pub struct ExactPlaces { indexes: Vec<TextIndex> }
+
+pub fn exact_places(ast: Ast) -> ExactPlaces {
+    let indexes = Vec.new<TextIndex>()
+    for source in ast.sources { indexes.push(index_text(source)) }
+    ExactPlaces { indexes: move indexes }
+}
+
+/// Where an extent starts and ends.
+pub fn ExactPlaces.range(places: ExactPlaces, ast: Ast, extent: Extent) -> (ExactPos, ExactPos) {
+    let src: [u8] = ast.sources[extent.file]
+    let from = extent.from.to_u64()
+    // An accessor can be cut inside a character, as Pulumi ESC does.
+    while from > 0 && (peek(src, from) & 0xc0) == 0x80 { from -= 1 }
+    let index: view TextIndex = places.indexes[extent.file]
+    (place_of(index, src, from), place_of(index, src, extent.to.to_u64()))
+}
+
+priv fn write_place(mut out: JsonText, key: str, at: ExactPos) {
+    out.member(key)
+    out.begin_object()
+    out.field_u64("line", at.line)
+    out.field_u64("character", at.character)
+    out.end_object()
+}
+
+// What the writer of a definition's positions works with.
+struct Located {
+    places: ExactPlaces,
+    // The expressions with references, by the byte of the root definition that they start at.
+    nodes: Map<u32, u64>,
+    // What evaluated them, if anything did.
+    exprs: Map<u64, u64>,
+}
+
+priv fn write_exact(mut out: JsonText, g: Graph, located: Located, key: str, extent: Extent) {
+    let (start, end) = located.places.range(g.ast, extent)
+    out.member(key)
+    out.begin_object()
+    write_place(mut out, "start", start)
+    write_place(mut out, "end", end)
+    out.end_object()
+}
+
+priv fn has_references(kind: NodeKind) -> bool { kind is .Symbol | .Interpolate }
+
+priv fn locate(g: Graph) -> Located {
+    let nodes = Map.new<u32, u64>()
+    for id in 0..g.ast.nodes.len() {
+        if has_references(g.ast.nodes[id].kind) && g.ast.nodes[id].span is .Some(span) && span.file == 0 { nodes.insert(span.from, id) }
+    }
+    let exprs = Map.new<u64, u64>()
+    for x in 0..g.exprs.len() {
+        if !g.exprs[x].access.is_empty() && g.exprs[x].node is .Some(node) { exprs.insert(node, x) }
+    }
+    Located { places: exact_places(g.ast), nodes: move nodes, exprs: move exprs }
+}
+
+// Each reference in an expression, as a list of its accessors.
+@inline(never)
+priv fn write_references(mut out: JsonText, g: Graph, located: Located, node: u64) {
+    out.member("references")
+    out.begin_array()
+    for part in 0..g.ast.count(node) {
+        let count = g.ast.part(node, part).access.len()
+        if count == 0 { continue }
+        out.begin_array()
+        for i in 0..count {
+            out.begin_object()
+            match g.ast.part(node, part).access[i] {
+                .Key(key) => out.field_str("key", key),
+                .Index(index) => out.field_i64("index", index),
+            }
+            let (from, to) = g.ast.part(node, part).extents[i]
+            write_exact(mut out, g, located, "range", Extent { file: 0, from, to })
+            if target_of(g, located, node, part, i) is .Some(target) {
+                out.member("target")
+                out.begin_object()
+                out.field_str("environment", g.ast.files[target.file])
+                write_exact(mut out, g, located, "range", target)
+                out.end_object()
+            }
+            out.end_object()
+        }
+        out.end_array()
+    }
+    out.end_array()
+}
+
+// Where the value is that an accessor leads to. What is not found has the reference itself for its
+// definition, and what comes from the context or a provider has none.
+priv fn target_of(g: Graph, located: Located, node: u64, part: u64, i: u64) -> Option<Extent> {
+    let x = located.exprs.lookup(node) ?? { return .None }
+    if part >= g.exprs[x].access.len() || i >= g.exprs[x].access[part].len() { return .None }
+    let value = g.exprs[x].access[part][i]
+    if value == std.u64.MAX { return .None }
+    let def = g.values[value].def
+    if g.exprs[def].node is .Some(found) && found == node { return .None }
+    let span = expr_span(g, def) ?? { return .None }
+    .Some(span.extent())
+}
+
+// Writes what is below a node of the YAML tree, each with its path as diagnostics have it.
+priv fn write_located(mut out: JsonText, g: Graph, located: Located, tree: YamlTree, id: u64, path: str) needs { Output } {
+    let keyed = tree.nodes[id].kind == .Map
+    let count = tree.count(id)
+    let i = 0u64
+    while i < count && out.len() <= g.output {
+        let value = tree.child(id, if keyed { i + 1 } else { i })
+        let at = if keyed { join_key(path, tree.value(tree.child(id, i))) } else { "$path[$i]" }
+        out.begin_object()
+        out.field_str("path", at)
+        if keyed { write_exact(mut out, g, located, "key", node_extent(tree, tree.child(id, i))) }
+        write_exact(mut out, g, located, "range", node_extent(tree, value))
+        if tree.nodes[value].kind == .Str && located.nodes.lookup(tree.nodes[value].start) is .Some(node) {
+            write_references(mut out, g, located, node)
+        }
+        out.end_object()
+        write_piece(mut out)
+        write_located(mut out, g, located, tree, value, at)
+        i += if keyed { 2 } else { 1 }
+    }
+}
+
+priv fn node_extent(tree: YamlTree, id: u64) -> Extent { Extent { file: 0, from: tree.nodes[id].start, to: text_end(tree, id) } }
+
+/// Writes where everything in the root definition is, as a JSON list with an entry for each expression
+/// in document order: its `path`, as `Diag.path` has it, its `range`, that of its `key`, and for each
+/// of its `references` where the accessors are and the `target` they lead to. Keys at the top and in
+/// imports count as well. False without `EvalMode.positions`, for what is not YAML, and if it takes
+/// more than `EvalMode.max_output`. What was written is then no whole JSON.
+pub fn write_positions(run: Outcome) -> bool needs { Output } {
+    if run.graph.ast.tree.is_none() { return false }
+    let out = JsonText.new()
+    out.streamed = true
+    let located = locate(run.graph)
+    out.begin_array()
+    if run.graph.ast.tree is .Some(tree) { write_located(mut out, run.graph, located, tree, tree.root, "") }
+    out.end_array()
+    if out.len() > run.graph.output { return false }
+    Output.write(out.text.view_of())
+    true
+}

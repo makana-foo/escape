@@ -65,6 +65,17 @@ console.log(diagnostics, JSON.parse(environment).properties.greeting.value);
 
 If your runtime doesn't allow `WebAssembly.compile`, import `@makana-foo/escape/esc.wasm` as a module and pass that to `createEvaluator`. See [`evaluator.d.ts`](evaluator.d.ts) for every operation and what your host has to return.
 
+## Support an editor
+
+Call `check` with `positions: true` to find out where everything is. Lines and characters count as in the Language Server Protocol.
+
+- Each diagnostic gets an `exact` location, also for invalid YAML.
+- `positions` is JSON text that lists every expression with its path, its key, and the segments of its references. Each segment says where the value it leads to is defined, which can be in an import.
+
+Don't use the ranges in `environment` for this. They match Pulumi ESC's, which are wrong in many strings.
+
+`functions()` lists the built-in functions with a description and the schema of their argument, for example to complete `fn::`.
+
 ## What the host has to do
 
 - **Read `diagnostics`.** If a definition has an error or one of your functions rejects, you get a partial result and a diagnostic. The diagnostic includes your error message, so keep secrets out of it. Don't take a result for success: `check` returns one for nearly every definition that is valid YAML. `open` and `rotate` return none, and call nothing, for errors they find before evaluating, such as an unknown function.

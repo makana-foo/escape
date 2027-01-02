@@ -22,6 +22,7 @@ Add the Blood package `escape` and use the `escape` namespace. To evaluate, pass
 
 - `checking` checks the definition without opening providers. Secrets stay encrypted unless you set `show_secrets`. That setting only affects checking, and it doesn't hide anything in the output.
 - `unknown_context` lists property paths in the execution context that aren't known yet, such as `pulumi.openDuration` while checking. Everything that uses them is unknown.
+- `positions` notes where everything in the definition is, counted as in the Language Server Protocol. `write_positions` writes it as JSON, and `ExactPlaces` finds the place of a `Diag.extent()`. The other positions are those of Pulumi ESC, which are often wrong in strings. This takes memory that the budget doesn't cover.
 - `rotate` rotates credentials. `rotate_paths` selects rotators by their path below `values`, and an empty list selects all of them. If a path is malformed or an import can't be evaluated, you get a diagnostic and nothing is rotated.
 - `rotate_on_failed_import` rotates even if an import can't be evaluated, as Pulumi ESC does. A rotator can then get the wrong inputs: if the failed import would have overridden a value, it gets the one from an earlier import.
 

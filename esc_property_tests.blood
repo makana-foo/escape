@@ -301,7 +301,7 @@ priv const PIECES: [str; 15] = ["a", ":", " ", "\n", "- ", "? ", "[", "]", "{", 
 // Scans a whole document, checking the scanner between tokens. A document it refuses holds.
 priv fn scan_holds(source: str) -> bool {
     let src: [u8] = source
-    let s = scanner(src)
+    let s = scanner(src, true)
     while true {
         if (try fetch_more(mut s, src)).is_err() { return true }
         // One possible key for each level, and an indentation saved for each open block.

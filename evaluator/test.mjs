@@ -585,6 +585,183 @@ test("what a check does not know of the context is unknown, in imports as well",
   for (const unknownContext of ["pulumi", null, [1]]) await assert.rejects(check(unknownContext), TypeError);
 });
 
+// The text at an exact range, as an editor would find it.
+const textAt = (text, { start, end }) => {
+  const lines = text.split(/(?<=\r\n|\n|\r(?!\n))/);
+  const offset = ({ line, character }) => lines.slice(0, line).join("").length + character;
+  return text.slice(offset(start), offset(end));
+};
+const located = async (yaml, overrides, options) => {
+  const result = await evaluator.check(
+    request(yaml, { showSecrets: false, positions: true, ...options }),
+    host(overrides),
+  );
+  const positions = result.positions && JSON.parse(result.positions);
+  const at = (path) => positions.find((position) => position.path === path);
+  return { ...result, positions, at };
+};
+
+test("references and their errors are where they are written, in every style", async () => {
+  const head = "values:\n  ok: {a: 1}\n";
+  for (const [style, value, segments] of [
+    ["plain", "pre ${ok.a} ${ok.nope}"],
+    ["double", '"pre ${ok.a} ${ok.nope}"'],
+    ["single", "'it''s ${ok.a} ${ok.nope}'"],
+    ["literal", "|\n    one\n    ${ok.a} ${ok.nope}"],
+    ["literal, indented", "|2-\n      one\n\n      ${ok.a}\n    ${ok.nope}\n"],
+    ["folded block", ">-\n    one\n\n    ${ok.a}\n    ${ok.nope}\n\n"],
+    ["folded plain", "pre\n    ${ok.a}\n\n    ${ok.nope} end"],
+    ["folded double", '"pre \n\n    ${ok.a}\n    ${ok.nope}"'],
+    ["wide", "😀中é ${ok.a} ${ok.nope}"],
+    ["wide, quoted", '"😀中é ${ok.a} ${ok.nope}"'],
+    ["tagged", '!!str "${ok.a} ${ok.nope}"'],
+    ["escaped", '"\\u00e9\\t${o\\x6b.a} \\\n    ${ok.no\\\n    pe}"', ["o\\x6b", ".a", "ok", ".no\\\n    pe"]],
+    ["brackets", '"${ok[\\"a\\"]} ${ok[\\"nope\\"]}"', ["ok", '[\\"a\\"]', "ok", '[\\"nope\\"]']],
+  ]) {
+    for (const newline of ["\n", "\r\n"]) {
+      const yaml = `${head}  x: ${value}\n  z: 1\n`.replaceAll("\n", newline);
+      const expected = (segments ?? ["ok", ".a", "ok", ".nope"]).map((text) => text.replaceAll("\n", newline));
+      const { at, diagnostics } = await located(yaml);
+      const found = at("values.x").references.flat();
+      assert.deepEqual(found.map(({ range }) => textAt(yaml, range)), expected, style);
+      assert.deepEqual(
+        found.map(({ target }) => target && textAt(yaml, target.range)),
+        ["{a: 1}", "1", "{a: 1}", undefined],
+        style,
+      );
+      assert.equal(diagnostics.length, 1);
+      assert.match(diagnostics[0].summary, /unknown property "nope"/);
+      assert.deepEqual(diagnostics[0].exact, { environment: "p/root", range: found[3].range }, style);
+      assert.equal(textAt(yaml, at("values.x").key), "x");
+      assert.equal(textAt(yaml, at("values.x").range), value.trimEnd().replaceAll("\n", newline), style);
+    }
+  }
+  // Counted by hand, as the helper above could be wrong in the same way.
+  const { at } = await located(`${head}  x: "😀 \${ok.a}"`);
+  assert.deepEqual(at("values.x").references[0][1].range, {
+    start: { line: 2, character: 13 },
+    end: { line: 2, character: 15 },
+  });
+});
+
+test("positions cover everything in a definition, and targets in imports", async () => {
+  const base = 'values:\n  "é中": 1\n  app: {"name": "x"}\n';
+  const yaml = [
+    "imports:",
+    "  - p/base",
+    "  - p/other: {merge: false}",
+    "values:",
+    "  a: ['', {b: }]",
+    '  "q k": {fn::join: [",", ["${app.name}", "${imports[\\"p/other\\"].v}", "${context.me}", "${a[0]}"]]}',
+    "  e: '${app.}'",
+    "",
+  ].join("\n");
+  const { positions, at, diagnostics } = await located(
+    yaml,
+    { loadEnvironment: environments({ "p/base": base, "p/other": "values: {v: one}\n" }) },
+    { context: { me: "ada" } },
+  );
+  const shown = positions.map(({ path, key, range }) => [path, key && textAt(yaml, key), textAt(yaml, range)]);
+  assert.deepEqual(shown.slice(0, 5), [
+    ["imports", "imports", "- p/base\n  - p/other: {merge: false}"],
+    ["imports[0]", undefined, "p/base"],
+    ["imports[1]", undefined, "p/other: {merge: false}"],
+    ['imports[1]["p/other"]', "p/other", "{merge: false}"],
+    ['imports[1]["p/other"].merge', "merge", "false"],
+  ]);
+  assert.deepEqual(shown.slice(6, 10), [
+    ["values.a", "a", "['', {b: }]"],
+    ["values.a[0]", undefined, "''"],
+    ["values.a[1]", undefined, "{b: }"],
+    ["values.a[1].b", "b", ""],
+  ]);
+  const list = 'values["q k"]["fn::join"][1]';
+  assert.equal(textAt(yaml, at('values["q k"]["fn::join"]').key), "fn::join");
+  const targets = (path) =>
+    at(path).references[0].map(({ target }) =>
+      target && [target.environment, textAt({ "p/base": base, "p/other": "values: {v: one}\n", "p/root": yaml }[target.environment], target.range)],
+    );
+  assert.deepEqual(targets(`${list}[0]`), [["p/base", '{"name": "x"}'], ["p/base", '"x"']]);
+  assert.deepEqual(targets(`${list}[1]`).at(-1), ["p/other", "one"]);
+  assert.deepEqual(targets(`${list}[2]`), [undefined, undefined]);
+  assert.deepEqual(targets(`${list}[3]`), [["p/root", "['', {b: }]"], ["p/root", "''"]]);
+  // What is before an empty segment still has its target, and the empty one its place.
+  const [app, empty] = at("values.e").references[0];
+  assert.equal(app.target.environment, "p/base");
+  assert.deepEqual([empty.key, textAt(yaml, empty.range), empty.target], ["", ".", undefined]);
+  assert(diagnostics.length > 0 && diagnostics.every(({ exact }) => textAt(yaml, exact.range) === "."));
+});
+
+test("an error in YAML has its exact place, in an import as well", async () => {
+  for (const [yaml, text] of [
+    ["values:\n  a: 1\n  b: [1\n  c: 2\n", ":"],
+    ['values:\n  a: "x\n  b: 2\n', '"x'],
+    ["values:\n\ta: 1\n", "\t"],
+    ["values:\n  a: 1\n  hal\nz: 1\n", "hal"],
+    ["values:\n  a: [1, 2\n", "[1"],
+    ['values: {é: "\\q"}\n', '\\q"'],
+    ["values: {a: *x}\n", "*x"],
+    ["values: {a: &x 1, b: *x}\n", "*x"],
+    ["values: {a: !!int x}\n", "!!int x"],
+    ["values: {a: '\u0001'}\n", "\u0001'"],
+  ]) {
+    const { diagnostics, environment } = await located(yaml);
+    assert.equal(environment, null);
+    assert.equal(textAt(yaml, diagnostics[0].exact.range), text, yaml);
+    assert.equal(diagnostics[0].exact.environment, "p/root");
+    const { diagnostics: imported } = await located("imports: [p/bad]\n", {
+      loadEnvironment: environments({ "p/bad": yaml }),
+    });
+    assert.deepEqual(imported[0].exact, { ...diagnostics[0].exact, environment: "p/bad" }, yaml);
+  }
+  assert.equal((await located("values: [\n")).positions, null);
+});
+
+test("positions change nothing else, and are left out unless asked for", async () => {
+  const yaml = 'imports: [p/no]\nvalues:\n  a: "${b.x}"\n  b: {x: [1, ${nope}]}\n  c: {fn::nope: 1}\n';
+  const plain = await evaluator.check(request(yaml, { showSecrets: false }), host());
+  const { diagnostics, environment } = await located(yaml);
+  assert(!("positions" in plain) && plain.diagnostics.every((diagnostic) => !("exact" in diagnostic)));
+  assert.equal(environment, plain.environment);
+  assert.deepEqual(diagnostics.map(({ exact, ...rest }) => rest), plain.diagnostics);
+  assert(diagnostics.every(({ exact }) => exact));
+  assert(!("positions" in (await evaluator.open(request(yaml, { positions: true }), host()))));
+  await assert.rejects(located(yaml, {}, { positions: "yes" }), TypeError);
+  const limited = createEvaluator(await WebAssembly.compile(wasm), { maxOutput: 400 });
+  const refused = await limited.check(request("values: {a: 1, b: 2, c: 3, d: 4, e: 5}\n", { showSecrets: false, positions: true }), host());
+  assert.equal(refused.positions, null);
+  assert.match(summaries(refused), /positions exceed the size limit/);
+});
+
+test("the built-in functions are those that an evaluation knows", async () => {
+  const functions = await evaluator.functions();
+  const names = functions.map(({ name }) => name);
+  assert.deepEqual(names, names.toSorted((a, b) => (a < b ? -1 : 1)));
+  assert(names.includes("fn::join") && names.includes("fn::open") && names.includes("fn::validate"));
+  for (const { name, argSchema, description } of functions) {
+    assert.match(description, /^[A-Z].*\.$/);
+    const argument = {
+      "fn::concat": "[[1]]",
+      "fn::join": "[',', [a]]",
+      "fn::split": "[',', a]",
+      "fn::open": "{provider: demo, inputs: {}}",
+      "fn::rotate": "{provider: demo, inputs: {}, state: {}}",
+      "fn::validate": "{schema: true, value: 1}",
+    }[name];
+    const { environment, diagnostics } = await evaluator.check(
+      request(`values: {a: {${name}: ${argument ?? "a"}}}\n`, { showSecrets: false }),
+      host({
+        loadProvider: async () => ({ inputs: true, outputs: true, open: async () => "" }),
+        loadRotator: async () => rotator({ inputs: true, state: true }),
+      }),
+    );
+    assert.doesNotMatch(summaries({ diagnostics }), /reserved prefix|illegal call/);
+    const call = JSON.parse(environment).exprs.a.builtin;
+    assert.equal(call.name, name);
+    if (name !== "fn::rotate") assert.deepEqual(call.argSchema, argSchema, name);
+  }
+});
+
 test("check keeps what is before an empty path segment", async () => {
   const checked = await evaluator.check(
     request("values:\n  ok: {a: {b: 1}}\n  bad: ${ok.a.}\n  z: 1\n", { showSecrets: false }),

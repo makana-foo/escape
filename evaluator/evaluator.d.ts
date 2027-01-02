@@ -82,6 +82,10 @@ export interface Diagnostic {
   summary: string;
   path?: string;
   range?: { environment: string; begin: Position; end: Position };
+  /** Where it really is, which is often more precise than `range`. Only from a `check` with `positions`.
+   * Errors in invalid YAML have it as well, but not those that are about no place in a definition. It can
+   * be empty, for example where a `}` is missing. */
+  exact?: ExactLocation;
 }
 export interface Position {
   line: number;
@@ -100,6 +104,58 @@ export interface Evaluation {
   environment: string | null;
   diagnostics: Diagnostic[];
 }
+/** As in the Language Server Protocol: both count from zero, and characters are UTF-16 code units, as in
+ * a JavaScript string. */
+export interface ExactPosition {
+  line: number;
+  character: number;
+}
+export interface ExactRange {
+  start: ExactPosition;
+  end: ExactPosition;
+}
+export interface ExactLocation {
+  /** The name of the environment whose definition it is in. */
+  environment: string;
+  range: ExactRange;
+}
+/** An expression in the checked definition. */
+export interface ExpressionPosition {
+  /** As in `Diagnostic.path`, so for example `values.a[0]`, or `values.a["fn::join"]` for an argument. */
+  path: string;
+  /** Its key, unless it is in a list. */
+  key?: ExactRange;
+  /** Empty for a value that was left out, as in `a:`. */
+  range: ExactRange;
+  /** The references in a string, each as a list of its segments. */
+  references?: ReferenceSegment[][];
+}
+export interface ReferenceSegment {
+  /** Empty for a name that was left out, as after `${ok.`. */
+  key?: string;
+  index?: number;
+  /** With its dot or brackets, as in `.name` and `["name"]`. */
+  range: ExactRange;
+  /** The value that it leads to. Absent if there is none, or if it is from `context` or a provider. */
+  target?: ExactLocation;
+}
+export interface Check extends Evaluation {
+  /** With `positions` in the request: the JSON text of an `ExpressionPosition[]`, with every expression in
+   * document order, also outside `values`. Text, as hosts mostly pass it on. Null for invalid YAML, and
+   * with an error diagnostic if it exceeds `maxOutput`. */
+  positions?: string | null;
+}
+
+/** A function that can be called without naming a provider or rotator in the key. */
+export interface BuiltinFunction {
+  /** Such as `fn::join`. */
+  name: string;
+  /** The ESC schema of its argument, as `check` exports it with a call. `true` takes anything. */
+  argSchema: object | boolean;
+  /** One sentence. */
+  description: string;
+}
+
 export interface Rotation extends Evaluation {
   /** Requested root rotators in document order, with paths relative to `values`. `error` says why there
    * is no new state. A rotator whose new state cannot be opened has none, but there is a diagnostic. */
@@ -126,11 +182,15 @@ export interface Evaluator {
    * `unknownContext` has property paths in `context` to what is not known yet, such as
    * `["pulumi.openDuration"]`. What uses it is unknown. The result still has the value that `context` gives
    * it, and its schema, so pass `""` for a string, as Pulumi Cloud does. A path that nothing is at is an
-   * error diagnostic. */
+   * error diagnostic.
+   *
+   * With `positions`, the result also says where everything in the definition is, for an editor. The
+   * ranges in `environment` and `Diagnostic.range` stay as Pulumi ESC has them: they mix several units,
+   * and do not reach into text that is quoted or folded. */
   check(
-    request: EvaluationRequest & { showSecrets: boolean; unknownContext?: string[] },
+    request: EvaluationRequest & { showSecrets: boolean; unknownContext?: string[]; positions?: boolean },
     host: Host,
-  ): Promise<Evaluation>;
+  ): Promise<Check>;
   /** Evaluates, decrypts secrets and opens providers. The result is plaintext. Calls nothing if the
    * definition has errors that are found before evaluating. */
   open(request: EvaluationRequest, host: Host): Promise<Evaluation>;
@@ -152,6 +212,9 @@ export interface Evaluator {
   /** Replaces the ciphertext below `values` with plaintext. Rejects when the host cannot decrypt, with
    * its error as the `cause`. */
   decryptSecrets(name: string, yaml: string, host: SecretHost): Promise<Rewrite>;
+  /** The built-in functions, by name. Does not include those of single providers and rotators, such as
+   * `fn::open::aws-login`. */
+  functions(): Promise<BuiltinFunction[]>;
 }
 
 /** The definition needed more memory or stack than an evaluation has. */

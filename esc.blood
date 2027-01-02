@@ -1302,6 +1302,11 @@ priv fn resolve(mut r: Run, walk: Walk, at: u64, value: u64) {
 priv fn error_at(mut r: Run, walk: Walk, at: u64, move summary: str) {
     let span = r.g.ast.part(walk.node, walk.part).spans[at]
     accessor_error(mut r, .Some(walk.node), span, move summary)
+    if !r.g.ast.exact { return }
+    let whole = r.g.ast.nodes[walk.node].span ?? return
+    let (from, to) = r.g.ast.part(walk.node, walk.part).extents[at]
+    let last = r.diags.len() - 1
+    r.diags[last].exact = .Some(Extent { file: whole.file, from, to })
 }
 
 priv fn literal_def(mut r: Run, node: Option<u64>) -> u64 {
@@ -2317,6 +2322,9 @@ pub struct EvalMode {
     /// What uses it is unknown, and it is exported with the value that the context gives it. A path that
     /// nothing is at is reported. Providers and rotators get the context without these marks.
     unknown_context: Vec<str> = [],
+    /// Note where everything in the definition really is, for `write_positions` and `ExactPlaces`. Takes
+    /// more memory, which is not part of the budget: each definition's text, and the root's syntax.
+    positions: bool = false,
     /// Evaluate nothing if the definition has errors of its own, such as an unknown function or a
     /// malformed path. What an evaluation reports, such as a missing import, does not count.
     stop_on_load_errors: bool = false,
@@ -2396,6 +2404,7 @@ priv fn attempt(source: str, name: str, context: std.json.Value, mode: EvalMode,
         if path_in(r.context, requested) is .Some(path) { r.unknown_context.push(move path) }
         else { r.diags.push(Diag { summary: "nothing in the context at ${go_quoted(requested)}" }) }
     }
+    r.g.ast.exact = mode.positions
     let load_diags = Vec.new<Diag>()
     let value: Option<u64> = .None
     let ctx = 0u64

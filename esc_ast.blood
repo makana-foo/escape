@@ -12,7 +12,16 @@ pub struct Span {
     file: u64,
     begin: Pos,
     end: Pos,
+    // The bytes it really is at, which `begin` and `end` are often not. Only with `Ast.exact`.
+    from: u32 = 0,
+    to: u32 = 0,
 }
+
+/// The bytes of a definition that something is at. `file` is an index into `Ast.files`.
+@derive(Copy, Show)
+pub struct Extent { file: u64, from: u32, to: u32 }
+
+pub fn Span.extent(span: Span) -> Extent { Extent { file: span.file, from: span.from, to: span.to } }
 
 @derive(Show)
 pub struct Diag {
@@ -21,6 +30,15 @@ pub struct Diag {
     summary: str,
     span: Option<Span> = .None,
     path: str = "",
+    // Where it really is, if that is not what `span` is for. Only with `Ast.exact`.
+    exact: Option<Extent> = .None,
+}
+
+/// Where the diagnostic really is, if it is anywhere. The definition has to be read with `Ast.exact`.
+pub fn Diag.extent(d: Diag) -> Option<Extent> {
+    if d.exact.is_some() { return d.exact }
+    let span = d.span ?? { return .None }
+    .Some(span.extent())
 }
 
 @derive(Copy, Eq)
@@ -35,6 +53,8 @@ pub struct Part {
     // Empty when the part is only text.
     access: Vec<Accessor>,
     spans: Vec<Option<Span>>,
+    // The bytes that each accessor is at. Only with `Ast.exact`.
+    extents: Vec<(u32, u32)> = [],
 }
 
 // Stands for a child that is not there.
@@ -76,6 +96,11 @@ pub struct Ast {
     paths: Vec<PathStep>,
     text: str,
     files: Vec<str>,
+    // Whether to note where everything really is. That takes the source of each file, and the tree of
+    // the first one, which has what this syntax leaves out.
+    exact: bool = false,
+    sources: Vec<str> = [],
+    tree: Option<YamlTree> = .None,
 }
 
 pub fn Ast.new() -> Ast {
@@ -235,6 +260,8 @@ struct Reader {
     lines: Lines,
     file: u64,
     diags: Vec<Diag>,
+    // As `Ast.exact`. The tree has then been read with `mapped`.
+    exact: bool = false,
     // The children so far of each collection being read.
     pending: Vec<Option<u64>> = [],
 }
@@ -264,10 +291,12 @@ priv fn node_end(r: Reader, tree: YamlTree, id: u64) -> Pos {
     position(tree.source, r.lines, line, column + length)
 }
 
+// Kept out of its callers, as `builtin_kind` is. Their frames are on the stack once for each level.
+@inline(never)
 priv fn node_span(r: Reader, tree: YamlTree, id: u64) -> Option<Span> {
     let node = tree.nodes[id]
     let begin = position(tree.source, r.lines, node.line.to_u64(), node.column.to_u64())
-    .Some(Span { file: r.file, begin, end: node_end(r, tree, id) })
+    .Some(Span { file: r.file, begin, end: node_end(r, tree, id), from: node.start, to: if r.exact { text_end(tree, id) } else { 0 } })
 }
 
 // The span of bytes `start..end` of a scalar's value, where the source spells
@@ -311,11 +340,24 @@ priv fn parse_string(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, pat
             let parsed = parse_access(value, at + 2)
             for issue in parsed.errors {
                 let found = scalar_span(tree, yaml, span, issue.start, issue.end)
-                r.diags.push(Diag { summary: issue.message.clone(), span: if found.is_some() { found } else { span }, path: ast.path_text(path) })
+                let exact: Option<Extent> = .None
+                if r.exact {
+                    let (from, to) = source_range(tree, yaml, issue.start, issue.end)
+                    exact = .Some(Extent { file: r.file, from, to })
+                }
+                r.diags.push(Diag {
+                    summary: issue.message.clone(), span: if found.is_some() { found } else { span }, path: ast.path_text(path), exact,
+                })
             }
             let spans = Vec.new<Option<Span>>()
-            for (start, end) in parsed.spans { spans.push(scalar_span(tree, yaml, span, start, end)) }
-            parts.push(Part { text: text_part(std.mem.take(mut text)), access: std.mem.take(mut parsed.accessors), spans: move spans })
+            let extents = Vec.new<(u32, u32)>()
+            for (start, end) in parsed.spans {
+                spans.push(scalar_span(tree, yaml, span, start, end))
+                if r.exact { extents.push(source_range(tree, yaml, start, end)) }
+            }
+            parts.push(Part {
+                text: text_part(std.mem.take(mut text)), access: std.mem.take(mut parsed.accessors), spans: move spans, extents: move extents,
+            })
             at = parsed.end
         } else {
             text.push_byte('$')
@@ -408,27 +450,31 @@ priv fn decode_errors(mut r: Reader, tree: YamlTree, id: u64, path: str, depth: 
     }
 }
 
+// Every builtin, and what it does. Providers and rotators can also be part of the name.
+priv const BUILTINS: [(str, NodeKind, str); 14] = [
+    ("fn::concat", NodeKind.Concat, "Joins several lists into one."),
+    ("fn::final", NodeKind.Final, "Keeps a value from being overridden by environments that import this one."),
+    ("fn::fromBase64", NodeKind.FromBase64, "Decodes Base64 to text."),
+    ("fn::fromJSON", NodeKind.FromJson, "Reads JSON text as a value."),
+    ("fn::join", NodeKind.Join, "Joins a list of strings into one string, with a delimiter between them."),
+    ("fn::open", NodeKind.Open, "Gets values from a provider, such as credentials, each time the environment is opened."),
+    ("fn::rotate", NodeKind.Rotate, "Gets a credential that a rotator replaces when the environment is rotated."),
+    ("fn::secret", NodeKind.Secret, "Marks a string as a secret, which is encrypted when the environment is stored."),
+    ("fn::split", NodeKind.Split, "Splits a string into a list of strings at each delimiter."),
+    ("fn::toBase64", NodeKind.ToBase64, "Encodes text as Base64."),
+    ("fn::toJSON", NodeKind.ToJson, "Writes a value as JSON text."),
+    ("fn::toString", NodeKind.ToString, "Converts a value to a string."),
+    ("fn::toYAML", NodeKind.ToYaml, "Writes a value as YAML text."),
+    ("fn::validate", NodeKind.Validate, "Checks a value against a JSON schema and returns the value."),
+]
+
+@inline(never)
 priv fn builtin_kind(name: str) -> Option<NodeKind> {
-    let kind = match name {
-        "fn::concat" => NodeKind.Concat,
-        "fn::final" => NodeKind.Final,
-        "fn::validate" => NodeKind.Validate,
-        "fn::fromJSON" => NodeKind.FromJson,
-        "fn::fromBase64" => NodeKind.FromBase64,
-        "fn::join" => NodeKind.Join,
-        "fn::open" => NodeKind.Open,
-        "fn::rotate" => NodeKind.Rotate,
-        "fn::secret" => NodeKind.Secret,
-        "fn::split" => NodeKind.Split,
-        "fn::toBase64" => NodeKind.ToBase64,
-        "fn::toJSON" => NodeKind.ToJson,
-        "fn::toYAML" => NodeKind.ToYaml,
-        "fn::toString" => NodeKind.ToString,
-        _ => if name.starts_with("fn::open::") { NodeKind.Open }
-            else if name.starts_with("fn::rotate::") { NodeKind.Rotate }
-            else { return .None },
-    }
-    .Some(kind)
+    if !name.starts_with("fn::") { return .None }
+    for (builtin, kind, _) in BUILTINS { if name == builtin { return .Some(kind) } }
+    if name.starts_with("fn::open::") { .Some(.Open) }
+    else if name.starts_with("fn::rotate::") { .Some(.Rotate) }
+    else { .None }
 }
 
 priv fn parse_object(mut r: Reader, mut ast: Ast, tree: YamlTree, yaml: u64, path: PathId) -> u64 {
@@ -719,9 +765,15 @@ priv fn parse_environment(mut r: Reader, mut ast: Ast, tree: YamlTree, mut decl:
 /// when the text cannot be decoded at all.
 pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Option<Decl> {
     let decl = Decl { imports: [], keys: [], values: [] }
-    let tree = parse_yaml(source) catch {
-        YamlFault { message } => {
-            diags.push(Diag { summary: message.clone() })
+    let file = ast.files.len()
+    ast.files.push(name.clone())
+    if ast.exact { ast.sources.push(source.clone()) }
+    let tree = match try { read_yaml(source, ast.exact)? } {
+        .Ok(read) => read,
+        .Err(fault) => {
+            let exact: Option<Extent> = .None
+            if ast.exact && fault_range(source, fault) is .Some((from, to)) { exact = .Some(Extent { file, from, to }) }
+            diags.push(Diag { summary: fault.message.clone(), exact })
             return .None
         },
     }
@@ -729,17 +781,21 @@ pub fn load(source: str, name: str, mut ast: Ast, mut diags: Vec<Diag>) -> Optio
     // for comments or a null document, which is not one.
     if tree.empty && source.is_empty() { return .Some(move decl) }
     if tree.empty || tree.nodes[tree.root].kind == .Null {
-        diags.push(Diag { summary: "environment must be an object" })
+        let node = tree.nodes[tree.root]
+        diags.push(Diag {
+            summary: "environment must be an object",
+            exact: if ast.exact { .Some(Extent { file, from: node.start, to: node.end }) } else { .None },
+        })
         return .None
     }
-    ast.files.push(name.clone())
     // Close to one node, and one path, for each node of the YAML tree.
     ast.nodes.reserve(tree.nodes.len())
     ast.paths.reserve(tree.nodes.len())
-    let r = Reader { lines: lines_of(source), file: ast.files.len() - 1, diags: [] }
+    let r = Reader { lines: lines_of(source), file, diags: [], exact: ast.exact }
     let readable = decodable(tree, tree.root, 0)
     if readable { parse_environment(mut r, mut ast, tree, mut decl) }
     else { decode_errors(mut r, tree, tree.root, "", 0) }
     for d in move r.diags { diags.push(move d) }
+    if ast.exact && file == 0 { ast.tree = .Some(move tree) }
     if readable { .Some(move decl) } else { .None }
 }

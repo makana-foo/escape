@@ -5,7 +5,15 @@ namespace escape
 // spelled differently from what it means, such as escapes and folded lines, is decoded into an arena.
 
 @derive(std.Show)
-pub struct YamlFault { message: str }
+pub struct YamlFault {
+    message: str,
+    // The byte where reading stopped, and the one where what was being read began, which go-yaml's
+    // line can be either of.
+    at: u32 = NOWHERE,
+    opened: u32 = NOWHERE,
+}
+
+priv const NOWHERE: u32 = std.u32.MAX
 
 // A position: bytes and characters from the start, and a line and column counted from zero.
 @derive(Copy)
@@ -16,6 +24,11 @@ struct Mark { pos: u32 = 0, index: u32 = 0, line: u32 = 0, column: u32 = 0 }
 pub struct Lexeme { lo: u32 = 0, hi: u32 = 0, decoded: bool = false }
 
 pub fn Lexeme.is_empty(t: Lexeme) -> bool { t.lo == t.hi }
+
+/// Decoded text that comes from `width` bytes of the source at `source`: the same bytes if it is
+/// `verbatim`, and otherwise an escape or folded line breaks. It reaches to the next run.
+@derive(Copy)
+pub struct DecodedRun { decoded: u32, source: u32, width: u32, verbatim: bool }
 
 @derive(Copy, Eq)
 enum TokenKind {
@@ -64,6 +77,9 @@ struct Scanner {
     // One for each flow level, their tokens in ascending order.
     simple_keys: Vec<SimpleKey>,
     decoded: std.bytes.Bytes,
+    // Whether to note where the text of scalars in `decoded` comes from, and where, in order.
+    mapped: bool = false,
+    runs: Vec<DecodedRun> = [],
 }
 
 priv const MAX_NESTING: u64 = 10000
@@ -71,14 +87,21 @@ priv const MAX_NESTING: u64 = 10000
 // How many consumed tokens are kept before they are dropped.
 priv const CONSUMED_TOKENS: u64 = 256
 
-priv fn scanner(src: [u8]) -> Scanner {
+priv fn scanner(src: [u8], mapped: bool) -> Scanner {
     let bom = src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf
     let tokens = Vec.with_capacity<Token>(std.num.min(src.len() / 6, CONSUMED_TOKENS) + 8)
     tokens.push(Token { kind: .StreamStart, start: Mark {}, end: Mark {} })
     Scanner {
         pos: if bom { 3 } else { 0 }, tokens: move tokens, simple_keys: [SimpleKey {}],
-        decoded: std.bytes.Bytes.new(),
+        decoded: std.bytes.Bytes.new(), mapped,
     }
+}
+
+// Notes that what is decoded next comes from the source between `from` and `to`.
+@inline
+priv fn note_run(mut s: Scanner, from: u64, to: u64, verbatim: bool) {
+    if !s.mapped { return }
+    s.runs.push(DecodedRun { decoded: s.decoded.len().to_u32(), source: from.to_u32(), width: (to - from).to_u32(), verbatim })
 }
 
 @inline
@@ -87,15 +110,21 @@ priv fn mark_of(s: Scanner) -> Mark {
 }
 
 // The line go-yaml names: scanner marks are not yet counted from one.
-priv fn yaml_fault(context_line: u64, problem_line: u64, scanning: bool, problem: str) -> YamlFault {
-    let line = if context_line != 0 { context_line } else { problem_line }
-    if line == 0 { return YamlFault { message: "yaml: $problem" } }
+priv fn yaml_fault(context: Mark, problem_mark: Mark, scanning: bool, problem: str) -> YamlFault {
+    let line = if context.line != 0 { context.line } else { problem_mark.line }
+    let (at, opened) = (problem_mark.pos, context.pos)
+    if line == 0 { return YamlFault { message: "yaml: $problem", at, opened } }
     if scanning { line += 1 }
-    YamlFault { message: "yaml: line $line: $problem" }
+    YamlFault { message: "yaml: line $line: $problem", at, opened }
 }
 
-priv fn scan_fault(s: Scanner, context: Mark, problem: str) -> YamlFault {
-    yaml_fault(context.line.to_u64(), s.line, true, problem)
+priv fn scan_fault(s: Scanner, context: Mark, problem: str) -> YamlFault { yaml_fault(context, mark_of(s), true, problem) }
+
+// For a key that no `:` follows. That shows only where the next token is, but the key is what is wrong.
+priv fn key_fault(s: Scanner, key: Mark) -> YamlFault {
+    let fault = scan_fault(s, key, "could not find expected ':'")
+    fault.at = key.pos
+    fault
 }
 
 // ---- Characters
@@ -228,7 +257,7 @@ priv fn key_still_valid(mut s: Scanner, level: u64) -> bool fails { YamlFault } 
     let key = s.simple_keys[level]
     if !key.possible { return false }
     if key.mark.line.to_u64() < s.line || key.mark.index.to_u64() + 1024 < s.index {
-        if key.required { fail scan_fault(s, key.mark, "could not find expected ':'") }
+        if key.required { fail key_fault(s, key.mark) }
         s.simple_keys[level].possible = false
         return false
     }
@@ -391,7 +420,7 @@ priv fn save_simple_key(mut s: Scanner) fails { YamlFault } {
 priv fn remove_simple_key(mut s: Scanner) fails { YamlFault } {
     let last = s.simple_keys.len() - 1
     let key = s.simple_keys[last]
-    if key.possible && key.required { fail scan_fault(s, key.mark, "could not find expected ':'") }
+    if key.possible && key.required { fail key_fault(s, key.mark) }
     s.simple_keys[last].possible = false
 }
 
@@ -601,10 +630,13 @@ priv fn scan_block_scalar(mut s: Scanner, src: [u8], literal: bool) -> Token fai
     let lo = s.decoded.len()
     let leading = std.bytes.Bytes.new()
     let trailing = std.bytes.Bytes.new()
+    // Where the line breaks that have not been decoded begin.
+    let broken = s.pos
     block_breaks(mut s, src, mut indent, mut trailing, start, mut end)?
     let blank_before = false
     while s.column.to_i64() == indent && s.pos < src.len() {
         let blank = is_blank(src[s.pos])
+        note_run(mut s, broken, s.pos, false)
         if !literal && !blank_before && !blank && !leading.is_empty() && leading.view_of()[0] == '\n' {
             if trailing.is_empty() { s.decoded.push_byte(' ') }
         } else {
@@ -615,11 +647,14 @@ priv fn scan_block_scalar(mut s: Scanner, src: [u8], literal: bool) -> Token fai
         trailing.clear()
         blank_before = blank
         let stop = line_end(src, s.pos)
+        note_run(mut s, s.pos, stop, true)
         s.decoded.push_bytes(src[s.pos..stop])
         advance(mut s, src, stop)
+        broken = stop
         if s.pos < src.len() { read_line(mut s, src, mut leading) }
         block_breaks(mut s, src, mut indent, mut trailing, start, mut end)?
     }
+    note_run(mut s, broken, end.pos.to_u64(), false)
     if chomping != '-' { s.decoded.push_bytes(leading.view_of()) }
     if chomping == '+' { s.decoded.push_bytes(trailing.view_of()) }
     Token {
@@ -700,6 +735,7 @@ priv fn scan_quoted(mut s: Scanner, src: [u8], quote: u8) -> Token fails { YamlF
             let c = src[s.pos]
             if c == quote {
                 if quote == '"' || peek(src, s.pos + 1) != quote { break }
+                note_run(mut s, s.pos, s.pos + 2, false)
                 s.decoded.push_byte(quote)
                 step(mut s, 2)
             } else if c == '\\' && quote == '"' {
@@ -714,6 +750,7 @@ priv fn scan_quoted(mut s: Scanner, src: [u8], quote: u8) -> Token fails { YamlF
             } else {
                 let at = s.pos + 1
                 while !is_blankz(src, at) && src[at] != quote && src[at] != '\\' { at += 1 }
+                note_run(mut s, s.pos, at, true)
                 s.decoded.push_bytes(src[s.pos..at])
                 advance(mut s, src, at)
             }
@@ -729,6 +766,7 @@ priv fn scan_quoted(mut s: Scanner, src: [u8], quote: u8) -> Token fails { YamlF
                 take_break(mut s, src, mut breaks)
             } else { break }
         }
+        note_run(mut s, from, if breaks.any { s.pos } else { blanks }, !breaks.any)
         if breaks.any { fold_breaks(mut s.decoded, mut breaks) } else { s.decoded.push_bytes(src[from..blanks]) }
     }
     step(mut s, 1)
@@ -736,6 +774,7 @@ priv fn scan_quoted(mut s: Scanner, src: [u8], quote: u8) -> Token fails { YamlF
 }
 
 priv fn scan_escape(mut s: Scanner, src: [u8], start: Mark) fails { YamlFault } {
+    let from = s.pos
     let digits = 0u64
     let code = match peek(src, s.pos + 1) {
         '0' => 0u32,
@@ -770,6 +809,7 @@ priv fn scan_escape(mut s: Scanner, src: [u8], start: Mark) fails { YamlFault } 
         fail scan_fault(s, start, "found invalid Unicode character escape code")
     }
     step(mut s, digits)
+    note_run(mut s, from, s.pos, false)
     let _ = s.decoded.push_scalar(code)
 }
 
@@ -801,11 +841,15 @@ priv fn scan_plain(mut s: Scanner, src: [u8]) -> Token fails { YamlFault } {
             if breaks.any {
                 if lo.is_none() {
                     lo = .Some(s.decoded.len())
+                    note_run(mut s, start.pos.to_u64(), end.pos.to_u64(), true)
                     s.decoded.push_bytes(src[start.pos.to_u64()..end.pos.to_u64()])
                 }
+                note_run(mut s, end.pos.to_u64(), from, false)
                 fold_breaks(mut s.decoded, mut breaks)
+                note_run(mut s, from, to, true)
                 s.decoded.push_bytes(src[from..to])
             } else if lo.is_some() {
+                note_run(mut s, end.pos.to_u64(), to, true)
                 s.decoded.push_bytes(src[end.pos.to_u64()..to])
             }
             advance(mut s, src, to)

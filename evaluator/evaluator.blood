@@ -22,6 +22,8 @@ extern service Js {
     fn take(mut out: [u8]) -> () = "esc_take"
     // A piece of the result, after those before.
     fn output(json: [u8]) -> () = "esc_output"
+    // What `output` was given until now is no part of the result but the positions, if it is complete.
+    fn positions(complete: u32) -> () = "esc_positions"
     // Ends the operation. The result is what was written, followed by `rest`.
     fn reply(status: u32, rest: [u8], diagnostics: [u8]) -> () = "esc_reply"
     fn rotation(rotators: [u8], yaml: [u8]) -> () = "esc_rotation"
@@ -43,6 +45,7 @@ priv const CHECK: u32 = 0u32
 priv const ENCRYPT_SECRETS: u32 = 2u32
 priv const DECRYPT_SECRETS: u32 = 3u32
 priv const ROTATE: u32 = 4u32
+priv const FUNCTIONS: u32 = 5u32
 
 // The status of a reply.
 priv const DONE: u32 = 0u32
@@ -276,20 +279,54 @@ priv fn write_position(mut out: std.json.Writer, key: str, at: escape.Pos) {
     out.end_object()
 }
 
+priv fn write_exact_position(mut out: std.json.Writer, key: str, at: escape.ExactPos) {
+    out.key(key)
+    out.begin_object()
+    out.field_u64("line", at.line)
+    out.field_u64("character", at.character)
+    out.end_object()
+}
+
+// Writes the diagnostics of an evaluation, with where they really are if that was asked for.
+priv fn write_evaluation_diagnostics(mut out: std.json.Writer, ast: escape.Ast, places: escape.ExactPlaces, diags: Vec<escape.Diag>) {
+    for d in diags {
+        out.begin_object()
+        write_diagnostic(mut out, ast.files, d)
+        if ast.exact && d.extent() is .Some(extent) {
+            let (start, end) = places.range(ast, extent)
+            out.key("exact")
+            out.begin_object()
+            out.field_str("environment", ast.files[extent.file])
+            out.key("range")
+            out.begin_object()
+            write_exact_position(mut out, "start", start)
+            write_exact_position(mut out, "end", end)
+            out.end_object()
+            out.end_object()
+        }
+        out.end_object()
+    }
+}
+
 priv fn write_diagnostics(mut out: std.json.Writer, files: Vec<str>, diags: Vec<escape.Diag>) {
     for d in diags {
         out.begin_object()
-        out.field_str("severity", if d.severity == 1 { "error" } else { "warning" })
-        out.field_str("summary", d.summary)
-        if !d.path.is_empty() { out.field_str("path", d.path) }
-        if d.span is .Some(span) {
-            out.key("range")
-            out.begin_object()
-            out.field_str("environment", files[span.file])
-            write_position(mut out, "begin", span.begin)
-            write_position(mut out, "end", span.end)
-            out.end_object()
-        }
+        write_diagnostic(mut out, files, d)
+        out.end_object()
+    }
+}
+
+// The members that the API has.
+priv fn write_diagnostic(mut out: std.json.Writer, files: Vec<str>, d: escape.Diag) {
+    out.field_str("severity", if d.severity == 1 { "error" } else { "warning" })
+    out.field_str("summary", d.summary)
+    if !d.path.is_empty() { out.field_str("path", d.path) }
+    if d.span is .Some(span) {
+        out.key("range")
+        out.begin_object()
+        out.field_str("environment", files[span.file])
+        write_position(mut out, "begin", span.begin)
+        write_position(mut out, "end", span.end)
         out.end_object()
     }
 }
@@ -384,6 +421,7 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
         rotate: operation == ROTATE, rotate_paths: paths.clone(),
         rotate_on_failed_import: flag(request, "rotateOnFailedImport"),
         unknown_context: if operation == CHECK { requested_paths(request, "unknownContext") } else { [] },
+        positions: operation == CHECK && flag(request, "positions"),
         // A check returns what it can evaluate, as Pulumi ESC does. The others could log in to a provider or
         // rotate a credential for a definition that is not finished.
         stop_on_load_errors: operation != CHECK, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
@@ -392,8 +430,18 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
     let invalid = has_errors(run.load_diags)
     let diagnostics = std.json.Writer.new()
     diagnostics.begin_array()
-    write_diagnostics(mut diagnostics, run.graph.ast.files, run.load_diags)
-    write_diagnostics(mut diagnostics, run.graph.ast.files, run.diags)
+    let places = escape.exact_places(run.graph.ast)
+    write_evaluation_diagnostics(mut diagnostics, run.graph.ast, places, run.load_diags)
+    write_evaluation_diagnostics(mut diagnostics, run.graph.ast, places, run.diags)
+    if run.graph.ast.tree.is_some() {
+        let complete = provide { Pieces } { escape.write_positions(run) }
+        Js.positions(if complete { 1 } else { 0 })
+        if !complete {
+            let diags = Vec.new<escape.Diag>()
+            diags.push(escape.Diag { summary: "the positions exceed the size limit" })
+            write_diagnostics(mut diagnostics, Vec.new<str>(), diags)
+        }
+    }
     if operation == ROTATE {
         if !invalid { write_missing(mut diagnostics, run, paths) }
         let patches = std.mem.take(mut run.patches)
@@ -456,6 +504,13 @@ priv fn rewrite(name: str, yaml: str, encrypting: bool) needs { Js } {
 /// Runs one operation on a JSON request of `size` bytes and replies once.
 @export("esc_run")
 pub fn run(operation: u32, size: u32) needs { Js } {
+    if operation == FUNCTIONS {
+        let diagnostics = std.json.Writer.new()
+        diagnostics.begin_array()
+        diagnostics.end_array()
+        reply(DONE, escape.builtins_json(), diagnostics)
+        return
+    }
     // Read as empty, a request that nests too deeply would succeed with an empty environment.
     let request = std.json.Value.parse_bytes(taken(size.to_u64()).view_of()) ?? {
         let diagnostics = std.json.Writer.new()

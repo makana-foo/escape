@@ -1,0 +1,95 @@
+namespace escape
+
+// Whether the source that `source_range` gives for each character of a scalar's value spells it: as it
+// is, as an escape, as a doubled quote, or as line breaks and the blanks around them. They follow each
+// other, and lie in the node.
+priv fn scalar_mapped(tree: YamlTree, id: u64) -> bool {
+    let node = tree.nodes[id]
+    let src: [u8] = tree.source
+    let value = tree.value(id)
+    let before = node.content
+    let at = 0u64
+    while at < value.len() {
+        let next = at + 1
+        while next < value.len() && (value.byte(next) & 0xc0) == 0x80 { next += 1 }
+        let (from, to) = source_range(tree, id, at, next)
+        if from > to || to > node.end || to.to_u64() > src.len() || from < node.content { return false }
+        let spelled = src[from.to_u64()..to.to_u64()]
+        let meant: [u8] = value[at..next]
+        if !std.bytes.eq(spelled, meant) {
+            let folded = is_blank(meant[0]) || break_width(meant, 0) != 0
+            let escaped = node.style == .Double && peek(spelled, 0) == '\\'
+            let doubled = node.style == .Single && std.bytes.eq(spelled, b"''") && meant[0] == '\''
+            if !folded && !escaped && !doubled { return false }
+            // The characters that one fold stands for share its place.
+            if !folded && from < before { return false }
+        } else if from < before {
+            return false
+        }
+        before = to
+        at = next
+    }
+    true
+}
+
+priv fn all_mapped(tree: YamlTree) -> bool {
+    for id in 0..tree.nodes.len() {
+        if !(tree.nodes[id].kind is .Seq | .Map | .Alias) && tree.nodes[id].content != tree.nodes[id].end && !scalar_mapped(tree, id) { return false }
+        if text_end(tree, id) > tree.nodes[id].end && tree.nodes[id].style is .Literal | .Folded { return false }
+    }
+    true
+}
+
+test "decoded text maps back to the source that spells it" (seed: u64, mut t: std.Tape) {
+    let source = any_document(mut t)
+    let mapped = if (try read_yaml(source, true)) is .Ok(tree) { all_mapped(tree) } else { true }
+    assert mapped
+}
+
+priv fn evaluated_with(source: str, positions: bool) -> (str, str) {
+    let none = no_environments()
+    provide { escape_testing.FixtureProviders } {
+        let run = evaluate_environment(source, "drawn", none, none, EvalMode { checking: true, positions })
+        // Every place is in the text, and ends after it begins.
+        let places = exact_places(run.graph.ast)
+        for d in run.diags {
+            if positions && d.extent() is .Some(extent) {
+                let (start, end) = places.range(run.graph.ast, extent)
+                assert start.line < end.line || (start.line == end.line && start.character <= end.character)
+                assert extent.to.to_u64() <= run.graph.ast.sources[extent.file].len()
+            }
+        }
+        let complete = provide { Kept } { write_positions(run) }
+        (environment_json(move run), "$complete")
+    }
+}
+
+test "noting positions changes nothing else" (seed: u64, mut t: std.Tape) {
+    let source = any_document(mut t)
+    let (plain, without) = evaluated_with(source, false)
+    let (located, complete) = evaluated_with(source, true)
+    assert plain == located && without == "false"
+    assert complete == "${(try parse_yaml(source)) is .Ok(tree) && !(tree.empty || tree.nodes[tree.root].kind == .Null)}"
+}
+
+// A place counted character by character.
+priv fn counted(source: str, at: u64) -> ExactPos {
+    let out = ExactPos { line: 0, character: 0 }
+    let i = 0u64
+    while i < at {
+        let c = source.byte(i)
+        if c == '\n' || (c == '\r' && (i + 1 == source.len() || source.byte(i + 1) != '\n')) { out = ExactPos { line: out.line + 1, character: 0 } }
+        else if (c & 0xc0) != 0x80 { out.character += if c >= 0xf0 { 2 } else { 1 } }
+        i += 1
+    }
+    out
+}
+
+test "places are counted in lines and UTF-16 units" (seed: u64, mut t: std.Tape) {
+    let source = "${soup(mut t, 60)}${t.utf8(40)}${soup(mut t, 60)}"
+    let index = index_text(source)
+    for _ in 0..8 {
+        let at = source.floor_char_boundary(t.pick(source.len() + 1))
+        assert place_of(index, source, at) == counted(source, at)
+    }
+}

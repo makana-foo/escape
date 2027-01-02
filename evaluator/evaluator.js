@@ -12,7 +12,7 @@ const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const message = (error) => (error instanceof Error ? error.message : String(error));
 
 // Numbers that evaluator.blood gives the same meaning.
-const operations = { check: 0, open: 1, encryptSecrets: 2, decryptSecrets: 3, rotate: 4 };
+const operations = { check: 0, open: 1, encryptSecrets: 2, decryptSecrets: 3, rotate: 4, functions: 5 };
 const status = { noResult: 1, failed: 2 };
 
 // In bytes. An instance has 128 MiB for these and everything else.
@@ -268,6 +268,11 @@ function instantiate(module) {
       esc_output: (json, length) => {
         operation.pieces.push(text(json, length));
       },
+      esc_positions: (complete) => {
+        const written = operation.pieces.join("");
+        operation.pieces = [];
+        if (complete) operation.positions = written;
+      },
       esc_reply: (code, rest, restLength, diagnostics, diagnosticsLength) => {
         operation.pieces.push(text(rest, restLength));
         operation.reply = {
@@ -291,9 +296,9 @@ function instantiate(module) {
       } catch (error) {
         throw calls.failure() ?? error;
       }
-      const { reply, rotation, failure } = operation;
+      const { reply, rotation, positions, failure } = operation;
       operation = undefined;
-      return { reply, rotation, failure };
+      return { reply, rotation, positions, failure };
     },
   };
 }
@@ -341,6 +346,7 @@ function createRunner(module) {
       result: code === status.noResult ? null : result,
       diagnostics,
       rotation: ended.rotation,
+      positions: ended.positions ?? null,
     };
   };
 }
@@ -381,8 +387,9 @@ export function createEvaluator(module, options = {}) {
 
   async function evaluate(operation, request, host) {
     checkDefinition(request);
-    const { result, diagnostics } = await run(operation, { ...request, limits }, host);
-    return { environment: result, diagnostics };
+    const { result, diagnostics, positions } = await run(operation, { ...request, limits }, host);
+    const evaluation = { environment: result, diagnostics };
+    return operation === "check" && request.positions ? { ...evaluation, positions } : evaluation;
   }
   async function rewrite(operation, name, yaml, host) {
     checkDefinition({ name, yaml });
@@ -392,6 +399,7 @@ export function createEvaluator(module, options = {}) {
   return {
     async check(request, host) {
       checkPaths(request.unknownContext, "unknownContext");
+      checkFlag(request.positions, "positions");
       return evaluate("check", request, host);
     },
     open: (request, host) => evaluate("open", request, host),
@@ -403,6 +411,7 @@ export function createEvaluator(module, options = {}) {
       const { result, diagnostics, rotation } = await run("rotate", limited, host);
       return { environment: result, diagnostics, ...rotation };
     },
+    functions: async () => JSON.parse((await run("functions", { name: "" }, {})).result),
     encryptSecrets: (name, yaml, host) => rewrite("encryptSecrets", name, yaml, host),
     decryptSecrets: (name, yaml, host) => rewrite("decryptSecrets", name, yaml, host),
   };
