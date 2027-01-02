@@ -121,8 +121,16 @@ export interface Evaluator {
   /** Evaluates without opening providers. Secrets are decrypted only with `showSecrets`. Evaluates what it
    * can of a definition with errors, as Pulumi ESC does. An expression with one is mostly unknown, but
    * not always: an unknown function, for example, is an object with that key. So is an `fn::secret` beside
-   * another key, and plaintext in it is not marked as a secret. */
-  check(request: EvaluationRequest & { showSecrets: boolean }, host: Host): Promise<Evaluation>;
+   * another key, and plaintext in it is not marked as a secret.
+   *
+   * `unknownContext` has property paths in `context` to what is not known yet, such as
+   * `["pulumi.openDuration"]`. What uses it is unknown. The result still has the value that `context` gives
+   * it, and its schema, so pass `""` for a string, as Pulumi Cloud does. A path that nothing is at is an
+   * error diagnostic. */
+  check(
+    request: EvaluationRequest & { showSecrets: boolean; unknownContext?: string[] },
+    host: Host,
+  ): Promise<Evaluation>;
   /** Evaluates, decrypts secrets and opens providers. The result is plaintext. Calls nothing if the
    * definition has errors that are found before evaluating. */
   open(request: EvaluationRequest, host: Host): Promise<Evaluation>;

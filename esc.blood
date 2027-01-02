@@ -134,6 +134,8 @@ struct Run {
     diags: Vec<Diag>,
     imports: Map<str, Imported>,
     context: std.json.Value,
+    // Where `context` is unknown, as `property_path` spells it.
+    unknown_context: Vec<str> = [],
     validating: bool,
     show_secrets: bool,
     // Relative to `values`.
@@ -604,15 +606,15 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
         },
         .Bool(truth) => {
             let schema = new_schema(mut r, .Const { kind: "boolean", value: json.clone() })
-            new_value(mut r, Value { def, schema, secret, data: .Bool(truth) })
+            new_value(mut r, Value { def, schema, secret, unknown, data: .Bool(truth) })
         },
         .Number(_) => {
             let schema = new_schema(mut r, .Const { kind: "number", value: json.clone() })
-            new_value(mut r, Value { def, schema, secret, data: .Number(json.encode()) })
+            new_value(mut r, Value { def, schema, secret, unknown, data: .Number(json.encode()) })
         },
         .Str(text) => {
             let schema = new_schema(mut r, .Const { kind: "string", value: json.clone() })
-            new_value(mut r, Value { def, schema, secret, data: .Str(text.clone()) })
+            new_value(mut r, Value { def, schema, secret, unknown, data: .Str(text.clone()) })
         },
         .List(items) => {
             let ids = Vec.with_capacity<u64>(items.len())
@@ -624,7 +626,7 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
                 ids.push(child)
             }
             let schema = new_schema(mut r, .Tuple(move schemas))
-            new_value(mut r, Value { def, schema, secret, data: .List(move ids) })
+            new_value(mut r, Value { def, schema, secret, unknown, data: .List(move ids) })
         },
         .Object { keys, values } => {
             let order = Vec.with_capacity<u64>(keys.len())
@@ -647,12 +649,34 @@ priv fn unexport(mut r: Run, json: std.json.Value, def: u64, path: str, source: 
                 names.push(keys[i].clone())
             }
             let schema = new_record(mut r, names.clone(), move schemas, .None)
-            new_value(mut r, Value { def, schema, secret, data: .Object { keys: move names, ids: move ids } })
+            new_value(mut r, Value { def, schema, secret, unknown, data: .Object { keys: move names, ids: move ids } })
         },
     }
 }
 
 priv fn nothing_marked() -> ProviderValue { ProviderValue { value: std.json.Value.Null } }
+
+// The path of what `json` has at a path that a host wrote, as `property_path` spells it; none if that
+// cannot be read or nothing is there.
+priv fn path_in(json: std.json.Value, requested: str) -> Option<str> {
+    let accessors = read_path(requested) ?? { return .None }
+    path_from(json, accessors, 0, "")
+}
+
+priv fn path_from(json: std.json.Value, accessors: Vec<Accessor>, i: u64, path: str) -> Option<str> {
+    if i == accessors.len() { return .Some(path.clone()) }
+    match accessors[i] {
+        .Key(key) => {
+            let member = json.get_view(key) ?? { return .None }
+            path_from(member, accessors, i + 1, property_path(path, key))
+        },
+        .Index(index) => {
+            if index < 0 { return .None }
+            let item = json.at(index.to_u64()) ?? { return .None }
+            path_from(item, accessors, i + 1, "$path[$index]")
+        },
+    }
+}
 
 /// The path of member `key` of `parent`, as `ProviderValue.secret_paths` spells it.
 pub fn property_path(parent: str, key: str) -> str {
@@ -1654,13 +1678,19 @@ priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
     r.contexts[ctx].rotating && !r.import_failed && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
 }
 
-/// A property path as rotators are listed and selected by; none if it cannot be read.
-pub fn rotator_path(requested: str) -> Option<str> {
+// The property path that is all of a text; none if it cannot be read.
+priv fn read_path(requested: str) -> Option<Vec<Accessor>> {
     let text = "$requested}"
     let parsed = parse_access(text, 0)
     if !parsed.errors.is_empty() || parsed.end != text.len() { return .None }
+    .Some(parsed.accessors.clone())
+}
+
+/// A property path as rotators are listed and selected by; none if it cannot be read.
+pub fn rotator_path(requested: str) -> Option<str> {
+    let accessors = read_path(requested) ?? { return .None }
     let out = ""
-    for part in parsed.accessors {
+    for part in accessors {
         match part {
             .Key(key) => { out = join_key(out, key) },
             .Index(index) => { out = "$out[$index]" },
@@ -2219,7 +2249,8 @@ priv fn begin_environment(mut r: Run, ctx: u64) {
     r.imports.insert(move imported_as, Imported { ctx, evaluating: true, value: .None })
     let context_def = named_def(mut r, "context")
     let context_json = r.contexts[ctx].context_json.clone()
-    let context_value = read_values(mut r, context_json, context_def, nothing_marked(), false)
+    let marked = ProviderValue { value: std.json.Value.Null, unknown_paths: r.unknown_context.clone() }
+    let context_value = read_values(mut r, context_json, context_def, marked, false)
     r.contexts[ctx].my_context = context_value
 }
 
@@ -2282,6 +2313,10 @@ pub struct EvalMode {
     max_depth: u64 = 1048576,
     /// Whether exported values say where they came from, as Pulumi ESC's `TraceModeFull` does.
     traces: bool = true,
+    /// Property paths in the context to what is not known yet, such as `pulumi.openDuration` in a check.
+    /// What uses it is unknown, and it is exported with the value that the context gives it. A path that
+    /// nothing is at is reported. Providers and rotators get the context without these marks.
+    unknown_context: Vec<str> = [],
     /// Evaluate nothing if the definition has errors of its own, such as an unknown function or a
     /// malformed path. What an evaluation reports, such as a missing import, does not count.
     stop_on_load_errors: bool = false,
@@ -2356,6 +2391,10 @@ priv fn attempt(source: str, name: str, context: std.json.Value, mode: EvalMode,
                 r.diags.push(Diag { summary: "invalid rotation path ${go_quoted(requested)}" })
             }
         }
+    }
+    for requested in mode.unknown_context {
+        if path_in(r.context, requested) is .Some(path) { r.unknown_context.push(move path) }
+        else { r.diags.push(Diag { summary: "nothing in the context at ${go_quoted(requested)}" }) }
     }
     let load_diags = Vec.new<Diag>()
     let value: Option<u64> = .None

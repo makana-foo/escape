@@ -541,6 +541,50 @@ test("check evaluates what it can of a definition with errors", async () => {
   }
 });
 
+test("what a check does not know of the context is unknown, in imports as well", async () => {
+  const context = { pulumi: { openDuration: "", user: { login: "ada" } }, "a b": [1, { c: 2 }] };
+  const yaml = [
+    "imports: [p/base]",
+    "values:",
+    "  duration: ${context.pulumi.openDuration}",
+    '  text: "for ${context.pulumi.openDuration}"',
+    '  json: {fn::toJSON: "${context.pulumi}"}',
+    '  odd: ${context["a b"][1].c}',
+    '  beside: ${context["a b"][0]}',
+    "  login: ${context.pulumi.user.login}",
+    "",
+  ].join("\n");
+  const loadEnvironment = environments({ "p/base": 'values: {base: "${context.pulumi.openDuration}"}\n' });
+  const check = (unknownContext) =>
+    evaluator.check(request(yaml, { context, unknownContext, showSecrets: false }), host({ loadEnvironment }));
+  const { environment, diagnostics } = await check(["pulumi.openDuration", '["a b"][1].c']);
+  assert.deepEqual(diagnostics, []);
+  const { properties, schema, executionContext } = JSON.parse(environment);
+  const found = Object.entries(properties).map(([key, { value, unknown }]) => [key, value, unknown]);
+  // What Pulumi Cloud returns for the first three.
+  assert.deepEqual(Object.fromEntries(found.map(([key, ...rest]) => [key, rest])), {
+    duration: ["", true],
+    text: ["[unknown]", true],
+    json: [null, true],
+    base: ["", true],
+    odd: [2, true],
+    beside: [1, undefined],
+    login: ["ada", undefined],
+  });
+  assert.deepEqual(schema.properties.duration, { type: "string", const: "" });
+  const { openDuration, user } = executionContext.properties.pulumi.value;
+  assert.deepEqual([openDuration.value, openDuration.unknown], ["", true]);
+  assert.equal(user.value.login.unknown, undefined);
+  assert.doesNotMatch((await check(undefined)).environment, /"unknown":true/);
+
+  for (const path of ["pulumi.nope", "pulumi.", "pulumi.openDuration.x", '["a b"][2]', "nope"]) {
+    const result = await check([path]);
+    assert.match(summaries(result), /nothing in the context at/, path);
+    assert.doesNotMatch(result.environment, /"unknown":true/);
+  }
+  for (const unknownContext of ["pulumi", null, [1]]) await assert.rejects(check(unknownContext), TypeError);
+});
+
 test("check keeps what is before an empty path segment", async () => {
   const checked = await evaluator.check(
     request("values:\n  ok: {a: {b: 1}}\n  bad: ${ok.a.}\n  z: 1\n", { showSecrets: false }),

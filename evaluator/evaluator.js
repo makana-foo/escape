@@ -311,10 +311,10 @@ function checkDefinition({ name, yaml }) {
   if (typeof name !== "string") throw new TypeError("name must be a string");
   if (typeof yaml !== "string") throw new TypeError("yaml must be a string");
 }
-function checkPaths(paths) {
+function checkPaths(paths, name) {
   if (paths === undefined) return;
   if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string"))
-    throw new TypeError("paths must be an array of strings");
+    throw new TypeError(`${name} must be an array of strings`);
 }
 
 function checkFlag(value, name) {
@@ -350,11 +350,14 @@ export function createEvaluator(module, options = {}) {
     return { yaml: result, diagnostics };
   }
   return {
-    check: (request, host) => evaluate("check", request, host),
+    async check(request, host) {
+      checkPaths(request.unknownContext, "unknownContext");
+      return evaluate("check", request, host);
+    },
     open: (request, host) => evaluate("open", request, host),
     async rotate(request, host) {
       checkDefinition(request);
-      checkPaths(request.paths);
+      checkPaths(request.paths, "paths");
       checkFlag(request.rotateOnFailedImport, "rotateOnFailedImport");
       const limited = { ...request, limits };
       const { result, diagnostics, rotation } = await run("rotate", limited, host);

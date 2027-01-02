@@ -313,9 +313,9 @@ priv fn limit(request: std.json.Value, key: str) -> u64 {
     (limits.get(key) ?? std.json.Value.Null).as_u64() ?? 0u64
 }
 
-priv fn requested_paths(request: std.json.Value) -> Vec<str> {
+priv fn requested_paths(request: std.json.Value, key: str) -> Vec<str> {
     let paths = Vec.new<str>()
-    if request.get_view("paths") is .Some(.List(items)) {
+    if request.get_view(key) is .Some(.List(items)) {
         for i in 0..items.len() { paths.push((items[i].as_str() ?? "").clone()) }
     }
     paths
@@ -378,11 +378,12 @@ priv fn rotation_reply(yaml: str, run: escape.Outcome, move patches: Vec<escape.
 
 priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) needs { Js } {
     let context = request.get("context") ?? std.json.Value.Null
-    let paths = requested_paths(request)
+    let paths = requested_paths(request, "paths")
     let mode = escape.EvalMode {
         checking: operation == CHECK, show_secrets: flag(request, "showSecrets"), traces: flag(request, "trace"),
         rotate: operation == ROTATE, rotate_paths: paths.clone(),
         rotate_on_failed_import: flag(request, "rotateOnFailedImport"),
+        unknown_context: if operation == CHECK { requested_paths(request, "unknownContext") } else { [] },
         // A check returns what it can evaluate, as Pulumi ESC does. The others could log in to a provider or
         // rotate a credential for a definition that is not finished.
         stop_on_load_errors: operation != CHECK, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
