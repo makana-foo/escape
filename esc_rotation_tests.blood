@@ -139,6 +139,57 @@ test "nothing is rotated when a path cannot be read" {
     }
 }
 
+test "nothing is rotated when an import cannot be evaluated" {
+    let none = no_environments()
+    let environments = std.json.Value.parse(r#"{"p/good":"values: {v: 1}","p/broken":"values: [","p/outer":"imports: [p/gone]","p/refers":"values: {v: \"${environments.p.gone.v}\"}","p/cycle":"imports: [p/root]","p/unknown":"values: {v: \"${nope}\"}"}"#)?
+    let rotator = "a: {fn::rotate::counting: {inputs: {}, state: {count: 1}}}"
+    provide { CountingRotator } {
+        for name in ["gone", "broken", "outer", "refers", "cycle"] {
+            // A reference is only reached after the rotator, and may be in the inputs of another.
+            for source in [
+                "imports: [p/$name, p/good]\nvalues: {$rotator}",
+                "values: {$rotator, b: \"$${environments.p.$name.v}\"}",
+                "values: {$rotator, b: \"$${environments.p.good.v} $${environments.p.$name.v}\"}",
+                "values: {$rotator, b: {fn::rotate::counting: {inputs: {k: \"$${environments.p.$name.v}\"}}}}",
+            ] {
+                let run = evaluate_environment(source, "p/root", environments, none, EvalMode { rotate: true })
+                assert run.patches.is_empty() && !run.diags.is_empty()
+                assert run.rotations[0].error == .Some("not rotated, as an import could not be evaluated")
+            }
+        }
+        // These can be evaluated, the last one with an error in a value.
+        for name in ["good", "unknown"] {
+            for source in ["imports: [p/$name]\nvalues: {$rotator}", "values: {$rotator, b: \"$${environments.p.$name.v}\"}"] {
+                let run = evaluate_environment(source, "p/root", environments, none, EvalMode { rotate: true })
+                assert run.patches.len() == 1 && run.rotations[0].error.is_none()
+                assert run.diags.len() == (if name == "good" { 0 } else { 1 })
+            }
+        }
+    }
+}
+
+test "a host can have rotators rotate although an import cannot be evaluated" {
+    let none = no_environments()
+    let environments = std.json.Value.parse(r#"{"p/good":"values: {v: 1}","p/broken":"values: ["}"#)?
+    let mode = EvalMode { rotate: true, rotate_on_failed_import: true }
+    provide { CountingRotator } {
+        for name in ["gone", "broken"] {
+            for source in [
+                // The input is what the failed import might have overridden.
+                "imports: [p/good, p/$name]\nvalues: {a: {fn::rotate::counting: {inputs: {k: \"$${v}\"}}}}",
+                "values: {a: {fn::rotate::counting: {inputs: {}}}, b: \"$${environments.p.$name.v}\"}",
+            ] {
+                let run = evaluate_environment(source, "p/root", environments, none, mode)
+                assert run.patches.len() == 1 && run.rotations[0].error.is_none() && !run.diags.is_empty()
+            }
+            // One whose input is not known is still not called.
+            let source = "values: {a: {fn::rotate::counting: {inputs: {k: \"$${environments.p.$name.v}\"}}}}"
+            let run = evaluate_environment(source, "p/root", environments, none, mode)
+            assert run.patches.is_empty() && run.rotations[0].error is .Some(_)
+        }
+    }
+}
+
 test "rotators are told where they are" {
     let none = no_environments()
     provide { CountingRotator } {

@@ -24,6 +24,7 @@ These definitions work in Pulumi ESC but not in escape, or give a different resu
 - **Binary data.** `fn::fromBase64` reports an error if the result isn't UTF-8. Keep binary data encoded.
 - **`.inf` and `.nan` in providers.** escape refuses these numbers in the inputs and state of providers and rotators.
 - **Rotated state that is secret as a whole.** Pulumi ESC writes YAML that neither engine can read back. escape makes each member a secret instead, which both can read. The member names are in plaintext.
+- **Rotating with a failed import.** If an import is refused, can't be loaded, or doesn't parse, escape rotates nothing. Pulumi ESC still rotates. This includes imports of imports and `${environments.project.name}` references, which escape loads before it rotates anything. To rotate anyway, set `rotate_on_failed_import` in `EvalMode`, or `rotateOnFailedImport` in JavaScript.
 - **Formatting of rewritten YAML.** escape keeps your layout and comments, so its output won't always match Pulumi ESC's byte for byte. It returns only the first document and refuses aliases.
 
 Two limits are the same in both and may still surprise you:

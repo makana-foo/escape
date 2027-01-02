@@ -33,7 +33,8 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, escape.Providers } fails { std.
                 patches.push(escape.Patch { path: (target.as_str() ?? "").clone(), state: move state })
             }
         } else {
-            let mode = escape.EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
+            // Here and below, as Pulumi ESC does, which the results are compared with.
+            let mode = escape.EvalMode { rotate: true, rotate_paths: rotate_paths.clone(), rotate_on_failed_import: true }
             let rotated = escape.evaluate_environment(source, name, environments, context, mode)
             patches = rotated.patches.clone()
         }
@@ -52,7 +53,7 @@ pub fn run() needs { std.sys.Stdio, std.sys.Env, escape.Providers } fails { std.
     } else {
         let checking = (std.sys.Env.var("ESC_CHECK") ?? "") == "1"
         for i in 0..repetitions {
-            let options = escape.EvalMode { checking, show_secrets, rotate, rotate_paths: rotate_paths.clone() }
+            let options = escape.EvalMode { checking, show_secrets, rotate, rotate_paths: rotate_paths.clone(), rotate_on_failed_import: true }
             let evaluation = escape.evaluate_with_host(source, name, environments, context, options)
             if i + 1 == repetitions { result = std.json.encode(evaluation) }
         }

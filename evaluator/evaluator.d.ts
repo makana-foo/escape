@@ -119,8 +119,16 @@ export interface Evaluator {
   /** Evaluates, decrypts secrets and opens providers. The result is plaintext. */
   open(request: EvaluationRequest, host: Host): Promise<Evaluation>;
   /** Rotates the root definition, selecting all rotators when `paths` is absent or empty. A path that
-   * no rotator is at is an error diagnostic. One that cannot be read is too, and nothing is rotated. */
-  rotate(request: EvaluationRequest & { paths?: string[] }, host: Host): Promise<Rotation>;
+   * no rotator is at is an error diagnostic. One that cannot be read is too, and nothing is rotated.
+   *
+   * Nothing is rotated either if an import, at any depth, is refused, cannot be loaded or does not parse.
+   * `${environments.…}` counts as an import. Providers and rotators are still opened, with their current state.
+   * With `rotateOnFailedImport`, rotators whose inputs are known rotate anyway, as in Pulumi ESC. An input
+   * can then have the value of an earlier import that the failed one would have overridden. */
+  rotate(
+    request: EvaluationRequest & { paths?: string[]; rotateOnFailedImport?: boolean },
+    host: Host,
+  ): Promise<Rotation>;
   /** Replaces every plaintext `fn::secret` in the definition with ciphertext, or returns diagnostics if
    * one is not a string and would stay in plaintext. Rejects when the host cannot encrypt, with its
    * error as the `cause`. */

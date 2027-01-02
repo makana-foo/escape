@@ -21,7 +21,8 @@ Add the Blood package `escape` and use the `escape` namespace. To evaluate, pass
 `EvalMode` also selects what to do:
 
 - `checking` checks the definition without opening providers. Secrets stay encrypted unless you set `show_secrets`. That setting only affects checking, and it doesn't hide anything in the output.
-- `rotate` rotates credentials. `rotate_paths` selects rotators by their path below `values`, and an empty list selects all of them. If a path is malformed, you get a diagnostic and nothing is rotated.
+- `rotate` rotates credentials. `rotate_paths` selects rotators by their path below `values`, and an empty list selects all of them. If a path is malformed or an import can't be evaluated, you get a diagnostic and nothing is rotated.
+- `rotate_on_failed_import` rotates even if an import can't be evaluated, as Pulumi ESC does. A rotator can then get the wrong inputs: if the failed import would have overridden a value, it gets the one from an earlier import.
 
 After rotating, `Outcome.rotations` lists the selected rotators and says why any of them has no new state. It leaves out paths that don't have a rotator.
 

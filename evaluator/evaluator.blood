@@ -382,6 +382,7 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
     let mode = escape.EvalMode {
         checking: operation == CHECK, show_secrets: flag(request, "showSecrets"), traces: flag(request, "trace"),
         rotate: operation == ROTATE, rotate_paths: paths.clone(),
+        rotate_on_failed_import: flag(request, "rotateOnFailedImport"),
         stop_on_load_errors: true, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
     }
     let run = provide { Host, Loader, Overlapping } { escape.evaluate_overlapping(yaml, name, context, mode) }

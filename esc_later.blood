@@ -129,7 +129,8 @@ priv fn run(mut r: Run, ctx: u64) -> u64 needs { Providers, Environments, Deferr
                 match frame.role {
                     .Expression => { let _ = finish(mut r, frame.x, value, frame.rotate_only) },
                     .Environment => finish_environment(mut r, frame.ctx, value),
-                    .Import | .Reference => (),
+                    .Import => { if value == ABSENT_IMPORT && r.needs_imports { r.import_failed = true } },
+                    .Reference => (),
                 }
                 if r.later.values.len() != 0 { value_made(mut r.later, subject(frame), value) }
                 found = .Some(value)

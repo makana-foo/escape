@@ -718,6 +718,8 @@ test("requests of the wrong types reject before the host is called", async () =>
   const yaml = "values: {key: {fn::rotate::demo: {inputs: {}}}}\n";
   for (const paths of ["key", null, {}, [1]])
     await assert.rejects(evaluator.rotate(request(yaml, { paths }), untouched), TypeError);
+  for (const rotateOnFailedImport of ["false", null, 1])
+    await assert.rejects(evaluator.rotate(request(yaml, { rotateOnFailedImport }), untouched), TypeError);
   await assert.rejects(evaluator.open(request(undefined), untouched), TypeError);
   await assert.rejects(evaluator.encryptSecrets("p/root", undefined, untouched), TypeError);
 });
@@ -798,6 +800,60 @@ test("paths that select nothing are reported, and unreadable ones rotate nothing
   assert.equal(unreadable.rotators[0].path, "key");
   assert.ok(unreadable.rotators[0].error);
   assert.equal(unreadable.yaml, null);
+});
+
+test("nothing is rotated when an import is refused, missing or does not parse", async () => {
+  const key = "a: {fn::rotate::demo: {inputs: {}, state: {token: current}}}";
+  const loadRotator = async () => rotator({ rotate: () => assert.fail("rotated") });
+  const failures = [
+    { authorizeImport: () => Promise.reject(new Error("refused")) },
+    { authorizeImport: async () => false },
+    { loadEnvironment: () => Promise.reject(new Error("offline")) },
+    { loadEnvironment: environments({ "p/base": "values: [\n" }) },
+  ];
+  for (const yaml of [
+    `imports: [p/base]\nvalues: {${key}}\n`,
+    `values: {${key}, b: "\${environments.p.base.v}"}\n`,
+  ]) {
+    for (const failure of failures) {
+      const result = await rotate(yaml, { loadRotator, ...failure });
+      assert.equal(result.diagnostics.length, 1);
+      assert.equal(result.diagnostics[0].severity, "error");
+      assert.match(result.rotators[0].error, /import could not be evaluated/);
+      assert.equal(result.yaml, null);
+      assert.equal(JSON.parse(result.environment).properties.a.value, "current");
+    }
+  }
+});
+
+test("a host can ask to rotate although an import failed", async () => {
+  const definition = "imports: [p/base]\nvalues: {a: {fn::rotate::demo: {inputs: {}}}}\n";
+  const overrides = { loadRotator: async () => rotator() };
+  const rotated = await rotate(definition, overrides, { rotateOnFailedImport: true });
+  assert.match(summaries(rotated), /not found/);
+  assert.deepEqual(rotated.rotators, [{ path: "a", name: "demo" }]);
+  assert.match(rotated.yaml, /"?fn::secret"?: first/);
+  const kept = await rotate(definition, overrides, { rotateOnFailedImport: false });
+  assert.equal(kept.yaml, null);
+});
+
+test("a rotation authorizes and loads an environment it refers to once", async () => {
+  const asked = [];
+  const result = await rotate(
+    'values: {a: {fn::rotate::demo: {inputs: {}}}, b: "${environments.p.base.v}"}\n',
+    {
+      loadRotator: async () => rotator(),
+      authorizeImport: async (...args) => void asked.push(args),
+      loadEnvironment: async (name) => {
+        asked.push(name);
+        return { name, yaml: "values: {v: x}\n" };
+      },
+    },
+  );
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(asked, [["p/root", "p/base", true], "p/base"]);
+  assert.equal(JSON.parse(result.environment).properties.b.value, "x");
+  assert.deepEqual(result.rotators, [{ path: "a", name: "demo" }]);
 });
 
 test("rotators are told their own path, as rotations list it", async () => {

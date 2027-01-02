@@ -141,6 +141,12 @@ struct Run {
     patches: Vec<Patch>,
     // The rotators that were called to rotate, by path, with why it failed.
     rotated: Map<str, Option<str>>,
+    // Whether to rotate only if every import can be evaluated, and whether one could not.
+    needs_imports: bool,
+    import_failed: bool = false,
+    // The references to environments in the root, if it rotates, and what they are to by `reference_key`.
+    references: Vec<(u64, str)> = [],
+    referenced: Map<str, u64>,
     // Bytes left for values, so that repeated references cannot grow without bound.
     budget: u64,
     exhausted: bool = false,
@@ -1417,7 +1423,29 @@ priv fn environment_access(mut r: Run, walk: Walk) -> Step {
     let environment = object_key(mut r, walk, 2)
     let owner = project ?? { return .Done(invalid(mut r, walk, 0)) }
     let name = environment ?? { return .Done(invalid(mut r, walk, 0)) }
-    .Wait(import_frame(walk.ctx, walk.node, "$owner/$name"))
+    let full = "$owner/$name"
+    if r.referenced.lookup(reference_key(walk.node, full)) is .Some(found) { return .Done(environment_value(mut r, walk, found)) }
+    .Wait(import_frame(walk.ctx, walk.node, full))
+}
+
+priv fn reference_key(node: u64, name: str) -> str { "$node $name" }
+
+// What `environment_access` would import for the root definition, as nodes and names.
+priv fn environment_references(ast: Ast) -> Vec<(u64, str)> {
+    let out = Vec.new<(u64, str)>()
+    for id in 0..ast.nodes.len() {
+        if !(ast.nodes[id].kind is .Symbol | .Interpolate) { continue }
+        let span = ast.nodes[id].span ?? continue
+        if span.file != 0 { continue }
+        for i in 0..ast.count(id) {
+            let access = ast.part(id, i).access.clone()
+            if access.len() < 3 { continue }
+            if access[0] is .Key(first) && first == "environments" && access[1] is .Key(owner) && access[2] is .Key(name) {
+                out.push((id, "$owner/$name"))
+            }
+        }
+    }
+    out
 }
 
 // Goes on from an environment that `environment_access` imported.
@@ -1623,7 +1651,7 @@ priv fn opened(mut r: Run, f: Frame, move answer: Result<ProviderValue, Provider
 }
 
 priv fn should_rotate(r: Run, ctx: u64, path: str) -> bool {
-    r.contexts[ctx].rotating && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
+    r.contexts[ctx].rotating && !r.import_failed && (r.rotate_paths.is_empty() || r.rotate_paths.contains(path))
 }
 
 /// A property path as rotators are listed and selected by; none if it cannot be read.
@@ -1651,14 +1679,14 @@ priv fn value_path(path: str) -> Option<str> {
 priv fn is_before(a: Pos, b: Pos) -> bool { a.line < b.line || (a.line == b.line && a.column < b.column) }
 
 // Why a rotator was not called: the first error in it, which is in its inputs or state.
-priv fn not_evaluated(diags: Vec<Diag>, at: Span) -> str {
-    for d in diags {
+priv fn not_evaluated(r: Run, at: Span) -> str {
+    for d in r.diags {
         if d.severity == 1 && d.span is .Some(span) && span.file == at.file
             && !is_before(span.begin, at.begin) && !is_before(at.end, span.begin) {
             return d.summary.clone()
         }
     }
-    "rotation was not evaluated"
+    if r.import_failed { "not rotated, as an import could not be evaluated" } else { "rotation was not evaluated" }
 }
 
 // What became of the selected rotators of the root definition, in its order. Positions are compared by
@@ -1682,7 +1710,7 @@ priv fn rotations(r: Run, every: bool) -> Vec<Rotation> {
         let key = r.g.ast.name(id) ?? continue
         let name = r.g.ast.operand(id, 0) ?? continue
         let span = r.g.ast.nodes[id].span ?? continue
-        let error = r.rotated.get(path) ?? Option.Some(not_evaluated(r.diags, span))
+        let error = r.rotated.get(path) ?? Option.Some(not_evaluated(r, span))
         out.push(Rotation {
             path: move path, name: r.g.ast.text_of(name).to_owned(),
             state_path: "${join_key(document_path, r.g.ast.text_of(key))}.state", error: move error,
@@ -2129,6 +2157,20 @@ priv fn environment(mut r: Run, mut f: Frame, found: Option<u64>) -> Step {
         f.visited = true
         return .Later(.Members)
     }
+    if r.contexts[f.ctx].rotating && r.needs_imports {
+        // What its values refer to is imported before any of them can rotate, as that may fail as well.
+        let next = f.ids.len() - count
+        if next == 0 { r.references = environment_references(r.g.ast) }
+        if next < r.references.len() {
+            let (node, name) = r.references[next]
+            return .Wait(import_frame(f.ctx, node, name))
+        }
+        for i in 0..r.references.len() {
+            let (node, name) = r.references[i]
+            r.referenced.insert(reference_key(node, name), f.ids[count + i])
+        }
+        f.ids.truncate(count)
+    }
     f.at = 1
     for i in 0..count {
         if f.ids[i] != ABSENT_IMPORT && r.contexts[f.ctx].imports[i].merge {
@@ -2225,8 +2267,11 @@ pub struct EvalMode {
     show_secrets: bool = false,
     rotate: bool = false,
     // Property paths of the rotators to rotate; all of them when empty. Nothing is rotated if one cannot
-    // be read, which is reported.
+    // be read, or if an import cannot be evaluated, which is reported.
     rotate_paths: Vec<str> = [],
+    /// Rotate even if an import cannot be evaluated, as Pulumi ESC does. Inputs can then have the value
+    /// of an earlier import that the failed one would have overridden.
+    rotate_on_failed_import: bool = false,
     /// Roughly the bytes of memory an evaluation may take, not counting what it is serialized to.
     budget: u64 = 268435456,
     /// The most bytes `environment_json` may write. Nesting makes that grow with the square of its depth,
@@ -2298,7 +2343,8 @@ priv fn attempt(source: str, name: str, context: std.json.Value, mode: EvalMode,
         g: move g, contexts: Vec.new<Context>(), diags: Vec.new<Diag>(), imports: Map.new<str, Imported>(),
         context: context.clone(), validating: mode.checking,
         show_secrets: mode.show_secrets || !mode.checking, rotate_paths: Set.new<str>(),
-        patches: Vec.new<Patch>(), rotated: Map.new<str, Option<str>>(),
+        patches: Vec.new<Patch>(), rotated: Map.new<str, Option<str>>(), referenced: Map.new<str, u64>(),
+        needs_imports: !mode.rotate_on_failed_import,
         budget: mode.budget, depth: 0, max_depth: mode.max_depth, later: new_later(overlapping),
     }
     let rotating = mode.rotate

@@ -317,6 +317,11 @@ function checkPaths(paths) {
     throw new TypeError("paths must be an array of strings");
 }
 
+function checkFlag(value, name) {
+  if (value !== undefined && typeof value !== "boolean")
+    throw new TypeError(`${name} must be a boolean`);
+}
+
 function checkedLimits(given) {
   const limits = { ...defaultLimits };
   for (const name of Object.keys(limits)) {
@@ -350,6 +355,7 @@ export function createEvaluator(module, options = {}) {
     async rotate(request, host) {
       checkDefinition(request);
       checkPaths(request.paths);
+      checkFlag(request.rotateOnFailedImport, "rotateOnFailedImport");
       const limited = { ...request, limits };
       const { result, diagnostics, rotation } = await run("rotate", limited, host);
       return { environment: result, diagnostics, ...rotation };

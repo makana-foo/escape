@@ -724,7 +724,7 @@ pub fn golden_json(source: str, name: str, environments: std.json.Value, context
     let opened = evaluate_environment(source, name, environments, context, EvalMode {})
     write_outcome(mut out, move opened, "evalDiags", "eval", "evalJsonRedacted", "evalJSONRevealed")
     if rotate {
-        let mode = EvalMode { rotate: true, rotate_paths: rotate_paths.clone() }
+        let mode = EvalMode { rotate: true, rotate_paths: rotate_paths.clone(), rotate_on_failed_import: true }
         let rotated = evaluate_environment(source, name, environments, context, mode)
         if !rotated.patches.is_empty() {
             out.member("rotatePatches")

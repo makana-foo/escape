@@ -69,6 +69,7 @@ If your runtime doesn't allow `WebAssembly.compile`, import `@makana-foo/escape/
 
 - **Read `diagnostics`.** If a definition has an error or one of your functions rejects, you get a partial result and a diagnostic. The diagnostic includes your error message, so keep secrets out of it.
 - **Store rotated state inside `rotate`.** If you wait for the evaluation to finish and it fails, you lose the new credential, and the old one may already be gone. `rotate` gets the property path so you know where the state belongs.
+- **Expect no rotation if an import fails.** If an import is refused, can't be loaded, or doesn't parse, `rotate` rotates nothing. You get a diagnostic, and each rotator in `rotators` has an `error`. Providers and rotators are still opened. To rotate anyway, as Pulumi ESC does, set `rotateOnFailedImport: true` in the request. A rotator can then get the wrong inputs: if the failed import would have overridden a value, it gets the one from an earlier import.
 - **Encrypt what `rotate` returns.** Its `yaml` has the new secrets in plaintext. Pass it to `encryptSecrets` before storing it.
 - **Return a `Uint8Array` from `encrypt` and `decrypt`.** WebCrypto returns an `ArrayBuffer`, which is refused.
 - **Expect concurrent calls.** Imports, secrets, and providers load in parallel, with no limit. If your storage or key service has one, queue the calls yourself. Each import is authorized before it is loaded, and rotation makes one call at a time.
