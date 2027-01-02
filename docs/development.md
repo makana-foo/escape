@@ -61,9 +61,11 @@ To measure performance, see the [benchmark guide](../BENCHMARKS.md).
 1. Set the version in [`package.blood`](../package.blood) and [`evaluator/package.json`](../evaluator/package.json).
 2. Push a matching tag, such as `v0.1.0` for version `0.1.0`.
 
-The [release workflow](../.github/workflows/release.yml) then runs CI against the pinned SDK, builds and tests the archives, and publishes them with a `SHA256SUMS` file. Failures against newer SDKs don't block a release.
+The [release workflow](../.github/workflows/release.yml) then runs CI against the pinned SDK, builds and tests the archives, and publishes them with a `SHA256SUMS` file. It also publishes `escape-evaluator.tgz` to GitHub Packages as `@makana-foo/escape`. Failures against newer SDKs don't block a release.
 
-If one platform fails, the others are still published. To add the missing archives, run the workflow again on the same tag. It doesn't replace archives that are already published:
+GitHub makes a new package private. After the first release that publishes it, set its visibility to public in the package settings. This can't be undone.
+
+If one platform fails, the others are still published. To add the missing archives or npm package, run the workflow again on the same tag. It doesn't replace anything that is already published:
 
 ```sh
 gh workflow run release.yml --ref v0.1.0
@@ -77,6 +79,6 @@ A complete release contains:
 | `escape-linux-aarch64.tar.gz` | The native CLI, `escape` |
 | `escape-macos-aarch64.tar.gz` | The native CLI, `escape` |
 | `escape-wasm32-wasi.tar.gz` | The [CLI for WASI runtimes](cli.md#run-the-wasi-release), `escape.wasm` |
-| `escape-evaluator.tgz` | The npm package `esc-evaluator` |
+| `escape-evaluator.tgz` | The npm package `@makana-foo/escape` |
 
 To verify downloaded archives, run `sha256sum -c SHA256SUMS` in their directory.

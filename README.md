@@ -23,7 +23,7 @@ Download from [GitHub Releases](https://github.com/makana-foo/escape/releases):
 
 - **Native CLI:** `escape-linux-x86_64.tar.gz`, `escape-linux-aarch64.tar.gz`, or `escape-macos-aarch64.tar.gz`.
 - **WASI module:** `escape-wasm32-wasi.tar.gz`, which contains `escape.wasm`, the CLI for a WASI runtime such as Wasmtime.
-- **Evaluator for JavaScript:** `escape-evaluator.tgz`, an npm package with a WebAssembly module and types. Your host supplies imports, providers, rotators, and encryption. See [its guide](evaluator/README.md).
+- **Evaluator for JavaScript:** `escape-evaluator.tgz`, an npm package with a WebAssembly module and types. It is also on GitHub Packages as `@makana-foo/escape`. Your host supplies imports, providers, rotators, and encryption. See [its guide](evaluator/README.md).
 
 ## Usage
 

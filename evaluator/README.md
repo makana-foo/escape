@@ -1,12 +1,25 @@
 # Evaluator for JavaScript
 
-`esc-evaluator` lets you evaluate [Pulumi ESC](https://www.pulumi.com/docs/esc/) environments from JavaScript. It can check, open, and rotate environments, and encrypt and decrypt their secrets.
+`@makana-foo/escape` lets you evaluate [Pulumi ESC](https://www.pulumi.com/docs/esc/) environments from JavaScript. It can check, open, and rotate environments, and encrypt and decrypt their secrets.
 
 It runs as a WebAssembly module with no access to your storage, keys, or network. Your code, the host, loads imports and decides who may use them, supplies providers and rotators, and holds the keys.
 
 ## Install
 
-Install `escape-evaluator.tgz` from a [release](https://github.com/makana-foo/escape/releases):
+The package is on GitHub Packages, which needs a token even for public packages. Create a [personal access token (classic)](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-npm-registry#authenticating-to-github-packages) with the `read:packages` scope, set it as `GITHUB_PACKAGES_TOKEN`, and add this to your project's `.npmrc`:
+
+```ini
+@makana-foo:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_TOKEN}
+```
+
+Then install it:
+
+```sh
+npm install @makana-foo/escape
+```
+
+To install without a token, use `escape-evaluator.tgz` from a [release](https://github.com/makana-foo/escape/releases). It is the same package:
 
 ```sh
 npm install https://github.com/makana-foo/escape/releases/download/VERSION/escape-evaluator.tgz
@@ -18,9 +31,9 @@ We test with Node 26. Other runtimes need to support `WebAssembly.Suspending`, a
 
 ```js
 import { readFile } from "node:fs/promises";
-import { createEvaluator } from "esc-evaluator";
+import { createEvaluator } from "@makana-foo/escape";
 
-const wasm = await readFile(new URL(import.meta.resolve("esc-evaluator/esc.wasm")));
+const wasm = await readFile(new URL(import.meta.resolve("@makana-foo/escape/esc.wasm")));
 const evaluator = createEvaluator(await WebAssembly.compile(wasm));
 
 const definitions = { "app/base": "values: {region: eu}\n" };
@@ -50,7 +63,7 @@ const { environment, diagnostics } = await evaluator.open(
 console.log(diagnostics, JSON.parse(environment).properties.greeting.value);
 ```
 
-If your runtime doesn't allow `WebAssembly.compile`, import `esc-evaluator/esc.wasm` as a module and pass that to `createEvaluator`. See [`evaluator.d.ts`](evaluator.d.ts) for every operation and what your host has to return.
+If your runtime doesn't allow `WebAssembly.compile`, import `@makana-foo/escape/esc.wasm` as a module and pass that to `createEvaluator`. See [`evaluator.d.ts`](evaluator.d.ts) for every operation and what your host has to return.
 
 ## What the host has to do
 

@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { createEvaluator, EvaluatorCrash } from "esc-evaluator";
+import { createEvaluator, EvaluatorCrash } from "@makana-foo/escape";
 
-const wasm = await readFile(new URL(import.meta.resolve("esc-evaluator/esc.wasm")));
+const wasm = await readFile(new URL(import.meta.resolve("@makana-foo/escape/esc.wasm")));
 const evaluator = createEvaluator(await WebAssembly.compile(wasm));
 
 // A stand-in cipher that binds a ciphertext to its environment.

@@ -1,5 +1,5 @@
 {
-  "name": "esc-evaluator",
+  "name": "@makana-foo/escape",
   "version": "0.2.0",
   "description": "The escape Pulumi ESC evaluator for JavaScript hosts, compiled to WebAssembly",
   "repository": {
@@ -25,5 +25,7 @@
     "test": "node --test test.mjs",
     "bench": "node --no-warnings --experimental-bench --expose-gc bench/main.mjs"
   },
-  "private": true
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  }
 }
