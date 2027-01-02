@@ -510,6 +510,79 @@ test("invalid YAML is a diagnostic in every operation", async () => {
   assert.notDeepEqual(sealed.diagnostics, []);
 });
 
+test("check evaluates what it can of a definition with errors", async () => {
+  for (const [bad, unknown] of [
+    ["${ok.}", true],
+    ['"${ok.}"', true],
+    ["${ok[}", true],
+    ["{fn::join: [',']}", true],
+    ["{fn::join: 1}", true],
+    ["{fn::open: {inputs: {}}}", true],
+    // Pulumi ESC gives these a value all the same.
+    ["${ok", undefined],
+    ["{fn::nope: 1}", undefined],
+    ["{fn::toJSON: 1, y: 2}", undefined],
+    ["{fn::secret: {a: 1}}", undefined],
+  ]) {
+    const yaml = `imports: [p/base]\nvalues:\n  ok: {a: 1}\n  bad: ${bad}\n  uses: \${bad}\n  fine: \${ok.a}-\${region}\n`;
+    const loadEnvironment = environments({ "p/base": "values: {region: eu}\n" });
+    const checked = await evaluator.check(request(yaml, { showSecrets: false }), host({ loadEnvironment }));
+    assert(checked.diagnostics.some(({ severity }) => severity === "error"), bad);
+    const { properties } = JSON.parse(checked.environment);
+    assert.equal(properties.fine.value, "1-eu", bad);
+    assert.equal(properties.bad.unknown, unknown, bad);
+    assert.equal(properties.uses.unknown, unknown, bad);
+  }
+  for (const imports of ["x", "[[1]]"]) {
+    const yaml = `imports: ${imports}\nvalues: {a: 1, b: "\${a}"}\n`;
+    const checked = await evaluator.check(request(yaml, { showSecrets: false }), host());
+    assert.notDeepEqual(checked.diagnostics, []);
+    assert.equal(JSON.parse(checked.environment).properties.b.value, 1);
+  }
+});
+
+test("check keeps what is before an empty path segment", async () => {
+  const checked = await evaluator.check(
+    request("values:\n  ok: {a: {b: 1}}\n  bad: ${ok.a.}\n  z: 1\n", { showSecrets: false }),
+    host(),
+  );
+  assert.match(summaries(checked), /unknown property ""/);
+  const { symbol } = JSON.parse(checked.environment).exprs.bad;
+  assert.deepEqual(
+    symbol.map(({ key, range }) => [key, range.begin.column]),
+    [["ok", 10], ["a", 12], ["", 14]],
+  );
+});
+
+test("open and rotate call nothing for a definition with errors of its own", async () => {
+  const called = [];
+  const use = (name) => async () => {
+    called.push(name);
+    return '{"value":{}}';
+  };
+  const overrides = {
+    authorizeImport: use("authorizeImport"),
+    loadProvider: async () => ({ inputs: true, outputs: true, open: use("open") }),
+    loadRotator: async () => ({
+      inputs: true,
+      state: true,
+      outputs: true,
+      open: use("rotator open"),
+      rotate: use("rotate"),
+    }),
+    loadEnvironment: use("loadEnvironment"),
+    decrypt: use("decrypt"),
+  };
+  const yaml =
+    "imports: [p/base]\nvalues:\n  login: {fn::open::demo: {}}\n  key: {fn::rotate::demo: {inputs: {}, state: {a: 1}}}\n  bad: ${login.}\n";
+  for (const operation of ["open", "rotate"]) {
+    const result = await evaluator[operation](request(yaml), host(overrides));
+    assert.equal(result.environment, null);
+    assert.equal(result.diagnostics[0].severity, "error");
+  }
+  assert.deepEqual(called, []);
+});
+
 test("an empty definition opens to an empty environment", async () => {
   assert.deepEqual(await open(""), { properties: undefined, diagnostics: [], environment: "{}" });
 });

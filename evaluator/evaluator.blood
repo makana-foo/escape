@@ -383,7 +383,9 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
         checking: operation == CHECK, show_secrets: flag(request, "showSecrets"), traces: flag(request, "trace"),
         rotate: operation == ROTATE, rotate_paths: paths.clone(),
         rotate_on_failed_import: flag(request, "rotateOnFailedImport"),
-        stop_on_load_errors: true, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
+        // A check returns what it can evaluate, as Pulumi ESC does. The others could log in to a provider or
+        // rotate a credential for a definition that is not finished.
+        stop_on_load_errors: operation != CHECK, budget: limit(request, "budget"), max_output: limit(request, "maxOutput"),
     }
     let run = provide { Host, Loader, Overlapping } { escape.evaluate_overlapping(yaml, name, context, mode) }
     let invalid = has_errors(run.load_diags)
@@ -397,16 +399,17 @@ priv fn evaluate(name: str, yaml: str, request: std.json.Value, operation: u32) 
         rotation_reply(yaml, run, move patches, mut diagnostics)
     }
     let rest = ""
-    if invalid || run.value.is_none() {
+    let withheld = invalid && run.value.is_none()
+    if run.value.is_none() {
         rest = "{}"
     } else if !(provide { Pieces } { escape.write_evaluated_environment(move run) }) {
-        invalid = true
+        withheld = true
         let diags = Vec.new<escape.Diag>()
         diags.push(escape.Diag { summary: "the environment exceeds its size limit" })
         write_diagnostics(mut diagnostics, Vec.new<str>(), diags)
     }
     diagnostics.end_array()
-    reply(if invalid { NO_RESULT } else { DONE }, rest, diagnostics)
+    reply(if withheld { NO_RESULT } else { DONE }, rest, diagnostics)
 }
 
 priv fn rewrite(name: str, yaml: str, encrypting: bool) needs { Js } {

@@ -2282,7 +2282,8 @@ pub struct EvalMode {
     max_depth: u64 = 1048576,
     /// Whether exported values say where they came from, as Pulumi ESC's `TraceModeFull` does.
     traces: bool = true,
-    /// Evaluate nothing if the definition has errors, as Pulumi ESC does.
+    /// Evaluate nothing if the definition has errors of its own, such as an unknown function or a
+    /// malformed path. What an evaluation reports, such as a missing import, does not count.
     stop_on_load_errors: bool = false,
 }
 

@@ -91,8 +91,12 @@ export interface Position {
 }
 
 export interface Evaluation {
-  /** The JSON text of Pulumi's `esc.Environment`, or null when the definition could not be read. Text,
-   * because it can hold numbers that JavaScript would round. */
+  /** The JSON text of Pulumi's `esc.Environment`. Text, because it can hold numbers that JavaScript would
+   * round. A result can come with errors: look for those in `diagnostics`, not for null.
+   *
+   * Null when the definition is not valid YAML, or not that of an environment, and when the result exceeds
+   * a limit. `open` and `rotate` also return null for errors that they find before evaluating, such as an
+   * unknown function or a malformed path. */
   environment: string | null;
   diagnostics: Diagnostic[];
 }
@@ -114,9 +118,13 @@ export interface Rewrite {
 /** Every operation rejects with a `TypeError` for a request of the wrong types, and with an
  * `EvaluatorCrash` when it runs out of memory or stack. */
 export interface Evaluator {
-  /** Evaluates without opening providers. Secrets are decrypted only with `showSecrets`. */
+  /** Evaluates without opening providers. Secrets are decrypted only with `showSecrets`. Evaluates what it
+   * can of a definition with errors, as Pulumi ESC does. An expression with one is mostly unknown, but
+   * not always: an unknown function, for example, is an object with that key. So is an `fn::secret` beside
+   * another key, and plaintext in it is not marked as a secret. */
   check(request: EvaluationRequest & { showSecrets: boolean }, host: Host): Promise<Evaluation>;
-  /** Evaluates, decrypts secrets and opens providers. The result is plaintext. */
+  /** Evaluates, decrypts secrets and opens providers. The result is plaintext. Calls nothing if the
+   * definition has errors that are found before evaluating. */
   open(request: EvaluationRequest, host: Host): Promise<Evaluation>;
   /** Rotates the root definition, selecting all rotators when `paths` is absent or empty. A path that
    * no rotator is at is an error diagnostic. One that cannot be read is too, and nothing is rotated.
