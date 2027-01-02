@@ -2,6 +2,10 @@ export class EvaluatorCrash extends Error {
   name = "EvaluatorCrash";
 }
 
+export class HostFailure extends Error {
+  name = "HostFailure";
+}
+
 const encoder = new TextEncoder();
 // A byte order mark is part of a definition or a secret.
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -121,6 +125,27 @@ function createCalls(host, root) {
   const ready = [];
   let returned = 0;
   let wake;
+  // The first `HostFailure`, which ends the operation.
+  let failure;
+  let stop;
+  const stopped = new Promise((resolve) => {
+    stop = resolve;
+  });
+
+  function fail(error) {
+    if (failure) return;
+    failure = error;
+    stop();
+    wake?.();
+  }
+  // Once the host has failed, every function of the module's ends it by throwing, so that it asks for
+  // nothing more.
+  const unlessFailed =
+    (work) =>
+    (...given) => {
+      if (failure) throw failure;
+      return work(...given);
+    };
 
   // `answer` never rejects, as an operation can end without asking for it.
   function begin(id, a, b, c) {
@@ -128,6 +153,7 @@ function createCalls(host, root) {
       try {
         return { bytes: toBytes(await functions[id](a, b, c)) };
       } catch (error) {
+        if (error instanceof HostFailure) fail(error);
         return { bytes: encoder.encode(message(error)), failed: true, error };
       }
     })();
@@ -160,26 +186,34 @@ function createCalls(host, root) {
   }
   async function authorizeAndLoad(importer, imported, isRoot) {
     const authorized = await begin(authorizeImport, importer, imported, isRoot).answer;
-    // Only what may be imported is loaded.
-    if (authorized.failed) return authorized;
+    // Only what may be imported is loaded, and nothing once the operation has ended.
+    if (authorized.failed || failure) return authorized;
     const name = decoder.decode(imported);
     if (!environments.has(name)) environments.set(name, begin(loadEnvironment, name, new Uint8Array(0), ""));
     return { ...authorized, next: await environments.get(name)?.answer };
   }
   return {
-    call: (id, a, b, c) => (takeExpected(id, a, b, c) ?? begin(id, a, b, c)).answer,
-    begin: (...asked) => ticketFor(begin(...asked).answer),
-    expect: (...asked) => expect(begin(...asked)),
-    import: (...asked) => ticketFor(authorizeAndLoad(...asked)),
-    settled() {
+    failure: () => failure,
+    call: unlessFailed(async (id, a, b, c) => {
+      const { answer } = takeExpected(id, a, b, c) ?? begin(id, a, b, c);
+      // Another call that was begun can fail before this one is answered.
+      await Promise.race([answer, stopped]);
+      if (failure) throw failure;
+      return answer;
+    }),
+    begin: unlessFailed((...asked) => ticketFor(begin(...asked).answer)),
+    expect: unlessFailed((...asked) => expect(begin(...asked))),
+    import: unlessFailed((...asked) => ticketFor(authorizeAndLoad(...asked))),
+    settled: unlessFailed(() => {
       if (returned < ready.length) return ready[returned++];
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         wake = () => {
           wake = undefined;
-          resolve(ready[returned++]);
+          if (failure) reject(failure);
+          else resolve(ready[returned++]);
         };
       });
-    },
+    }),
     answer(ticket) {
       const answer = answers[ticket];
       answers[ticket] = answer.next;
@@ -250,8 +284,13 @@ function instantiate(module) {
   return {
     size: () => exports.memory.buffer.byteLength,
     async run(number, request, root, host) {
-      operation = { calls: createCalls(host, root), answer: request, pieces: [] };
-      await start(number, request.length);
+      const calls = createCalls(host, root);
+      operation = { calls, answer: request, pieces: [] };
+      try {
+        await start(number, request.length);
+      } catch (error) {
+        throw calls.failure() ?? error;
+      }
       const { reply, rotation, failure } = operation;
       operation = undefined;
       return { reply, rotation, failure };
@@ -293,6 +332,7 @@ function createRunner(module) {
       // One that failed is not used again.
       giveBack(instance);
     } catch (error) {
+      if (error instanceof HostFailure) throw new Error(message(error), { cause: error });
       throw new EvaluatorCrash(`The ESC evaluator failed: ${message(error)}`, { cause: error });
     }
     const { code, result, diagnostics } = ended.reply;

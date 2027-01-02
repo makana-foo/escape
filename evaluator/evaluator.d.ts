@@ -1,7 +1,7 @@
 /** Calls the evaluator makes while it evaluates. Those that do not depend on each other overlap and can
  * be answered in any order, but for those of `rotate`, which makes one after the other. A rejection
  * becomes an error diagnostic at the expression that needed the call, with the error's message: never put
- * a secret in one. */
+ * a secret in one. Reject with a `HostFailure` instead to end the operation. */
 export interface Host extends SecretHost {
   /** The definition of an imported environment. `name` is the name it is evaluated under, which can
    * differ from the imported one, for example after resolving a version. */
@@ -156,6 +156,15 @@ export interface Evaluator {
 
 /** The definition needed more memory or stack than an evaluation has. */
 export class EvaluatorCrash extends Error {}
+
+/** For a host to throw from any of its functions, or those of its providers and rotators, when it failed
+ * itself and the definition is not to blame, such as when its storage is offline. The operation then
+ * rejects at once with an error that has this one as its `cause`, and there are no diagnostics. Nothing
+ * more is called, but calls that were begun are not cancelled.
+ *
+ * In `rotate`, rotators before this may have new states, which the error does not have: store each state
+ * in the rotator's own `rotate`. To let the others finish when one fails, throw another error there. */
+export class HostFailure extends Error {}
 
 /** What one evaluation may take, in bytes. Exceeding either is an error diagnostic. Both are estimates
  * of what fits: near them, a definition can run out of its instance's 128 MiB first, which is an

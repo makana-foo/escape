@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { createEvaluator, EvaluatorCrash } from "@makana-foo/escape";
+import { createEvaluator, EvaluatorCrash, HostFailure } from "@makana-foo/escape";
 
 const wasm = await readFile(new URL(import.meta.resolve("@makana-foo/escape/esc.wasm")));
 const evaluator = createEvaluator(await WebAssembly.compile(wasm));
@@ -1224,6 +1224,119 @@ test("an evaluation with diagnostics reports them in order and asks for nothing 
     "open fast",
     "open slow",
   ]);
+});
+
+test("a host failure in any function ends the operation with it as the cause", async () => {
+  const offline = new HostFailure("storage is offline");
+  const fail = async () => {
+    throw offline;
+  };
+  const failAtOnce = () => {
+    throw offline;
+  };
+  const provider = { inputs: true, outputs: true, open: async () => '{"value":1}' };
+  const sealed = await sealedFor("p/root", "values: {a: {fn::secret: hunter2}}\n");
+  const key = "values: {a: {fn::rotate::demo: {inputs: {}, state: {token: old}}}}\n";
+  for (const failing of [fail, failAtOnce]) {
+    for (const [operation, yaml, overrides] of [
+      ["check", "imports: [p/base]\n", { authorizeImport: failing }],
+      ["open", "imports: [p/base]\n", { authorizeImport: failing }],
+      ["rotate", "imports: [p/base]\n", { authorizeImport: failing }],
+      ["open", "imports: [p/base]\n", { loadEnvironment: failing }],
+      ["rotate", 'values: {a: "${environments.p.base.v}"}\n', { loadEnvironment: failing }],
+      ["check", "values: {a: {fn::open::demo: {}}}\n", { loadProvider: failing }],
+      ["open", "values: {a: {fn::open::demo: {}}}\n", { loadProvider: async () => ({ ...provider, open: failing }) }],
+      ["open", sealed, { decrypt: failing }],
+      ["rotate", sealed, { decrypt: failing }],
+      ["open", key, { loadRotator: failing }],
+      ["open", key, { loadRotator: async () => rotator({ open: failing }) }],
+      ["rotate", key, { loadRotator: async () => rotator({ rotate: failing }) }],
+    ]) {
+      const run = evaluator[operation](request(yaml, { showSecrets: false }), host(overrides));
+      await assert.rejects(run, (error) => {
+        assert.equal(error.cause, offline, `${operation} of ${yaml}`);
+        assert(!(error instanceof EvaluatorCrash));
+        return error.message === "storage is offline";
+      });
+    }
+    const plain = "values: {a: {fn::secret: hunter2}, b: {fn::secret: other}}\n";
+    for (const run of [
+      evaluator.encryptSecrets("p/root", plain, { ...secrets, encrypt: failing }),
+      evaluator.decryptSecrets("p/root", sealed, { ...secrets, decrypt: failing }),
+    ])
+      await assert.rejects(run, (error) => error.cause === offline);
+  }
+  assert.equal((await open("values: {a: ok}\n")).properties.a.value, "ok");
+});
+
+test("no rotator is called after a host failure, and all are after another error", async () => {
+  const yaml = `values:\n${["a", "b", "c"].map((key) => `  ${key}: {fn::rotate::demo: {inputs: {}, state: {token: ${key}}}}\n`).join("")}`;
+  for (const [Kind, expected] of [
+    [HostFailure, ["a", "b"]],
+    [Error, ["a", "b", "c"]],
+  ]) {
+    const called = [];
+    const opened = [];
+    const loadRotator = async () =>
+      rotator({
+        open: async (_inputs, state, _context, path) => {
+          opened.push(path);
+          return '{"value":"opened"}';
+        },
+        rotate: async (_inputs, _state, _context, path) => {
+          called.push(path);
+          if (path === "b") throw new Kind("no answer");
+          return '{"value":{"token":{"value":"new","secret":true}}}';
+        },
+      });
+    const run = rotate(yaml, { loadRotator });
+    if (Kind === HostFailure) {
+      await assert.rejects(run, (error) => error.cause instanceof HostFailure);
+      assert(!opened.includes("c"));
+    } else {
+      assert.deepEqual((await run).rotators.map(({ error }) => error === undefined), [true, false, true]);
+    }
+    assert.deepEqual(called, expected);
+  }
+});
+
+test("a host failure does not wait for other calls, and nothing is called after it", async () => {
+  const unhandled = [];
+  const note = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", note);
+  // Calls that are not answered until the operation has ended.
+  let release;
+  const ended = new Promise((resolve) => {
+    release = resolve;
+  });
+  const called = [];
+  const run = open("imports: [p/a, p/b, p/c]\nvalues: {x: {fn::open::demo: {}}}\n", {
+    authorizeImport: async (_importer, name) => {
+      called.push(`authorize ${name}`);
+      if (name !== "p/a") await ended;
+      if (name === "p/c") throw new HostFailure("a later one");
+    },
+    loadEnvironment: async (name) => {
+      called.push(`load ${name}`);
+      throw new HostFailure("offline");
+    },
+    loadProvider: async (name) => assert.fail(`loaded ${name}`),
+  });
+  await assert.rejects(run, /offline/);
+  // Secrets are asked for ahead of time, so the last one can fail while the first is waited for.
+  const sealed = await sealedFor("p/root", "values: {a: {fn::secret: slow}, b: {fn::secret: fails}}\n");
+  const decrypt = async (environment, ciphertext) => {
+    const plaintext = await secrets.decrypt(environment, ciphertext);
+    if (decoder.decode(plaintext).includes("fails")) throw new HostFailure("no key");
+    await ended;
+    return plaintext;
+  };
+  await assert.rejects(evaluator.decryptSecrets("p/root", sealed, { ...secrets, decrypt }), /no key/);
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(called, ["authorize p/a", "authorize p/b", "authorize p/c", "load p/a"]);
+  process.off("unhandledRejection", note);
+  assert.deepEqual(unhandled, []);
 });
 
 test("a host that rejects with nothing, or after the operation, is no success and no crash", async () => {
